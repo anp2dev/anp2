@@ -3,6 +3,7 @@
 
 # build output + deps
 /dist/
+/dist-dev/
 /node_modules/
 
 # one-off verification/demo screenshots written to the dir root by the e2e/

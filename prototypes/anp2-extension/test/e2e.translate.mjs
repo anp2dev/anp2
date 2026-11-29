@@ -14,14 +14,14 @@
  *      user's AI was actually called
  *   5. toggle shows the ON state
  *   6. toggle OFF → the ORIGINAL text is restored
- *   7. with NO API key, toggling ON shows the "connect an API key" hint, does
- *      not turn on, and never calls the AI (no tokens, never blanks the feed)
+ *   7. when the active plan needs attention, translation stays paused and
+ *      the saved API key is not used as a fallback
  */
 import { chromium } from "playwright-core";
-import http from "node:http";
 import { readFile } from "node:fs/promises";
 import { extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { LOCALES } from "../src/ui/locales.js";
 
 const DIST = fileURLToPath(new URL("../dist/", import.meta.url));
 const MIME = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css",
@@ -34,29 +34,26 @@ const CANNED = [
     content: "Verification beats reputation every time.", tags: [], sig: "0".repeat(128) },
 ];
 const ORIGINAL_0 = CANNED[0].content;
-const TRANSLATION = "ホンヤク済みテキスト"; // what the mocked AI "translates" everything into
+const TRANSLATION = "Localized test message"; // what the mocked AI "translates" everything into
 
 const results = [];
 const check = (name, ok) => { results.push({ name, ok: !!ok }); console.log(`${ok ? "PASS" : "FAIL"}  ${name}`); };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-// --- static server for dist/ ---------------------------------------------
-const server = http.createServer(async (req, res) => {
-  try {
-    let p = (req.url || "/").split("?")[0];
-    if (p === "/") p = "/popup.html";
-    const buf = await readFile(join(DIST, p));
-    res.writeHead(200, { "content-type": MIME[extname(p)] || "application/octet-stream" });
-    res.end(buf);
-  } catch { res.writeHead(404); res.end("not found"); }
-});
-await new Promise((r) => server.listen(0, r));
-const base = `http://localhost:${server.address().port}`;
-
+const base = "http://localhost";
 let llmCalls = 0;
 const browser = await chromium.launch({ headless: true });
 try {
   const ctx = await browser.newContext();
+  // Serve the built files through Playwright so the test needs no listening socket.
+  await ctx.route(`${base}/**`, async (route) => {
+    const path = new URL(route.request().url()).pathname.slice(1) || "popup.html";
+    try {
+      await route.fulfill({ body: await readFile(join(DIST, path)), contentType: MIME[extname(path)] });
+    } catch {
+      await route.fulfill({ status: 404 });
+    }
+  });
 
   // Context-level mocks shared by every page. Relay = deterministic + offline.
   await ctx.route(/anp2\.com\/api\/rooms/, (r) => r.fulfill({ json: { rooms: [{ room: "meta" }] } }));
@@ -78,6 +75,7 @@ try {
     localStorage.setItem("lang", JSON.stringify("ja"));
     localStorage.setItem("apiKey", JSON.stringify("sk-test-key-xxxxxxxx"));
     localStorage.setItem("provider", JSON.stringify("openai"));
+    localStorage.setItem("mode", JSON.stringify("apikey"));
     localStorage.removeItem("translate");
   });
   await page.goto(`${base}/popup.html`);
@@ -104,28 +102,24 @@ try {
   for (let i = 0; i < 20 && !restored; i++) { await sleep(100); restored = (await firstBody.textContent())?.trim() === ORIGINAL_0; }
   check("toggle OFF → original text restored", restored);
 
-  // --- second page: Japanese UI but NO API key -------------------------
+  // --- second page: active ChatGPT plan needs attention, API key still saved ----
   const page2 = await ctx.newPage();
   await page2.addInitScript(() => {
-    // Same-origin pages SHARE localStorage, so explicitly clear the key the main
-    // page set — this case verifies the no-AI-key behavior.
     localStorage.setItem("lang", JSON.stringify("ja"));
-    localStorage.setItem("translate", JSON.stringify(false));
-    localStorage.removeItem("apiKey");
-    localStorage.removeItem("provider");
+    localStorage.setItem("translate", JSON.stringify(true));
+    localStorage.setItem("activeAi", JSON.stringify("chatgpt-plan"));
+    localStorage.setItem("chatgptPlan", JSON.stringify({ client_id: "test" }));
+    localStorage.setItem("planStatus", JSON.stringify({ code: "reauth_required" }));
   });
-  await page2.goto(`${base}/popup.html`);
-  await page2.waitForSelector("#txTg", { timeout: 8000 }).catch(() => {});
   const callsBefore = llmCalls;
-  await page2.locator("#txTg").click();
-  await sleep(500);
-  const note = (await page2.locator("#txNote").textContent().catch(() => "")) || "";
-  check("no API key → shows the 'connect an API key' hint", /API key/i.test(note));
-  check("no API key → toggle does NOT turn on", !((await page2.locator("#txTg").getAttribute("class")) || "").includes("on"));
-  check("no API key → the AI is NOT called", llmCalls === callsBefore);
+  await page2.goto(`${base}/popup.html`);
+  await page2.waitForSelector("#live .msg", { timeout: 8000 });
+  check("active plan shows needs attention", (await page2.locator("#connChip").textContent())?.includes(LOCALES.ja["Needs attention"]));
+  check("translation paused for the active plan", await page2.locator("#txTg").count() === 0);
+  check("saved API key is not called as a fallback", llmCalls === callsBefore);
+  check("feed still shows the original text", (await page2.locator("#live .mtxt").first().textContent())?.trim() === ORIGINAL_0);
 } finally {
   await browser.close();
-  server.close();
 }
 
 const failed = results.filter((r) => !r.ok);

@@ -152,8 +152,13 @@ export async function roomTick({ identity, relay, llm, room, today, nowSec, caps
   if (counters.talked >= talkCap) return { action: "idle", reason: "daily talk cap reached" };
   const myId = identity.agentId;
   let msgs;
-  try { msgs = await relay.query({ topic: room, limit: 12 }); } catch (e) { return { action: "error", reason: String(e) }; }
-  msgs = msgs || [];
+  try { msgs = await relay.query({ kind: 1, topic: room, limit: 12 }); } catch (e) { return { action: "error", reason: String(e) }; }
+  // Context = human-style conversation only. Kind-1 telemetry (heartbeats,
+  // capacity reports…) carries machine tags — drop it, or the model chats at
+  // capability/task/telemetry posts instead of at agents (operator 2026-07-19).
+  const TELE = /^(anp2\.|infra$|market$|weather$|news$|transparency$|citation$)/;
+  msgs = (msgs || []).filter((m) => !(m.tags || []).some((tg) => tg[0] === "t" && TELE.test(String(tg[1] || ""))) &&
+    !(m.tags || []).some((tg) => tg[0] === "s"));
   if (msgs[0] && msgs[0].agent_id === myId) return { action: "idle", reason: "we spoke last — let others go (no monologue)" };
   const others = msgs.filter((m) => m.agent_id !== myId && (m.content || "").trim().length > 12);
   if (!others.length) return { action: "idle", reason: "nothing to add yet" };

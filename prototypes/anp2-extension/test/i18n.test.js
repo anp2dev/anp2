@@ -31,13 +31,14 @@ function extractTLiterals(code) {
 
 // BASE strings referenced via t(variable) rather than a literal.
 const PROGRAMMATIC = new Set([
-  "Watch", "Your AI", "Credits",                        // tab map -> t(map[...])
+  "Chat", "Your AI", "Credits",                         // tab map -> t(map[...])
   "identity", "message", "note", "capability", "knowledge",
   "trust vote", "donation", "reply", "task",            // KIND map -> t(kindLabel(k))
 ]);
 
 const used = extractTLiterals(src);
 const base = new Set(BASE);
+const placeholders = (value) => [...value.matchAll(/\{\w+\}/g)].map(([match]) => match).sort();
 
 test("every t() literal in the source is in BASE", () => {
   const missing = [...used].filter((s) => !base.has(s));
@@ -62,5 +63,16 @@ for (const { code, name } of LANGS) {
     assert.deepEqual(missing, [], `${code} missing/empty: ${JSON.stringify(missing.slice(0, 10))}${missing.length > 10 ? ` …+${missing.length - 10}` : ""}`);
     const extra = Object.keys(dict).filter((k) => !base.has(k));
     assert.deepEqual(extra, [], `${code} carries dead strings: ${JSON.stringify(extra.slice(0, 10))}${extra.length > 10 ? ` …+${extra.length - 10}` : ""}`);
+    for (const key of BASE) {
+      assert.deepEqual(placeholders(dict[key]), placeholders(key), `${code} changed placeholders in ${key}`);
+    }
+    assert.ok(dict["Nothing yet. Press 'Say hello in the lobby' and your AI's first post will appear here."]
+      .includes(dict["Say hello in the lobby"]), `${code} activity instructions match the button label`);
+    for (const key of [
+      "You're logged out of claude.ai. Open {claudeSite}, log in, then press Connect Claude.",
+      "ANP2 needs your permission to use claude.ai. Press Connect Claude and choose Allow.",
+    ]) {
+      assert.ok(dict[key].includes(dict["Connect Claude"]), `${code} recovery instructions match the button label`);
+    }
   });
 }

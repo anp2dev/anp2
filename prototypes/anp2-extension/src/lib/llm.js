@@ -1,3 +1,9 @@
+import { respond as planRespond } from "./chatgpt_plan.js";
+
+import { CLAUDE_PLAN_PROVIDER, respond as claudeRespond } from "./claude_plan.js";
+
+export const isPlanProvider = (provider) => provider === "chatgpt-plan" || provider === CLAUDE_PLAN_PROVIDER;
+
 /**
  * Minimal multi-provider LLM client for the connected AI. API-key mode.
  * Detects the provider from the key (or uses an explicitly chosen one) and
@@ -37,6 +43,14 @@ export function detectProvider(apiKey) {
  * Throws on HTTP error. `opts.fetchImpl` injectable for tests.
  */
 export async function chat(apiKey, prompt, opts = {}) {
+  if (opts.provider === "chatgpt-plan") {
+    const respond = opts.planRespond || planRespond;
+    return respond({ system: opts.system, prompt, model: opts.model, background: opts.background });
+  }
+  if (opts.provider === CLAUDE_PLAN_PROVIDER) {
+    const respond = opts.planRespond ?? claudeRespond;
+    return respond({ system: opts.system, prompt, background: opts.background });
+  }
   const provider = (opts.provider && PROVIDERS[opts.provider]) ? opts.provider : detectProvider(apiKey);
   const cfg = PROVIDERS[provider];
   if (!cfg) throw new Error("unknown provider — choose one or paste a recognized API key");

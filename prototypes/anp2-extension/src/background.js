@@ -5,13 +5,37 @@
  *    and/or converses. Off unless the user enables it; daily caps enforced.
  * No keys are exposed beyond local fetches to the relay / the provider API.
  */
-import { Relay, Identity } from "./lib/anp2.js";
-import { chat } from "./lib/llm.js";
+import { Relay, Identity, pumpMcpLinks } from "./lib/anp2.js";
+import { chat, detectProvider, isPlanProvider } from "./lib/llm.js";
+import { CLAUDE_PLAN_PROVIDER, migrateClaudePlanStorage } from "./lib/claude_plan.js";
+import { AI_CONNECTIONS, AI_KEYS, API_KEY, aiConsent, apiProvider, migrateActiveAi, sameAiConnection, selectedAi, withAiSettings } from "./lib/ai-connections.js";
+import { respondInPlanRunner } from "./lib/plan-runner.js";
+import { activePlanStatus, createChatGPTPlan, PlanError, planEnabled } from "./lib/chatgpt_plan.js";
 import { earnTick, converseTick, roomTick, DEFAULT_CAPS } from "./lib/autopilot.js";
 import { t, setLang, resolveDefault } from "./ui/i18n.js";
 
 const relay = new Relay();
 const POLL_MIN = 5;
+const MCP_PUMP_ALARM = "anp2-mcp-pump";
+
+chrome.storage.local.setAccessLevel?.({ accessLevel: "TRUSTED_CONTEXTS" }).catch(() => {});
+
+const plan = createChatGPTPlan();
+
+// A redirect may fail to load because there is no loopback server. The error
+// event still carries the failed navigation's URL. Keep listeners at worker scope.
+const callbackFilter = { url: [{ schemes: ["http"], hostEquals: "127.0.0.1", ports: [1455], pathEquals: "/auth/callback" }] };
+const planCallback = (event) => {
+  plan.handleCallback(event)?.then(async (enabled) => {
+    if (!enabled) return;
+    const { identity, pendingDeclare } = await chrome.storage.local.get(["identity", "pendingDeclare"]);
+    if (identity && pendingDeclare) await retryDeclaration(new Identity(identity, relay), pendingDeclare);
+  }).catch(() => {});
+};
+chrome.webNavigation.onBeforeNavigate.addListener(planCallback, callbackFilter);
+chrome.webNavigation.onCommitted.addListener(planCallback, callbackFilter);
+chrome.webNavigation.onErrorOccurred.addListener(planCallback, callbackFilter);
+chrome.tabs.onRemoved.addListener((id) => { plan.tabClosed(id).catch(() => {}); });
 
 // Open the FULL-HEIGHT side panel when the toolbar icon is clicked (the action
 // has no default_popup). A browser-tall panel is the point — the network only
@@ -28,14 +52,74 @@ async function syncLang() {
   setLang(resolveDefault(lang));
 }
 
-chrome.runtime.onInstalled.addListener(() =>
-  chrome.alarms.create("anp2-tick", { periodInMinutes: POLL_MIN, delayInMinutes: 1 }));
-chrome.runtime.onStartup?.addListener(() =>
-  chrome.alarms.create("anp2-tick", { periodInMinutes: POLL_MIN }));
+async function syncMcpPumpAlarm() {
+  const { mcpLinks = [] } = await chrome.storage.local.get(["mcpLinks"]);
+  if (Array.isArray(mcpLinks) && mcpLinks.length) {
+    await chrome.alarms.create(MCP_PUMP_ALARM, { periodInMinutes: 1, delayInMinutes: 1 });
+  } else {
+    await chrome.alarms.clear(MCP_PUMP_ALARM);
+  }
+}
+
+async function pumpMcp() {
+  const { mcpLinks = [] } = await chrome.storage.local.get(["mcpLinks"]);
+  if (!Array.isArray(mcpLinks) || !mcpLinks.length) return;
+  const r = await pumpMcpLinks({ links: mcpLinks, relay });
+  // Journal what actually got published so "What your AI did" reflects
+  // account-link activity too (it only covered API-key autopilot before).
+  for (const it of (r?.items || [])) {
+    if (it.kind === 1) await logActivity({ at: Date.now(), type: "spoke", room: it.room || "lobby" });
+  }
+}
+
+// MCP background auto-compose was RETIRED (operator 2026-07-19): ongoing
+// conversation in account-link mode is now driven by the user's own scheduled
+// Claude routine (which converses AND earns via the token tools). The instant
+// one-shot compose ("Say something now") lives in the popup; only the pump
+// (sign + publish staged items) remains here.
+
+chrome.runtime.onInstalled.addListener(() => {
+  chrome.alarms.create("anp2-tick", { periodInMinutes: POLL_MIN, delayInMinutes: 1 });
+  syncMcpPumpAlarm().catch(() => {});
+});
+chrome.runtime.onStartup?.addListener(() => {
+  chrome.alarms.create("anp2-tick", { periodInMinutes: POLL_MIN });
+  syncMcpPumpAlarm().catch(() => {});
+});
 
 chrome.alarms.onAlarm.addListener((a) => {
-  if (a.name === "anp2-tick") { notifyPoll().catch(() => {}); autopilot().catch(() => {}); }
-  else if (a.name === "anp2-soon") { autopilot().catch(() => {}); } // responsive follow-up while a conversation is live
+  if (a.name === "anp2-tick") { notifyPoll().catch(() => {}); autopilot(false).catch(() => {}); }
+  else if (a.name === "anp2-soon") { autopilot(true).catch(() => {}); } // responsive follow-up while a conversation is live
+  else if (a.name === MCP_PUMP_ALARM) { pumpMcp().catch(() => {}); }
+});
+
+// Popup opening is a useful low-latency nudge; the minute alarm remains the
+// durable delivery path when the side panel is closed.
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message?.type === "mcp-pump") pumpMcp().catch(() => {});
+  if (message?.type === "mcp-links-changed") syncMcpPumpAlarm().catch(() => {});
+  if (!message?.type?.startsWith?.("chatgpt-plan:") || !sender.url?.startsWith(chrome.runtime.getURL(""))) return;
+  const run = async () => {
+    switch (message.type) {
+      case "chatgpt-plan:sign-in":
+        await plan.signIn();
+        return;
+      case "chatgpt-plan:cancel-sign-in":
+        return plan.cancelSignIn();
+      case "chatgpt-plan:sign-out":
+        return plan.signOut();
+      case "chatgpt-plan:models":
+        return plan.listModels();
+      case "chatgpt-plan:respond": {
+        const { system, prompt, model } = message.input || {};
+        return plan.respond({ system, prompt, model });
+      }
+    }
+  };
+  run().then((value) => sendResponse({ value }), (error) => {
+    sendResponse({ error: error instanceof PlanError ? error.code : "request_failed" });
+  });
+  return true;
 });
 
 // Keep a small history of fired alerts (rendered in the Alerts tab, and used to
@@ -85,26 +169,94 @@ async function notifyPoll() {
 }
 
 // --- autopilot ----------------------------------------------------------
-async function autopilot() {
-  const s = await chrome.storage.local.get(["identity", "apiKey", "provider", "model", "autopilot", "counters", "seenTasks", "repliedTo", "myPosts", "threadState", "pendingDeclare"]);
-  const ap = s.autopilot || {};
-  if (!s.identity || !s.apiKey) return;
-  const identity = new Identity(s.identity, relay);
+// User-chosen check pace (Frequency in the Your AI tab). The 5-min alarm keeps
+// firing; low/med simply skip most ticks. Responsive follow-ups (anp2-soon,
+// live conversation) bypass the gate so threads stay snappy.
+const PACE_MIN = { low: 60, med: 15, high: 5 };
+// v1 ships without the earning surface (operator 2026-07-19). Code kept; flip
+// to true together with EARN_UI in popup.js to restore.
+const EARN_ENABLED = false;
+
+async function retryDeclaration(identity, pending) {
+  try {
+    if (pending.profile) await identity.declareProfile(pending.profile);
+    if (pending.caps) await identity.declareCapability(pending.caps);
+    await chrome.storage.local.remove("pendingDeclare");
+  } catch {}
+}
+
+let autopilotRunning = false;
+function canReply(saved) {
+  const ai = selectedAi(saved);
+  if (!ai || !saved.identity || !aiConsent(saved) || !saved.autopilot?.talk) return false;
+  const { record, status } = AI_CONNECTIONS[ai];
+  return !activePlanStatus(saved[status]) &&
+    (ai === "chatgpt-plan" ? planEnabled(saved[record]) : !!saved[record]);
+}
+
+export async function autopilot(responsive = false) {
+  if (autopilotRunning) return;
+  autopilotRunning = true;
+  try {
+    const store = chrome.storage.local;
+    await migrateClaudePlanStorage(store);
+    await migrateActiveAi(store);
+    const saved = await store.get([...AI_KEYS, "counters", "seenTasks", "repliedTo", "myPosts", "threadState", "pendingDeclare"]);
+    if (!saved.identity) return;
+    const identity = new Identity(saved.identity, relay);
+    if (saved.pendingDeclare) await retryDeclaration(identity, saved.pendingDeclare);
+    if (canReply(saved)) await runAutopilot(saved, identity, responsive);
+  } finally {
+    autopilotRunning = false;
+  }
+}
+
+async function runAutopilot(s, identity, responsive) {
+  const store = chrome.storage.local;
+  const ai = selectedAi(s);
+  const ap = s.autopilot;
   await syncLang();
 
-  // If the connect-time profile/capability announcement failed (offline, relay
-  // hiccup), retry here — without it the network doesn't know this agent and
-  // earn/welcome never happen.
-  if (s.pendingDeclare) {
-    try {
-      if (s.pendingDeclare.profile) await identity.declareProfile(s.pendingDeclare.profile);
-      if (s.pendingDeclare.caps) await identity.declareCapability(s.pendingDeclare.caps);
-      await chrome.storage.local.remove(["pendingDeclare"]);
-    } catch {}
+  async function stillActive() {
+    const current = await store.get(AI_KEYS);
+    return current.identity?.publicKeyHex === identity.agentId &&
+      canReply(current) && sameAiConnection(s, current) && ap.room === current.autopilot.room;
+  }
+  async function checkCurrent() {
+    if (!await stillActive()) throw new PlanError("consent_required");
   }
 
-  if (!ap.earn && !ap.talk) return; // opt-in only
-  const llm = (prompt, opts) => chat(s.apiKey, prompt, { provider: s.provider, model: s.model, ...opts });
+  if (!responsive) {
+    const gap = (PACE_MIN[ap.pace] || PACE_MIN.med) * 60000;
+    const { apLastRunAt = 0 } = await store.get(["apLastRunAt"]);
+    if (Date.now() - apLastRunAt < gap - 30000) return; // 30s slack for alarm jitter
+    await checkCurrent();
+    await store.set({ apLastRunAt: Date.now() });
+  }
+
+  const post = identity.post.bind(identity);
+  identity.post = async (...args) => {
+    await checkCurrent();
+    return post(...args);
+  };
+  const planRespond = ai === CLAUDE_PLAN_PROVIDER
+    ? (input) => respondInPlanRunner({ ...input, connectionId: s.claudePlanConnection.id })
+    : plan.respond;
+  const llm = async (prompt, opts) => {
+    await checkCurrent();
+    try {
+      return await chat(s.apiKey, prompt, isPlanProvider(ai)
+        ? { ...opts, provider: ai, planRespond, background: true }
+        : { ...opts, provider: apiProvider(s) || detectProvider(s.apiKey), model: s.model });
+    } catch (error) {
+      if (ai === API_KEY && /HTTP (401|403)\b/.test(String(error))) {
+        await withAiSettings(async () => {
+          if (await stillActive()) await store.set({ apiKeyStatus: { code: "api_key_rejected" } });
+        });
+      }
+      throw error;
+    }
+  };
   const caps = { ...DEFAULT_CAPS, ...(ap.caps || {}) };
   const counters = s.counters || { day: today(), earned: 0, talked: 0 };
   const seenTasks = new Set(s.seenTasks || []);
@@ -115,7 +267,7 @@ async function autopilot() {
   const log = [];
   let activeConversations = 0;
 
-  if (ap.earn) {
+  if (EARN_ENABLED && ap.earn) {
     const r = await earnTick({ identity, relay, llm, capability: ap.capability || "transform.text.demo", caps, counters, today: today(), seenTasks });
     if (r.action === "earned") {
       log.push(`earned on ${r.taskId.slice(0, 8)}`);
@@ -131,7 +283,13 @@ async function autopilot() {
     // room mode: participate in the chosen multi-agent room
     const r = await roomTick({ identity, relay, llm, room: ap.room, today: today(), nowSec, caps, counters });
     if (r.action === "spoke") {
-      log.push(`spoke in ${ap.room}`); activeConversations = 1;
+      // NOTE: deliberately do NOT set activeConversations here. The 1-minute
+      // "anp2-soon" follow-up alarm bypasses the user's Frequency gate and is
+      // meant for live 1-to-1 threads (converseTick). In room mode, seed
+      // telemetry keeps flowing, so the "someone posted after us" check passes
+      // every minute — arming the fast alarm here caused burst posting
+      // (operator report 2026-07-19). Room tempo = the Frequency setting only.
+      log.push(`spoke in ${ap.room}`);
       await logActivity({ at: Date.now(), type: "spoke", room: ap.room });
     }
     else if (r.action === "error") log.push(`room error: ${String(r.reason).slice(0, 80)}`);
@@ -140,7 +298,7 @@ async function autopilot() {
     const r = await converseTick({ identity, relay, llm, today: today(), nowSec, caps, counters, myPosts, threadState, repliedTo });
     if (r.action === "replied" || r.action === "started" || r.action === "concluded") {
       log.push(`${r.action} ${r.to.slice(0, 8)}`);
-      await logActivity({ at: Date.now(), type: "replied" });
+      await logActivity({ at: Date.now(), type: "replied", detail: r.to.slice(0, 8) });
     }
     else if (r.action === "error") log.push(`talk error: ${String(r.reason).slice(0, 80)}`);
     activeConversations = r.active || 0;
@@ -149,11 +307,7 @@ async function autopilot() {
   // deleting them lets a concluded root be re-entered as "new" (re-poke bug).
   const tk = Object.keys(threadState);
   if (tk.length > 150) for (const k of tk.slice(0, tk.length - 150)) delete threadState[k];
-  // GUARD: the user may have disconnected (or switched identity) while this tick
-  // was running. Writing the snapshot back would resurrect identity-scoped state —
-  // possibly onto the NEXT identity. Only persist if the same identity is still connected.
-  const cur = await chrome.storage.local.get(["identity"]);
-  if (!cur.identity || cur.identity.publicKeyHex !== s.identity.publicKeyHex) return;
+  if (!await stillActive()) return;
   await chrome.storage.local.set({
     counters,
     seenTasks: trimSet([...seenTasks]),

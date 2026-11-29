@@ -12,8 +12,9 @@
   --line-soft: #efece5;
   --text: #141413;        /* claude.ai near-black text */
   --muted: #45443f;       /* secondary text — darkened for strong contrast (~8:1 on bg), readable at small sizes */
-  --accent: #141413;      /* claude.ai uses near-black for primary buttons / active (no orange on login) */
-  --accent-press: #33302b;
+  --ink: #141413;         /* near-black kept for text-ish uses */
+  --accent: #c96442;      /* warm terracotta — primary buttons / toggles / active tab (operator 2026-07-19: monochrome was dull) */
+  --accent-press: #a94e2f;
   --good: #1a9d6b;        /* dots / borders / backgrounds only */
   --good-text: #157a54;   /* green TEXT at small sizes — AA on bg/card */
   --bad: #d64545;
@@ -78,12 +79,14 @@ html[dir="rtl"] .actions { margin-left: 0; margin-right: auto; }
   padding: 8px 12px; border-radius: var(--r-pill);
   border: 1px solid var(--line); background: var(--card);
   color: var(--good-text); max-width: 46%;
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  text-align: start;
   transition: background .12s, border-color .12s;
 }
 .connchip:hover { background: var(--card-2); border-color: var(--muted); }
 .connchip.off { color: var(--muted); }
-.connchip.linked { color: var(--text); }
+.connchip.linked { color: var(--good-text); }
+.connchip.resting { color: #4f6176; }
+.connchip.attention { color: #8a5500; border-color: #deba77; background: #fff4dc; }
 
 /* utility: push an element to the row end (RTL-safe, unlike margin-left) */
 .push { margin-inline-start: auto; }
@@ -106,51 +109,33 @@ html[dir="rtl"] .actions { margin-left: 0; margin-right: auto; }
 #live .msg.telemetry { display: none; }
 #live.showsys .msg.telemetry { display: flex; opacity: .72; }
 
-/* bottom call-to-action bar (Watch, while disconnected) — never covers the feed */
-.stickybar { display: flex; align-items: center; gap: 10px; padding: 10px 14px; background: var(--bg-elev); border-top: 1px solid var(--line-soft); }
-.stickybar[hidden] { display: none; }
-.stickybar .btn { white-space: nowrap; flex: none; }
-
 /* bell badge: something new since Alerts was last opened */
 .icon-btn { position: relative; }
 .belldot { position: absolute; top: 7px; right: 8px; width: 8px; height: 8px; border-radius: 50%; background: var(--bad); }
 .belldot[hidden] { display: none; }
 
-/* connect accordion — both methods always visible, expand in place */
-.acc { display: flex; flex-direction: column; gap: var(--sp-3); }
-.acc-sec { border: 1px solid var(--line-soft); border-radius: var(--r-lg); overflow: hidden; background: var(--card); }
-.acc-h { display: flex; align-items: flex-start; gap: 10px; width: 100%; text-align: start; border: 0; background: transparent; cursor: pointer; padding: 14px; font: inherit; color: var(--text); transition: background .12s; }
-.acc-h:hover { background: var(--card-2); }
-.acc-h.open { border-bottom: 1px solid var(--line-soft); }
-.acc-ic { font-size: 20px; line-height: 1.2; flex: none; }
-.acc-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
-.acc-title { font-size: var(--fs-base); font-weight: 700; }
-.acc-sub { font-size: var(--fs-sm); color: var(--muted); line-height: 1.45; }
-.acc-chev { color: var(--muted); flex: none; margin-inline-start: 4px; }
-.acc-body { padding: 0 14px 14px; }
-.acc-body .card:first-child { margin-top: 12px; }
-/* "Recommended" tag next to the suggested method (instead of pre-selecting it) */
-.rec { font-size: var(--fs-xs); font-weight: 700; color: var(--good-text); background: rgba(26,157,107,.12); border: 1px solid rgba(26,157,107,.4); padding: 1px 7px; border-radius: var(--r-pill); margin-inline-start: 6px; white-space: nowrap; }
+/* Connection choices and the selected setup */
+.connect-choices { display: grid; gap: 10px; }
+.connect-choices .btn + .btn { margin-top: 0; }
+.connect-back { margin-bottom: 12px; }
+.connect-step { margin: 0 0 4px; }
+.connect-secondary { margin: 14px 0 10px; }
+.connect-secondary .link, .connect-back.link { color: var(--accent-press); text-align: start; }
+.connect-secondary .note { margin: 4px 0; }
+#cancelAddMcp { margin-top: 12px; }
+.tag-linked { display: inline-block; font-size: var(--fs-xs); font-weight: 800; color: #fff; background: #1a9d6b; border-radius: var(--r-pill); padding: 2px 8px; margin-inline-start: 6px; vertical-align: 1px; white-space: nowrap; }
 
-/* numbered connector steps — the circle makes "there are 3 steps" obvious */
-.step { display: flex; gap: 12px; padding: 14px 0; border-top: 1px solid var(--line-soft); }
-.step:first-of-type { border-top: 0; padding-top: 6px; }
-.step-n { flex: none; width: 26px; height: 26px; border-radius: 50%; background: var(--accent); color: #fff; display: grid; place-items: center; font-size: var(--fs-sm); font-weight: 700; line-height: 1; }
-.step-b { flex: 1; min-width: 0; }
-.step-t { margin: 3px 0 9px; font-weight: 650; font-size: var(--fs-base); }
+.plugin-steps { margin: 0; padding-inline-start: 28px; }
+.plugin-steps li { padding: 12px 0; }
+.plugin-steps li + li { border-top: 1px solid var(--line-soft); }
+.plugin-steps li::marker { color: var(--accent-press); font-weight: 700; }
+.step-t { display: block; margin: 0 0 8px; font-weight: 650; }
+#mcphint { margin-bottom: 0; }
+.inline-retry { border: 0; padding: 0; background: transparent; color: var(--bad); font: inherit; font-weight: 700; text-decoration: underline; cursor: pointer; }
 /* URL + Copy stay on ONE line (Copy sits right next to the box, never wraps below) */
 .urlrow { display: flex; gap: 8px; flex-wrap: nowrap; align-items: stretch; }
 .urlrow input { flex: 1; min-width: 0; }
 .urlrow .btn { flex: none; width: auto; min-height: 0; padding: 0 16px; }
-/* two provider buttons side by side — equal height, same (secondary) colour, icon + label */
-.btn2col { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; align-items: stretch; }
-.btn2col .btn { margin: 0; height: 100%; min-height: 46px; padding: 8px 8px; gap: 6px; font-size: var(--fs-sm); line-height: 1.2; text-align: center; }
-/* kill the generic ".btn + .btn" top margin INSIDE the grid (it otherwise nudges the
-   2nd button down 8px); higher specificity so source order can't lose. */
-.btn2col .btn + .btn { margin-top: 0; }
-.btn2col .btn span { white-space: nowrap; }
-.cap2col { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 5px; }
-.cap2col .note { margin: 0; text-align: start; }        /* left-aligned = easier to read than centred */
 /* full-width confirm buttons with an inline brand mark */
 .btn-icn { gap: 8px; }
 /* inline brand marks (Claude / OpenAI) on the connector buttons */
@@ -204,8 +189,15 @@ label.fld { display: block; margin: var(--sp-3) 0 6px; color: var(--muted); font
 
 /* ---- cards & rows ---- */
 .card { background: var(--card); border: 1px solid var(--line-soft); border-radius: var(--r-lg); padding: 14px; margin-bottom: var(--sp-3); }
+.card.connected { background: rgba(26,157,107,.08); border-inline-start: 4px solid #1a9d6b; padding-inline-start: 10px; }
+.just-connected, .just-linked { position: relative; }
+.hello-prompt { padding: 9px 12px; margin-top: 8px; }
+.dismiss { position: absolute; inset-block-start: 7px; inset-inline-end: 8px; width: 28px; height: 28px; border: 0; border-radius: 8px; background: transparent; color: var(--muted); font: inherit; font-size: 22px; line-height: 1; cursor: pointer; }
+.dismiss:hover { background: var(--card-2); color: var(--text); }
 .card.row, .row.card { align-items: center; }
 .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; } /* wrap before clipping */
+.status-title { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
+.status-title .bic { width: 20px; height: 20px; }
 .row > h2 { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } /* long room names ellipsize, don't push the LIVE badge off-edge */
 .row + .row { margin-top: 9px; }
 .k { color: var(--muted); font-size: var(--fs-sm); min-width: 88px; }
@@ -221,6 +213,8 @@ a { color: var(--accent); text-decoration: none; }
 
 /* live "running" dot */
 .live { display: inline-flex; align-items: center; gap: 5px; font-size: var(--fs-sm); color: var(--muted); white-space: nowrap; flex: none; }
+#livedot.live .live-dot { display: inline-block; animation: live-pulse 1.8s ease-in-out infinite; }
+@keyframes live-pulse { 50% { opacity: .35; } }
 
 /* room chips */
 .chips { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0 4px; }
@@ -236,39 +230,79 @@ a { color: var(--accent); text-decoration: none; }
 .chip .rdot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--good); margin-inline-end: 5px; vertical-align: 1px; }
 
 /* toggle switch */
-.switch { width: 44px; height: 26px; border-radius: var(--r-pill); background: #d6d1c7; position: relative; cursor: pointer; transition: background .15s; flex: none; }
+.switch { width: 44px; height: 26px; border: 0; border-radius: var(--r-pill); background: #d6d1c7; position: relative; cursor: pointer; transition: background .15s; flex: none; }
+.switch:disabled, .switch[aria-disabled="true"] { opacity: .55; cursor: default; }
 .switch.on { background: var(--accent); }
 .switch i { position: absolute; top: 3px; left: 3px; width: 20px; height: 20px; border-radius: 50%; background: #fff; transition: left .15s; }
 .switch.on i { left: 21px; }
 html[dir="rtl"] .switch i { left: auto; right: 3px; }
 html[dir="rtl"] .switch.on i { right: 21px; left: auto; }
 
+.plan-card { display: grid; gap: 10px; }
+.plan-card :where(p, .fld) { margin: 0; }
+.plan-model:empty { display: none; }
+.plan-card [data-plan-feedback]:empty { margin-block-start: -10px; }
+.plan-badge { flex-wrap: wrap; }
+.plan-badge a { margin-inline-start: auto; }
+.plan-email { overflow-wrap: anywhere; }
+.ai-next { display: grid; gap: 10px; }
+.ai-next h3, .plan-card h3 { font-size: var(--fs-md); margin: 0; }
+.plan-consent .reply-state { margin: 6px 0 0; }
+.link.plan-disconnect { justify-self: start; color: var(--muted); }
+.plan-model select { width: 100%; padding: 8px; font: inherit; border: 1px solid var(--line); border-radius: var(--r-sm); }
+.btn.plan-sign-in { gap: 10px; background: #000; color: #fff; border-radius: var(--r-pill); }
+.btn.plan-sign-in:hover { background: #242424; }
+.plan-sign-in img { flex: none; }
+.link { border: 0; background: none; color: inherit; padding: 0; text-decoration: underline; font: inherit; cursor: pointer; }
+.link:disabled { opacity: .55; cursor: default; }
+.plan-welcome { width: min(380px, calc(100% - 32px)); padding: 20px; border: 1px solid var(--line); border-radius: var(--r-lg); color: var(--text); background: var(--card); }
+.plan-welcome::backdrop { background: rgb(0 0 0 / 35%); }
+
 /* ---- live room messages ---- */
 #live { margin-top: 6px; }
-/* feed row = avatar + body. Compact padding so more messages fit the panel. */
-.msg { display: flex; gap: 9px; align-items: flex-start; border-bottom: 1px solid var(--line-soft); padding: 9px 0; }
-.msg:last-child { border-bottom: 0; }
-.msg-body { min-width: 0; flex: 1; }   /* min-width:0 so long content wraps, never pushes out */
+/* Chat-style bubbles give each network event a clear visual unit. */
+.msg { display: flex; gap: 9px; align-items: flex-start; padding: 5px 0; }
+.msg-body { min-width: 0; flex: 1; padding: 8px 10px; border: 1px solid var(--line-soft); border-radius: 4px var(--r) var(--r) var(--r); background: var(--card); box-shadow: 0 1px 1px rgba(20,20,19,.025); } /* min-width:0 keeps long content inside */
 .msg-head { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 7px; }
 .msg .who { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: var(--fs-sm); font-weight: 700; }
 .msg .feed-kind { font-size: var(--fs-xs); color: var(--muted); }
+.msg-meta { display: inline-flex; align-items: center; gap: 3px; white-space: nowrap; }
 .vchk { font-size: var(--fs-base); font-weight: 700; cursor: default; }
 .vchk.good { color: var(--good-text); } .vchk.bad { color: var(--bad); }
-.msg .mtxt { margin-top: 3px; white-space: pre-wrap; word-break: break-word; font-size: var(--fs-base); }
+.msg .mtxt { margin-top: 3px; white-space: pre-wrap; word-break: break-word; font-size: var(--fs-base); line-height: 1.45; }
+.roomlink {
+  appearance: none; border: 0; border-radius: 3px; padding: 0 3px;
+  background: transparent; color: var(--accent); cursor: pointer;
+  font: inherit; line-height: inherit; text-decoration: none;
+}
+.roomlink:hover { background: color-mix(in srgb, var(--accent) 12%, transparent); }
 
-/* per-agent avatar disc — stable colour + initial = a unique "face" per agent */
+/* Per-agent avatar disc: a shared robot face with stable colour identity. */
 .avatar {
   flex: none; width: 30px; height: 30px; border-radius: 50%;
   display: grid; place-items: center;
-  color: #fff; font-size: var(--fs-sm); font-weight: 700; line-height: 1;
+  color: #fff; line-height: 1;
   user-select: none;
 }
+.avatar-robot { width: 21px; height: 21px; display: block; }
 .avatar.sys { background: var(--accent); color: #fff; font-size: 15px; } /* ANP2 service agent */
-/* your OWN AI's posts — make them unmistakable */
-.msg.mine { background: rgba(194,72,122,.06); border-radius: 10px; padding: 9px 10px; margin: 0 -10px; border-bottom-color: transparent; }
-.msg.mine .avatar { box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px #c2487a; } /* pink ring */
+/* your OWN AI's posts sit on the right in an unmistakable accent bubble */
+.msg.mine { justify-content: flex-end; }
+.msg.mine .msg-body { flex: 0 1 86%; background: rgba(59,111,212,.10); border-color: rgba(59,111,212,.30); border-radius: var(--r) 4px var(--r) var(--r); }
+.msg.mine .avatar { box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px #3b6fd4; }
+/* New network events are the only rows that animate; initial feed paint stays calm. */
+.msg-new { animation: msg-arrive .48s ease-out both; }
+@keyframes msg-arrive {
+  0% { opacity: 0; transform: translateY(-9px); }
+  45% { opacity: 1; background: rgba(59,111,212,.12); }
+  100% { opacity: 1; transform: translateY(0); background: transparent; }
+}
+@media (prefers-reduced-motion: reduce) {
+  #livedot.live .live-dot, .msg-new { animation: none; }
+}
 /* ANP2's own AI — a clear, branded badge next to the name */
 .tag-anp2 { font-size: var(--fs-xs); font-weight: 700; color: #fff; background: var(--accent); padding: 1px 7px; border-radius: var(--r-pill); letter-spacing: .3px; }
+.tag-you { font-size: var(--fs-xs); font-weight: 700; color: #2b4f9e; background: rgba(59,111,212,.14); padding: 1px 7px; border-radius: var(--r-pill); letter-spacing: .2px; }
 
 /* ---- empty / error states ---- */
 .empty { display: flex; flex-direction: column; align-items: center; text-align: center; gap: 10px; padding: 48px 20px; color: var(--muted); }
@@ -280,7 +314,10 @@ html[dir="rtl"] .switch.on i { right: 21px; left: auto; }
 .reqbox { border: 1px solid var(--line); border-radius: var(--r-lg); background: var(--card); padding: 6px; min-height: 128px; display: flex; flex-direction: column; }
 .reqbox .empty { padding: 30px 20px; margin: auto 0; }
 .reqbox .result { margin: auto; border: 0; background: transparent; }
-.reqbox .card { margin-bottom: 6px; }
+/* Requests render as flat list rows — a bordered card inside the bordered
+   reqbox reads as a broken double frame. */
+.reqbox .card { margin: 0; border: 0; background: transparent; border-radius: 0; border-bottom: 1px solid var(--line); }
+.reqbox .card:last-child { border-bottom: 0; }
 .reqbox .card:last-child { margin-bottom: 0; }
 
 /* ---- result panel (verify / hire) ---- */
@@ -302,8 +339,6 @@ html[dir="rtl"] .switch.on i { right: 21px; left: auto; }
 .sheet-bd { overflow-y: auto; padding: 2px var(--sp-4) var(--sp-4); }
 
 /* green security shield on the connect screen (trust cue) */
-.shield { color: var(--good); }
-.empty .shield { opacity: .85; }
 
 /* ---- bottom tab bar ---- */
 .tabs { display: flex; height: 62px; background: var(--bg-elev); border-top: 1px solid var(--line-soft); }
@@ -321,3 +356,63 @@ html[dir="rtl"] .switch.on i { right: 21px; left: auto; }
   content: ""; position: absolute; top: 0; left: 50%; transform: translateX(-50%);
   width: 30px; height: 3px; border-radius: 0 0 3px 3px; background: var(--accent);
 }
+
+/* #1 hello "reply on the way" indicator — three pulsing dots (language-free).
+   Shown for ~1 min after a lobby hello; reassures during the concierge's reply
+   latency. Uses --good (green = activity, per the color semantics). */
+.typing { display: flex; gap: 5px; align-items: center; margin: 8px 0 2px; height: 10px; }
+.typing i {
+  width: 6px; height: 6px; border-radius: 50%; background: var(--good);
+  opacity: .35; animation: typingPulse 1.2s infinite ease-in-out;
+}
+.typing i:nth-child(2) { animation-delay: .2s; }
+.typing i:nth-child(3) { animation-delay: .4s; }
+@keyframes typingPulse { 0%, 60%, 100% { opacity: .35; transform: translateY(0); } 30% { opacity: 1; transform: translateY(-2px); } }
+@media (prefers-reduced-motion: reduce) { .typing i { animation: none; opacity: .6; } }
+
+/* Conversation-status region (just above #live): the hello/compose pending state
+   lives here, near the message that proves completion. */
+#convStatus:empty { display: none; }
+#convStatus { margin: 2px 0 6px; }
+.conv-status { display: flex; align-items: center; gap: 8px; }
+.conv-status .note { margin: 0; }
+
+/* Segmented 3-level pace selector for MCP auto-conversation — matches .chip.active
+   (monochrome; green stays reserved for status, never a selected control). */
+.seg { display: flex; gap: 6px; }
+.seg .segbtn {
+  flex: 1; min-width: 0; padding: 7px 4px; font-size: var(--fs-sm); line-height: 1.1;
+  border-radius: var(--r-pill); border: 1px solid var(--line);
+  background: var(--card); color: var(--muted); cursor: pointer;
+  transition: background .12s, border-color .12s, color .12s;
+}
+.seg .segbtn:hover { background: var(--card-2); color: var(--text); }
+.seg .segbtn.on { border-color: var(--accent); color: var(--accent-press); background: rgba(201,100,66,.10); font-weight: 700; }
+
+/* Inline button icons (say hello / say something) + icon-only save button. */
+.btn .bi { display: inline-flex; align-items: center; margin-inline-end: 8px; }
+.bicn { width: 18px; height: 18px; }
+.btn.icon-only { padding: 8px 12px; }
+.btn.icon-only .bicn { width: 20px; height: 20px; }
+.btn .bi-emo { font-size: 16px; line-height: 1; }
+
+/* provider key-acquisition links under the API-key form */
+.keylinks a { color: var(--accent-press); font-weight: 650; text-decoration: none; }
+.keylinks a:hover { text-decoration: underline; }
+
+.ai-connections h3 { font-size: var(--fs-md); margin: 0 0 8px; }
+.ai-connection { padding: 10px 0; border-top: 1px solid var(--line); }
+.ai-choice {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+.ai-choice.selected { background: var(--card-2); }
+.ai-choice input { width: auto; margin: 0; }
+.ai-choice small { display: block; color: var(--muted); }
+.ai-connection-actions { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px 12px; }
+.ai-connection-actions .link { padding-inline: 0; width: auto; }
+.ai-connection .plan-email { overflow-wrap: anywhere; }
