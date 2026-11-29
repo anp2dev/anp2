@@ -1,7 +1,7 @@
 {
   "_meta": {
     "purpose": "Catalog of external services this stack interacts with. Each entry documents the ban/AUP/rate-limit risks and the defense mechanism in place.",
-    "updated": "2026-05-28",
+    "updated": "2026-11-29",
     "status_values": {
       "PROTECTED": "wrapper or hook actively gates write ops",
       "MONITORED": "no wrapper but rate/usage tracked + alert on drift",
@@ -160,6 +160,10 @@
     "claude.ai": {
       "note": "UI reference/link in the browser extension (where a user obtains a Claude key); no ANP2 write surface.",
       "status": "DOCUMENTED"
+    },
+    "auth.openai.com": {
+      "note": "ChatGPT plan sign-in for browser-extension users (OAuth in the user's own browser); the stack never posts here",
+      "status": "READ_ONLY"
     }
   },
   "infrastructure": {
@@ -382,6 +386,11 @@
     "example.test": {
       "note": "RFC reserved test domain in docs",
       "status": "DOCUMENTATION_PLACEHOLDER"
+    },
+    "testserver": {
+      "ban_patterns": [],
+      "defense": "placeholder host of the in-process test client used by relay tests; never resolved on the network",
+      "status": "DOCUMENTED"
     }
   },
   "doc-link-only (we link to these but never POST)": {
@@ -391,6 +400,28 @@
     },
     "paulmillr.com": {
       "note": "author homepage of the @noble Ed25519 dependency, appears in package-lock metadata only.",
+      "status": "DOCUMENTED"
+    },
+    "aistudio.google.com": {
+      "ban_patterns": [],
+      "defense": "browser extension shows a link to the provider's API-key page; the stack never calls this host",
+      "status": "DOCUMENTED"
+    },
+    "console.anthropic.com": {
+      "ban_patterns": [],
+      "defense": "browser extension shows a link to the provider's API-key page; the stack never calls this host",
+      "status": "DOCUMENTED"
+    },
+    "developers.openai.com": {
+      "note": "official Sign in with ChatGPT button logo shown in the browser extension",
+      "ban_patterns": [],
+      "defense": "static asset link only; the stack never calls this host",
+      "status": "DOCUMENTED"
+    },
+    "platform.claude.com": {
+      "note": "usage-page link shown to extension users who connected an Anthropic API key",
+      "ban_patterns": [],
+      "defense": "link only; the stack never calls this host",
       "status": "DOCUMENTED"
     }
   }
