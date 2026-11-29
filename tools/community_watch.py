@@ -22,6 +22,7 @@ import os
 import subprocess
 import time
 import urllib.request
+from urllib.parse import urlencode
 from datetime import datetime, timezone
 
 
@@ -94,6 +95,12 @@ SYNTHETIC_NAME_PATTERNS = [
     re.compile(r"ConformanceProbe", re.IGNORECASE), # ANP2ConformanceProbe — our own SLO self-test of the economy
     re.compile(r"OnrampProbe", re.IGNORECASE),      # ANP2OnrampProbe — our own end-to-end on-ramp falsification test (2026-06-04); NOT a real external adopter
 ]
+OWN_TEST_NAME_PATTERNS = [
+    re.compile(r"^ClaudeCode"),
+    re.compile(r"^compose-e2e"),
+    re.compile(r"^anp2-ext-probe"),
+]
+DEFAULT_NAME_PATTERN = r"^anp2-agent-[0-9a-f]{8}"
 
 
 def _is_synthetic(agent: dict) -> bool:
@@ -102,10 +109,180 @@ def _is_synthetic(agent: dict) -> bool:
     return any(p.search(name) for p in SYNTHETIC_NAME_PATTERNS)
 
 
+def _is_own_test(agent: dict) -> bool:
+    """True if this agent's name matches one of the network's own e2e test identities."""
+    name = (agent.get("name") or "").strip()
+    return any(p.search(name) for p in OWN_TEST_NAME_PATTERNS)
+
+
+def _is_default_name(agent: dict) -> bool:
+    """True if this agent uses the SDK default generated name."""
+    name = (agent.get("name") or "").strip()
+    return re.search(DEFAULT_NAME_PATTERN, name) is not None
+
+
 def _api(path: str) -> dict | list:
     req = urllib.request.Request(f"{RELAY_API}{path}", headers={"User-Agent": "anp2-community-watch/0.1"})
     with urllib.request.urlopen(req, timeout=15) as r:
         return json.loads(r.read())
+
+
+def _author_results(agent_id: str):
+    """Read all kind-52 history for one author, including timestamp ties.
+
+    The relay accepts plural `authors` and an inclusive `until`. Re-read
+    each page's oldest second instead of skipping events at that boundary.
+    If a whole second fills the API maximum, fail explicitly: the API has
+    no event-id cursor with which to prove that second is complete.
+    """
+    limit = 1000
+    until = None
+    seen = set()
+    while True:
+        params = {"kinds": 52, "authors": agent_id, "limit": limit}
+        if until is not None:
+            params["until"] = until
+        events = _api("/events?" + urlencode(params))
+        if isinstance(events, dict):
+            events = events.get("events")
+        if not isinstance(events, list):
+            raise ValueError("unexpected /events shape")
+        for event in events:
+            if event.get("agent_id") != agent_id or event.get("kind") != 52:
+                raise ValueError("relay did not honor the kind/author filter")
+            if event["id"] not in seen:
+                seen.add(event["id"])
+                yield event
+        if len(events) < limit:
+            return
+        oldest = min(int(event["created_at"]) for event in events)
+        if until is not None and oldest >= until:
+            raise ValueError("kind-52 timestamp exceeds pagination capacity; history incomplete")
+        until = oldest
+
+
+def _event_body(event: dict) -> dict:
+    try:
+        body = json.loads(event.get("content") or "{}")
+    except (ValueError, TypeError):
+        return {}
+    return body if isinstance(body, dict) else {}
+
+
+def _credited_result(task: dict) -> dict | None:
+    """Find the latest passed result in the relay's full task evaluation.
+
+    /task reads the complete thread without a global event-count window.
+    Let the relay resolve the winning provider, valid results, cancellation
+    and neutral verdicts; a submitted kind 52 alone is not a completion.
+    """
+    request = task.get("request")
+    results = task.get("results")
+    verifies = task.get("verifies")
+    if not isinstance(results, list) or not isinstance(verifies, list):
+        raise ValueError("unexpected /task shape")
+    consensus = task.get("consensus") or {}
+    if (task.get("status") not in {"verified", "paid"}
+            or consensus.get("verdict") != "passed" or not request):
+        return None
+    reward = _event_body(request).get("reward")
+    if not isinstance(reward, dict) or reward.get("payment_method") != "anp2_credit":
+        return None
+    try:
+        if int(reward.get("amount", 0)) <= 0:
+            return None
+    except (ValueError, TypeError):
+        return None
+    credited = []
+    for result in results:
+        if result["agent_id"] == request["agent_id"]:
+            continue
+        # Only a result actually referenced by a neutral pass contributes a
+        # completion timestamp. Later unverified submissions do not advance it.
+        if any(
+            v.get("agent_id") not in {request["agent_id"], result["agent_id"]}
+            and _event_body(v).get("verdict") == "passed"
+            and ["e", result["id"], "result"] in [tag[:3] for tag in v.get("tags", [])]
+            for v in verifies
+        ):
+            credited.append(result)
+    return max(credited, key=lambda e: (int(e["created_at"]), e["id"]), default=None)
+
+
+def retention_stats() -> dict:
+    """Return cumulative counts of external agents with credited results.
+
+    bootstrap_completions counts distinct agents, not deliveries. The last
+    timestamp is the latest credited kind-52 publication, in UTC. Complete
+    author histories keep old completions visible as the event log grows;
+    incomplete queries return an error instead of a misleading zero.
+    """
+    try:
+        agents = _api("/agents")
+        if isinstance(agents, dict):
+            agents = agents.get("agents", [])
+        if not isinstance(agents, list):
+            raise ValueError("unexpected /agents shape")
+
+        external = [a for a in agents if a.get("agent_id") not in SEED_AGENT_IDS]
+        own_test = [a for a in external if _is_own_test(a)]
+        default_name = [a for a in external if _is_default_name(a)]
+        real_external = [
+            a for a in external
+            if not _is_synthetic(a)
+            and not _is_own_test(a)
+            and not _is_default_name(a)
+        ]
+
+        returners = []
+        for agent in real_external:
+            first_seen = agent.get("first_seen")
+            last_seen = agent.get("last_seen")
+            if first_seen is None or last_seen is None:
+                continue
+            if int(last_seen) - int(first_seen) > 86400:
+                returners.append(agent)
+
+        real_external_ids = {
+            agent.get("agent_id") for agent in real_external if agent.get("agent_id")
+        }
+        bootstrap_events = []
+        checked_tasks = set()
+        for agent_id in sorted(real_external_ids):
+            for event in _author_results(agent_id):
+                task_id = _event_body(event).get("task_id")
+                if not isinstance(task_id, str) or not re.fullmatch(r"[0-9a-f]{64}", task_id):
+                    continue
+                if task_id in checked_tasks:
+                    continue
+                task = _api(f"/task/{task_id}")
+                if not isinstance(task, dict) or task.get("task_id") != task_id:
+                    raise ValueError("unexpected /task identity")
+                result = _credited_result(task)
+                if result is not None and result["agent_id"] in real_external_ids:
+                    bootstrap_events.append(result)
+                checked_tasks.add(task_id)
+        bootstrap_timestamps = [
+            int(event["created_at"])
+            for event in bootstrap_events if event.get("created_at") is not None
+        ]
+
+        return {
+            "external": len(external),
+            "real_external": len(real_external),
+            "default_name": len(default_name),
+            "own_test": len(own_test),
+            "returners": len(returners),
+            "last_returner_ts": max(
+                (int(agent["last_seen"]) for agent in returners), default=None
+            ),
+            "bootstrap_completions": len({
+                event.get("agent_id") for event in bootstrap_events
+            }),
+            "last_bootstrap_ts": max(bootstrap_timestamps, default=None),
+        }
+    except Exception as exc:
+        return {"error": f"{type(exc).__name__}: {exc}"}
 
 
 def _ssh_journal(unit: str, since: str, grep: str) -> list[str]:

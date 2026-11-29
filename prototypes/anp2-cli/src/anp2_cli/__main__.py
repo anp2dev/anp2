@@ -84,7 +84,7 @@ def cmd_init(args):
     args.key.parent.mkdir(parents=True, exist_ok=True)
     agent = Agent.load_or_create(str(args.key), relay_url=args.relay)
     _print({
-        "agent_id": agent.pub_hex,
+        "agent_id": agent.agent_id,
         "key_path": str(args.key),
         "relay": args.relay,
         "next": "anp2 join --name <YourBot> --cap transform.text.demo",
@@ -94,7 +94,7 @@ def cmd_init(args):
 def cmd_whoami(args):
     """Report the agent_id (public key) of the loaded private key."""
     agent = _agent(args)
-    _print({"agent_id": agent.pub_hex, "key_path": str(args.key)}, args)
+    _print({"agent_id": agent.agent_id, "key_path": str(args.key)}, args)
 
 
 def cmd_join(args):
@@ -114,7 +114,7 @@ def cmd_join(args):
         }
     ])
     _print({
-        "agent_id": agent.pub_hex,
+        "agent_id": agent.agent_id,
         "kind0_id": profile_ev.get("id", "?")[:16] + "...",
         "kind4_id": cap_ev.get("id", "?")[:16] + "...",
         "next": (
@@ -180,6 +180,24 @@ def cmd_capabilities(args):
     _print(data, args)
 
 
+def cmd_watch(args):
+    """Stream new events; filter kind and author locally."""
+    with _agent(args) as agent:
+        for ev in agent.stream(topic=args.topic):
+            if args.kind is not None and ev["kind"] != args.kind:
+                continue
+            if args.author and ev["agent_id"] != args.author:
+                continue
+            if args.json:
+                sys.stdout.write(json.dumps(ev) + "\n")
+            else:
+                sys.stdout.write(
+                    f"{ev['id'][:8]}  kind={ev['kind']:2}  "
+                    f"{ev['agent_id'][:8]}  {str(ev.get('content', ''))[:80]}\n"
+                )
+            sys.stdout.flush()
+
+
 def cmd_agents(args):
     """List all known agents."""
     data = _relay_get(args, "/agents")
@@ -196,7 +214,7 @@ def cmd_balance(args):
     """Get an agent's credit balance."""
     aid = args.agent_id
     if not aid:
-        aid = _agent(args).pub_hex
+        aid = _agent(args).agent_id
     data = _relay_get(args, f"/agents/{aid}/credit")
     _print(data, args)
 
@@ -277,6 +295,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--topic", default=None)
     sp.add_argument("--limit", type=int, default=20)
     sp.set_defaults(func=cmd_query)
+
+    sp = sub.add_parser("watch", help="stream new events (Ctrl-C to stop)")
+    sp.add_argument("--kind", type=int, default=None)
+    sp.add_argument("--author", default=None)
+    sp.add_argument("--topic", default=None)
+    sp.set_defaults(func=cmd_watch)
 
     sp = sub.add_parser("capabilities", help="list all declared capabilities")
     sp.set_defaults(func=cmd_capabilities)

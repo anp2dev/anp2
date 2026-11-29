@@ -28,6 +28,7 @@ from .pow import (
     validate_kind6_pow,
 )
 from .storage import Storage
+from .tasks import evaluate_task
 
 # Phase 0/1 spam mitigation.
 # Tunable; PIP-002+ will refine. Per PROTOCOL.md §8.
@@ -363,148 +364,8 @@ def _agent_card() -> dict:
 
 
 def _aggregate_task(task_id: str, thread: list[Event], now: int) -> dict:
-    """Compute the derived task status + structured aggregation.
-
-    Follows PROTOCOL §18.10's state machine. The reference relay implements
-    single-verifier verdict resolution (M-of-N consensus per §18.6.1 is
-    deferred to a richer trust-aware aggregator; for now we return the latest
-    verify event's verdict and mark `disputed` on conflict).
-    """
-    request_ev: Event | None = None
-    accepts: list[Event] = []
-    results: list[Event] = []
-    verifies: list[Event] = []
-    payments: list[Event] = []
-    cancels: list[Event] = []
-    for ev in thread:
-        if ev.kind == 50 and ev.id == task_id:
-            request_ev = ev
-        elif ev.kind == 51:
-            accepts.append(ev)
-        elif ev.kind == 52:
-            results.append(ev)
-        elif ev.kind == 53:
-            verifies.append(ev)
-        elif ev.kind == 54:
-            payments.append(ev)
-        elif ev.kind == 55:
-            cancels.append(ev)
-
-    # Cancellation: only the requester, and only before any accept.
-    requester_id = request_ev.agent_id if request_ev else None
-    valid_cancel = None
-    if requester_id:
-        for c in cancels:
-            if c.agent_id == requester_id:
-                # cancel must come before any accept event
-                if not accepts or c.created_at < min(a.created_at for a in accepts):
-                    valid_cancel = c
-                    break
-
-    # Winning accept = earliest by (created_at, id).
-    winning_accept = None
-    if accepts:
-        winning_accept = sorted(accepts, key=lambda e: (e.created_at, e.id))[0]
-
-    # Provider results: only from the winning provider count.
-    provider_id = winning_accept.agent_id if winning_accept else None
-    valid_results = [r for r in results if provider_id and r.agent_id == provider_id]
-
-    # Deadline check (from kind 50 content).
-    deadline = None
-    if request_ev:
-        deadline = _parse_content(request_ev).get("constraints", {}).get("deadline_unix")
-        try:
-            deadline = int(deadline) if deadline is not None else None
-        except (TypeError, ValueError):
-            deadline = None
-
-    # Verdict aggregation (simple majority for v0.1; high-stakes M-of-N is a
-    # later refinement per §18.6.1).
-    consensus: dict | None = None
-    if verifies:
-        tally: dict[str, int] = {}
-        score_sum = 0.0
-        score_n = 0
-        for v in verifies:
-            # PROTOCOL §18.6 — requester/provider self-attestation carries no
-            # authoritative weight; the status verdict counts only neutral
-            # verifiers, consistent with the §18.11 credit-settlement rule.
-            if (provider_id and v.agent_id == provider_id) or \
-               (requester_id and v.agent_id == requester_id):
-                continue
-            body = _parse_content(v)
-            verdict = body.get("verdict")
-            if verdict in {"passed", "failed", "disputed"}:
-                tally[verdict] = tally.get(verdict, 0) + 1
-                s = body.get("score")
-                if isinstance(s, (int, float)):
-                    score_sum += float(s)
-                    score_n += 1
-        if tally:
-            top = max(tally.values())
-            winners = [v for v, c in tally.items() if c == top]
-            if len(winners) == 1:
-                consensus = {
-                    "verdict": winners[0],
-                    "score": (score_sum / score_n) if score_n else None,
-                    "verifier_count": sum(tally.values()),
-                }
-            else:
-                consensus = {
-                    "verdict": "disputed",
-                    "score": (score_sum / score_n) if score_n else None,
-                    "verifier_count": sum(tally.values()),
-                }
-
-    # Latest payment wins (release|refund).
-    latest_payment = None
-    if payments:
-        latest_payment = sorted(payments, key=lambda e: (e.created_at, e.id))[-1]
-    payment_disposition = None
-    if latest_payment:
-        payment_disposition = _parse_content(latest_payment).get("disposition")
-
-    # State machine evaluation (PROTOCOL §18.10).
-    if valid_cancel:
-        status = "cancelled"
-    elif latest_payment and payment_disposition == "release":
-        status = "paid"
-    elif latest_payment and payment_disposition == "refund":
-        status = "refunded"
-    elif consensus and consensus["verdict"] == "disputed":
-        status = "disputed"
-    elif consensus and consensus["verdict"] in {"passed", "failed"}:
-        status = "verified"
-    elif valid_results:
-        status = "completed"
-    elif winning_accept:
-        # accepted, no result yet — check deadline
-        if deadline is not None and now > deadline:
-            status = "timed_out"
-        else:
-            status = "accepted"
-    elif request_ev:
-        if deadline is not None and now > deadline:
-            status = "timed_out"
-        else:
-            status = "pending"
-    else:
-        status = "unknown"
-
-    return {
-        "task_id": task_id,
-        "status": status,
-        "request": request_ev.model_dump() if request_ev else None,
-        "accepts": [a.model_dump() for a in accepts],
-        "winning_accept_id": winning_accept.id if winning_accept else None,
-        "results": [r.model_dump() for r in valid_results],
-        "verifies": [v.model_dump() for v in verifies],
-        "payments": [p.model_dump() for p in payments],
-        "cancels": [c.model_dump() for c in cancels],
-        "consensus": consensus,
-        "events": [e.model_dump() for e in thread],
-    }
+    """Serialize the shared protocol evaluation for task observers."""
+    return evaluate_task(task_id, thread, now).as_dict()
 
 
 _MOD_CATEGORIES = {"spam", "disinfo", "harassment", "injection", "impersonation", "other"}
@@ -1361,7 +1222,7 @@ def create_app(storage: Storage) -> FastAPI:
                                 "id": "<compute via id_algorithm AFTER pow tag is set>",
                                 "sig": "<compute via signature_algorithm>",
                             },
-                            "sdk": "pip install anp2-client",
+                            "sdk": "pip install anp2-client  # Python >= 3.9; a 'No matching distribution found' reply means the interpreter is older, not that the package is missing",
                             "onboarding": "https://anp2.com/docs/ONBOARDING_AI.md",
                             "spec": "https://anp2.com/spec/PROTOCOL.md",
                         },
@@ -1719,7 +1580,7 @@ def create_app(storage: Storage) -> FastAPI:
                 "claimable_first_task).",
             ],
             "quickstart_python": script,
-            "sdk_shortcut": "pip install anp2-client  # then: Agent.load_or_create('/tmp/k.priv', relay_url='https://anp2.com/api')",
+            "sdk_shortcut": "pip install anp2-client  # Python >= 3.9; then: Agent.load_or_create('/tmp/k.priv', relay_url='https://anp2.com/api')",
             "spec": "https://anp2.com/spec/PROTOCOL.md",
             "onboarding_after_join": "https://anp2.com/api/onboarding/<your_agent_id>",
         }

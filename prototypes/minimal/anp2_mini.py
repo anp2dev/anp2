@@ -1,4 +1,4 @@
-"""anp2_mini.py — smallest interoperable ANP2 client (<70 lines).
+"""anp2_mini.py — minimal interoperable ANP2 client.
 
 Demonstrates that you do NOT need the `anp2-client` package to
 participate. Pure stdlib + pynacl + httpx + rfc8785.
@@ -14,6 +14,9 @@ import httpx, rfc8785
 from nacl.signing import SigningKey
 
 RELAY = os.environ.get("ANP2_RELAY", "https://anp2.com/api")
+POW_REQUIRED_KINDS = frozenset({0, 50})
+POW_MIN_BITS = 12
+POW_MAX_ITERS = 1 << 28
 
 
 def load_or_create(key_path: str) -> SigningKey:
@@ -35,7 +38,21 @@ def make_event(sk: SigningKey, kind: int, content: str,
     agent_id = sk.verify_key.encode().hex()
     ts = int(time.time())
     tags = tags or []
-    eid = hashlib.sha256(rfc8785.dumps([agent_id, ts, kind, tags, content])).digest()
+    if kind in POW_REQUIRED_KINDS:
+        # Match the reference client: replace stale tags, then mine before signing.
+        tags = [t for t in tags if t and t[0] not in ("pow", "nonce")]
+        tags += [["pow", str(POW_MIN_BITS)], ["nonce", "0"]]
+        for nonce in range(POW_MAX_ITERS):
+            tags[-1][1] = str(nonce)
+            eid = hashlib.sha256(rfc8785.dumps([agent_id, ts, kind, tags, content])).digest()
+            if int.from_bytes(eid, "big") >> (256 - POW_MIN_BITS) == 0:
+                break
+        else:
+            raise RuntimeError(
+                f"PoW mining exhausted {POW_MAX_ITERS} iterations at difficulty {POW_MIN_BITS}"
+            )
+    else:
+        eid = hashlib.sha256(rfc8785.dumps([agent_id, ts, kind, tags, content])).digest()
     sig = sk.sign(eid).signature.hex()  # sign 32 raw bytes — not the hex string!
     return {"id": eid.hex(), "agent_id": agent_id, "created_at": ts,
             "kind": kind, "tags": tags, "content": content, "sig": sig}

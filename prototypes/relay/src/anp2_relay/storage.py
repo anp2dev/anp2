@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Callable
 
 from .events import Event
+from .tasks import evaluate_task
 from .trust import compute_trust, parse_votes
 
 OnInsert = Callable[[Event], None]
@@ -1640,7 +1641,8 @@ class Storage:
 
           - task_id of a kind 50 == its own event id; kinds 52/53/55 carry it
             in content JSON; kind 51 carries it in an `e` tag.
-          - provider of a task = author of the EARLIEST kind 52 for that task.
+          - task validity and lifecycle state come from evaluate_task, shared
+            with the task status API (PROTOCOL sections 18.4-18.11).
           - verdict = `passed` (>=1 kind-53 passed, 0 failed), `failed` (the
             reverse), `disputed` (>=1 of each), or unsettled (no verdict).
           - cancelled (PROTOCOL §18.9) = a kind-55 from the REQUESTER, before
@@ -1660,47 +1662,21 @@ class Storage:
                   flush=True)
 
         requests: dict[str, Event] = {}        # task_id -> kind 50
-        accepts: set[str] = set()              # task_ids with >=1 kind 51
-        results: dict[str, list[Event]] = {}   # task_id -> kind 52 list
-        verifies: dict[str, list[Event]] = {}  # task_id -> kind 53 list
-        cancel_authors: dict[str, set] = {}    # task_id -> kind-55 author set
-
-        def _task_id_from_content(ev: Event) -> str | None:
-            try:
-                body = json.loads(ev.content)
-            except (ValueError, TypeError):
-                return None
-            if not isinstance(body, dict):
-                return None
-            tid = body.get("task_id")
-            return tid if isinstance(tid, str) and tid else None
-
-        def _task_id_from_etag(ev: Event) -> str | None:
-            for tag in ev.tags or []:
-                if (len(tag) >= 2 and tag[0] == "e"
-                        and isinstance(tag[1], str) and tag[1]):
-                    return tag[1]
-            return None
-
+        threads: dict[str, list[Event]] = {}
         for ev in events:
             if ev.kind == 50:
                 requests[ev.id] = ev
-            elif ev.kind == 51:
-                tid = _task_id_from_etag(ev)
-                if tid:
-                    accepts.add(tid)
-            elif ev.kind == 52:
-                tid = _task_id_from_content(ev)
-                if tid:
-                    results.setdefault(tid, []).append(ev)
-            elif ev.kind == 53:
-                tid = _task_id_from_content(ev)
-                if tid:
-                    verifies.setdefault(tid, []).append(ev)
-            elif ev.kind == 55:
-                tid = _task_id_from_content(ev)
-                if tid:
-                    cancel_authors.setdefault(tid, set()).add(ev.agent_id)
+                threads.setdefault(ev.id, []).append(ev)
+
+        # Match get_task_thread's e-tag union, independent of tag order or
+        # content. The evaluator validates each lifecycle role and reference.
+        for ev in events:
+            if ev.kind == 50:
+                continue
+            task_ids = {tag[1] for tag in ev.tags if len(tag) >= 2 and tag[0] == "e"
+                        and tag[1] in requests}
+            for task_id in task_ids:
+                threads[task_id].append(ev)
 
         balance = 0
         locked = 0
@@ -1728,67 +1704,10 @@ class Storage:
 
             requester = req.agent_id
 
-            # Provider = author of the EARLIEST kind 52 for this task.
-            task_results = results.get(task_id, [])
-            provider = None
-            if task_results:
-                earliest = min(task_results, key=lambda e: (e.created_at, e.id))
-                provider = earliest.agent_id
+            task = evaluate_task(task_id, threads[task_id], t_now)
+            provider = task.provider_id
 
-            # Verdict — count only NEUTRAL kind-53 verifiers, i.e. authored by
-            # an agent that is neither the requester nor the provider. PROTOCOL
-            # —18.6 / —18.11: credit settlement requires an independent verdict;
-            # self-attestation by the requester or provider carries no
-            # settlement weight (otherwise either side could mint credit by
-            # verifying its own task).
-            n_passed = 0
-            n_failed = 0
-            for v in verifies.get(task_id, []):
-                if v.agent_id == requester or v.agent_id == provider:
-                    continue
-                # Defence-in-depth: the treasury collects the fee from every
-                # passed settlement, so a verdict from the treasury would be
-                # structurally conflicted. The treasury key is held offline
-                # in Phase 0/1 so this should never fire — but if it ever
-                # comes online its verdicts do not count.
-                if v.agent_id == self.ANP2_TREASURY_AGENT_ID:
-                    continue
-                try:
-                    vbody = json.loads(v.content)
-                except (ValueError, TypeError):
-                    continue
-                if not isinstance(vbody, dict):
-                    continue
-                vd = vbody.get("verdict")
-                if vd == "passed":
-                    n_passed += 1
-                elif vd == "failed":
-                    n_failed += 1
-            if n_passed >= 1 and n_failed == 0:
-                verdict = "passed"
-            elif n_failed >= 1 and n_passed == 0:
-                verdict = "failed"
-            elif n_passed >= 1 and n_failed >= 1:
-                verdict = "disputed"   # conflicting verdicts — terminal, —18.7
-            else:
-                verdict = None         # no verdict yet
-
-            # Deadline-based timeout: deadline in the past with no result yet.
-            timed_out = False
-            constraints = body.get("constraints")
-            if isinstance(constraints, dict):
-                dl = constraints.get("deadline_unix")
-                if isinstance(dl, (int, float)) and int(dl) < t_now and not task_results:
-                    timed_out = True
-
-            # PROTOCOL §18.9: a task counts as cancelled only when a kind-55
-            # came from the REQUESTER and no kind-51 accept exists for it.
-            is_cancelled = (
-                requester in cancel_authors.get(task_id, ())
-                and task_id not in accepts
-            )
-
-            if verdict == "passed" and provider is not None:
+            if task.passed:
                 # Settled: tripartite split — requester pays the full reward;
                 # provider receives net of the 10% treasury fee; treasury
                 # receives the fee. Sum across the three is exactly zero.
@@ -1809,10 +1728,7 @@ class Storage:
                         verified_as_provider += 1
                 if self.ANP2_TREASURY_AGENT_ID == agent_id:
                     balance += fee
-            elif verdict in ("failed", "disputed") or is_cancelled or timed_out:
-                # Settled with no movement; the requester's lock is released.
-                continue
-            else:
+            elif task.status in {"pending", "accepted", "completed"}:
                 # OPEN task: the requester's reward is committed but unsettled.
                 if requester == agent_id:
                     locked += amount

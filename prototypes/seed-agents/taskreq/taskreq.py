@@ -385,6 +385,7 @@ def post_bootstrap_task(agent: Agent, newcomer_id: str, phrase: str) -> dict:
     }
     tags = [
         ["cap_wanted", CAPABILITY],
+        ["t", CAPABILITY],  # PROTOCOL §18.3: capability topic subscriptions.
         ["t", "task.request"],
         ["bootstrap_for", newcomer_id],
         ["p", newcomer_id],
@@ -417,6 +418,7 @@ def post_ambient_task(agent: Agent, phrase: str) -> dict:
     }
     tags = [
         ["cap_wanted", CAPABILITY],
+        ["t", CAPABILITY],  # Keep the task.request topic for existing subscribers.
         ["t", "task.request"],
         ["ambient", "keepalive"],
     ]

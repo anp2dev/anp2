@@ -5,7 +5,7 @@ Coverage:
   - Timeout path: request with deadline in the past — status `timed_out`
   - Verify-failed path: verify with verdict=failed — status `verified`
                        — refund payment — status `refunded`
-  - Multi-verifier consensus: 3 verifiers, 2 passed + 1 failed — `verified` (passed wins)
+  - Multi-verifier consensus: 3 verifiers, 2 passed + 1 failed — `disputed`
   - Multi-verifier conflict: 2 passed + 2 failed — `disputed`
   - Cancellation: request — cancel (before accept) — `cancelled`
   - Cancellation rejected: cancel after accept is recorded but ignored
@@ -293,8 +293,8 @@ def test_verify_failed_path_with_refund(tmp_path):
 # ---------- multi-verifier consensus -------------------------------------
 
 
-def test_multi_verifier_majority_consensus_passed(tmp_path):
-    """3 verifiers: 2 passed, 1 failed — consensus.verdict = passed — status verified."""
+def test_multi_verifier_mixed_verdicts_yield_disputed(tmp_path):
+    """3 verifiers: 2 passed, 1 failed — disputed under section 18.11."""
     storage = Storage(tmp_path / "tasks.db")
     client = TestClient(create_app(storage))
 
@@ -319,8 +319,8 @@ def test_multi_verifier_majority_consensus_passed(tmp_path):
         _post(client, v)
 
     r = client.get(f"/task/{task_id}").json()
-    assert r["status"] == "verified"
-    assert r["consensus"]["verdict"] == "passed"
+    assert r["status"] == "disputed"
+    assert r["consensus"]["verdict"] == "disputed"
     assert r["consensus"]["verifier_count"] == 3
     # avg score across all 3 — (0.95+0.88+0.20)/3 = 0.677
     assert 0.6 < r["consensus"]["score"] < 0.75

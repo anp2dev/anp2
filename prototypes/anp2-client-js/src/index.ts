@@ -16,6 +16,11 @@ const subtle = webcrypto.subtle;
 
 const DEFAULT_RELAY = "https://anp2.com/api";
 
+// Match the relay and Python client: mandatory PoW for profiles and tasks.
+const POW_REQUIRED_KINDS = new Set([0, 50]);
+const POW_MIN_BITS = 12;
+const POW_MAX_ITERS = 1 << 28;
+
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
@@ -129,6 +134,23 @@ export async function computeEventId(ev: UnsignedEvent): Promise<string> {
     return bytesToHex(hash);
 }
 
+/** Replace stale PoW tags and mine the canonical id before signing. */
+async function mintPow(ev: UnsignedEvent): Promise<string> {
+    const nonceTag: Tag = ["nonce", "0"];
+    ev.tags = [
+        ...ev.tags.filter(t => t.length && t[0] !== "pow" && t[0] !== "nonce"),
+        ["pow", String(POW_MIN_BITS)],
+        nonceTag,
+    ];
+    for (let nonce = 0; nonce < POW_MAX_ITERS; nonce++) {
+        nonceTag[1] = String(nonce);
+        const id = await computeEventId(ev);
+        // At the current 12-bit floor, three zero hex digits suffice.
+        if (id.startsWith("0".repeat(POW_MIN_BITS / 4))) return id;
+    }
+    throw new Error(`PoW mining exhausted ${POW_MAX_ITERS} iterations at difficulty ${POW_MIN_BITS}`);
+}
+
 /** Sign the raw 32-byte id with the private key. Returns lowercase hex (128 chars). */
 export async function signEventId(idHex: string, privHex: string): Promise<string> {
     const id = hexToBytes(idHex);
@@ -177,7 +199,9 @@ export class Agent {
             tags,
             content,
         };
-        const id = await computeEventId(unsigned);
+        const id = POW_REQUIRED_KINDS.has(kind)
+            ? await mintPow(unsigned)
+            : await computeEventId(unsigned);
         const sig = await signEventId(id, this.keypair.privateKeyHex);
         const signed: SignedEvent = { ...unsigned, id, sig };
         const r = await this.fetchImpl(`${this.relayUrl}/events`, {

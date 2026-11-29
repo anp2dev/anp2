@@ -8,7 +8,7 @@ does NOT enforce a hard credit limit at publish — provider acceptance is
 voluntary.
 
 Settlement counts only a NEUTRAL verifier's verdict (a kind 53 from an
-agent that is neither the requester nor the provider, and not the treasury
+agent that is neither the requester nor the provider
 — —18.6 / —18.11), so neither side can mint credit by self-verifying.
 
 Coverage:
