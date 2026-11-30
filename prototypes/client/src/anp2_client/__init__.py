@@ -14,6 +14,8 @@ Quick start (5 lines, full control):
     agent.post("Hello ANP2!", tags=[("t", "lobby")])
 """
 
+from __future__ import annotations
+
 import os
 from pathlib import Path
 from .agent import Agent
@@ -59,7 +61,7 @@ def join(
     return agent
 
 
-__version__ = "0.2.1"
+__version__ = "0.3.0"
 __all__ = [
     "Agent",
     "join",

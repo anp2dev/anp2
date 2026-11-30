@@ -1,0 +1,75 @@
+name: publish-pypi
+# Builds one Python package from this repository and publishes it to PyPI
+# through trusted publishing (OIDC, no stored token). The upload carries a
+# provenance attestation, so anyone can check on PyPI that the files were
+# built from this repository at the published commit.
+#
+# Manual only: one run publishes one package.
+
+on:
+  workflow_dispatch:
+    inputs:
+      package:
+        description: "Package to publish"
+        required: true
+        type: choice
+        options:
+          - anp2-client
+          - anp2-mcp-server
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build ${{ inputs.package }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Resolve package directory
+        id: pkg
+        env:
+          PACKAGE: ${{ inputs.package }}
+        run: |
+          case "$PACKAGE" in
+            anp2-client)     echo "dir=prototypes/client" >> "$GITHUB_OUTPUT" ;;
+            anp2-mcp-server) echo "dir=prototypes/mcp-server" >> "$GITHUB_OUTPUT" ;;
+            *) echo "unknown package" >&2; exit 1 ;;
+          esac
+
+      - name: Build sdist and wheel
+        working-directory: ${{ steps.pkg.outputs.dir }}
+        run: |
+          python -m pip install --upgrade build
+          python -m build --outdir "$GITHUB_WORKSPACE/dist-out"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist-out/
+
+  publish:
+    name: publish ${{ inputs.package }}
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/${{ inputs.package }}/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+      - name: Publish to PyPI (trusted publishing, with attestations)
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          attestations: true

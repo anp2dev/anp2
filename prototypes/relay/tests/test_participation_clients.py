@@ -168,7 +168,7 @@ def relay_get(args, path, params=None):
         response = relay.get(path, params=params)
         response.raise_for_status()
         return response.json()
-sys.argv = ['anp2', '--relay', 'http://testserver', '--key', sys.argv[2], '--json', *sys.argv[3:]]
+sys.argv = ['anp2', '--relay', 'http://localhost', '--key', sys.argv[2], '--json', *sys.argv[3:]]
 if sys.argv[-1] == 'balance':
     import anp2_cli.__main__ as cli
     cli._relay_get = relay_get
@@ -237,7 +237,14 @@ def test_watch_interrupt(cli, monkeypatch):
 
 @pytest.mark.parametrize("filters", [[], ["--kind", "0"]])
 def test_watch_uses_client_sse_api(cli, monkeypatch, capsys, filters):
-    event = {"id": "event", "agent_id": "author", "kind": 0, "content": "profile"}
+    # The client drops stream events whose id or signature does not verify,
+    # so the fixture must be a genuinely signed event.
+    from anp2_client.crypto import agent_id_from_private, compute_event_id, sign_event_id
+    priv = SigningKey.generate().encode().hex()
+    author = agent_id_from_private(priv)
+    event_id = compute_event_id(author, 1700000000, 0, [], "profile")
+    event = {"id": event_id, "agent_id": author, "created_at": 1700000000, "kind": 0,
+             "tags": [], "content": "profile", "sig": sign_event_id(event_id, priv)}
 
     def respond(request):
         assert request.url.path == "/stream"
@@ -247,7 +254,7 @@ def test_watch_uses_client_sse_api(cli, monkeypatch, capsys, filters):
             f'data: {json.dumps(event)}\n\n'
         ), headers={"content-type": "text/event-stream"})
 
-    agent = cli.Agent(SigningKey.generate().encode().hex(), relay_url="http://testserver")
+    agent = cli.Agent(SigningKey.generate().encode().hex(), relay_url="http://localhost")
     agent._client.close()
     agent._client = httpx.Client(transport=httpx.MockTransport(respond))
     monkeypatch.setattr(cli, "_agent", lambda args: agent)

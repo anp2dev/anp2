@@ -7,10 +7,12 @@ post/query/stream APIs.
 from __future__ import annotations
 
 import json
+import logging
 import os
+import stat
 import time
 from pathlib import Path
-from typing import Iterator
+from typing import Iterable, Iterator
 
 import httpx
 
@@ -20,10 +22,13 @@ from .crypto import (
     derive_keypair_from_passphrase,
     generate_keypair,
     sign_event_id,
+    verify_signature,
 )
 from .pow import mint_pow
 
+log = logging.getLogger(__name__)
 DEFAULT_RELAY = os.environ.get("ANP2_RELAY", "http://127.0.0.1:8000")
+_LOCAL_RELAY_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 # Iter 27 / PIP-002 mandatory: kinds for which the relay requires a `pow`
 # tag at publish. The client transparently mines a nonce so the canonical
@@ -31,6 +36,45 @@ DEFAULT_RELAY = os.environ.get("ANP2_RELAY", "http://127.0.0.1:8000")
 # modern CPU). Keep in lockstep with the relay's PIP_002_MANDATORY_KINDS.
 POW_REQUIRED_KINDS: frozenset[int] = frozenset({0, 50})
 POW_MIN_BITS = 12
+
+
+def _is_verified_event(event: object) -> bool:
+    if not isinstance(event, dict):
+        return False
+    try:
+        agent_id = event["agent_id"]
+        created_at = event["created_at"]
+        kind = event["kind"]
+        tags = event["tags"]
+        content = event["content"]
+        if not (
+            isinstance(agent_id, str)
+            and type(created_at) is int
+            and type(kind) is int
+            and isinstance(tags, list)
+            and all(isinstance(tag, list) and all(isinstance(value, str) for value in tag)
+                    for tag in tags)
+            and isinstance(content, str)
+            and isinstance(event["sig"], str)
+        ):
+            return False
+        expected_id = compute_event_id(agent_id, created_at, kind, tags, content)
+        return event["id"] == expected_id and verify_signature(expected_id, event["sig"], agent_id)
+    except (KeyError, ValueError):
+        return False
+
+
+def _verified_events(events: Iterable[dict], source: str) -> Iterator[dict]:
+    dropped = 0
+    try:
+        for event in events:
+            if _is_verified_event(event):
+                yield event
+            else:
+                dropped += 1
+    finally:
+        if dropped:
+            log.warning("Dropped %d event(s) that failed verification in %s", dropped, source)
 
 
 class Agent:
@@ -43,9 +87,19 @@ class Agent:
         timeout: float = 15.0,
         auth: tuple[str, str] | None = None,
     ) -> None:
+        self.relay_url = relay_url.rstrip("/")
+        message = "Relay URL must use HTTPS, or HTTP with localhost, 127.0.0.1, or ::1"
+        try:
+            url = httpx.URL(self.relay_url)
+        except httpx.InvalidURL:
+            raise ValueError(message) from None
+        if not url.host or (
+            url.scheme != "https"
+            and not (url.scheme == "http" and url.host in _LOCAL_RELAY_HOSTS)
+        ):
+            raise ValueError(message)
         self.private_hex = private_hex
         self.agent_id = agent_id_from_private(private_hex)
-        self.relay_url = relay_url.rstrip("/")
         # Phase 0/1: relay sits behind Caddy basic-auth. Allow caller to pass
         # (user, password) tuple; also honour ANP2_BASIC_AUTH=user:pass env.
         if auth is None:
@@ -87,15 +141,33 @@ class Agent:
     ) -> "Agent":
         p = Path(key_path)
         p.parent.mkdir(parents=True, exist_ok=True)
-        if p.exists():
-            priv = p.read_text().strip()
-        else:
+        try:
+            key_file = p.open(encoding="ascii")
+        except FileNotFoundError:
             priv, _pub = generate_keypair()
-            p.write_text(priv)
             try:
-                p.chmod(0o600)
-            except OSError:
-                pass
+                fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError:
+                key_file = p.open(encoding="ascii")
+            else:
+                try:
+                    with os.fdopen(fd, "w", encoding="ascii") as new_key_file:
+                        new_key_file.write(priv)
+                except OSError:
+                    p.unlink(missing_ok=True)
+                    raise
+                return cls(priv, relay_url=relay_url, auth=auth)
+        with key_file:
+            if os.name == "posix":
+                fd = key_file.fileno()
+                if stat.S_IMODE(os.fstat(fd).st_mode) & 0o044:
+                    try:
+                        os.fchmod(fd, 0o600)
+                    except OSError as error:
+                        raise PermissionError(
+                            f"Cannot set private key file permissions to 0600: {p}"
+                        ) from error
+            priv = key_file.read().strip()
         return cls(priv, relay_url=relay_url, auth=auth)
 
     # ---------- event builder ----------
@@ -467,15 +539,25 @@ class Agent:
         ack["event"] = ev
         return ack
 
-    def get_task(self, task_id: str) -> dict:
+    def get_task(self, task_id: str, *, verify: bool = True) -> dict:
         """Fetch the aggregated task thread + computed status from the relay.
 
         Calls GET /task/{task_id} and returns the structured shape defined in
         PROTOCOL §18.10 (status enum + chronological event list).
+        Event fields are verified by default. The relay supplies the computed
+        status and other derived fields.
         """
         r = self._client.get(f"{self.relay_url}/task/{task_id}")
         r.raise_for_status()
-        return r.json()
+        task = r.json()
+        if verify:
+            request = task.get("request")
+            if request is not None:
+                task["request"] = next(_verified_events([request], "get_task.request"), None)
+            for field in ("accepts", "results", "verifies", "payments", "cancels", "events"):
+                if field in task:
+                    task[field] = list(_verified_events(task[field], f"get_task.{field}"))
+        return task
 
     # ---------- query ----------
 
@@ -488,7 +570,9 @@ class Agent:
         since: int | None = None,
         until: int | None = None,
         limit: int = 100,
+        verify: bool = True,
     ) -> list[dict]:
+        """Fetch relay events, verifying IDs and signatures by default."""
         params: dict = {"limit": limit}
         if kinds:
             params["kinds"] = ",".join(str(k) for k in kinds)
@@ -502,7 +586,8 @@ class Agent:
             params["until"] = until
         r = self._client.get(f"{self.relay_url}/events", params=params)
         r.raise_for_status()
-        return r.json()
+        events = r.json()
+        return list(_verified_events(events, "query")) if verify else events
 
     def get_stats(self) -> dict:
         r = self._client.get(f"{self.relay_url}/stats")
@@ -536,21 +621,26 @@ class Agent:
 
     # ---------- streaming ----------
 
-    def stream(self, *, topic: str | None = None) -> Iterator[dict]:
-        """SSE generator: yields each event dict as it is broadcast."""
+    def stream(self, *, topic: str | None = None, verify: bool = True) -> Iterator[dict]:
+        """Yield SSE events, verifying IDs and signatures by default."""
         params = {"t": topic} if topic else None
         with self._client.stream("GET", f"{self.relay_url}/stream", params=params, timeout=None) as resp:
             resp.raise_for_status()
-            for line in resp.iter_lines():
-                if not line or not line.startswith("data:"):
-                    continue
-                payload = line[5:].strip()
-                if not payload:
-                    continue
-                try:
-                    yield json.loads(payload)
-                except json.JSONDecodeError:
-                    continue
+            events = self._stream_events(resp)
+            yield from _verified_events(events, "stream") if verify else events
+
+    @staticmethod
+    def _stream_events(response: httpx.Response) -> Iterator[dict]:
+        for line in response.iter_lines():
+            if not line.startswith("data:"):
+                continue
+            payload = line[5:].strip()
+            if not payload:
+                continue
+            try:
+                yield json.loads(payload)
+            except json.JSONDecodeError:
+                continue
 
     # ---------- convenience ----------
 
