@@ -391,6 +391,11 @@
       "ban_patterns": [],
       "defense": "placeholder host of the in-process test client used by relay tests; never resolved on the network",
       "status": "DOCUMENTED"
+    },
+    "localhost.example.com": {
+      "ban_patterns": [],
+      "defense": "reserved example.com name used by client tests to check that a non-loopback HTTP relay URL is rejected; never contacted",
+      "status": "DOCUMENTED"
     }
   },
   "doc-link-only (we link to these but never POST)": {
