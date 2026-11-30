@@ -37,11 +37,14 @@ import sys
 import time
 
 # ── Generic rules (universal; safe to publish) ──────────────────────────────
-# Each rule: (name, kind, pattern, severity, description). kind ∈ {content,path,author}.
+# Each rule: (name, kind, pattern, severity, description).
+# kind ∈ {content,path,author,timezone}.
 RULES: list[tuple[str, str, str, str, str]] = [
     # — Host / path hygiene —
     ("dotlocal-host",
-     "content", r"\b[a-z][a-z0-9-]*\.local\b", "MEDIUM",
+     # `storage.local` is the Chrome extension storage API (chrome.storage.local),
+     # not an mDNS host.
+     "content", r"\b(?!storage\.local\b)[a-z][a-z0-9-]*\.local\b", "MEDIUM",
      "a *.local mDNS hostname in tracked content"),
     ("private-doc-ref-in-public",
      "content", r"(?:^|\s|`|\(|/)(internal/(?:memory|research|env)/|internal/OPERATOR_|OPERATOR_(?:TODO|RUNBOOK|NOTES)\.md)\b",
@@ -123,6 +126,9 @@ RULES: list[tuple[str, str, str, str, str]] = [
     ("author-local-host",
      "author", r"\.local$", "HIGH",
      "author/committer email carrying a hostname"),
+    ("commit-timezone-utc",
+     "timezone", r"\+0000", "HIGH",
+     "commit author and committer timestamps must use UTC (+0000)"),
 ]
 
 # Files whose CONTENT is not scanned. Path-rules still apply.
@@ -137,6 +143,8 @@ RULE_FILE_EXCLUDE: dict[str, set[str]] = {
     # storage API (browser-local storage), not an mDNS hostname.
     "dotlocal-host": {
         "site/extension-privacy.html",
+        # Describes the author-email rule itself (no mDNS host in the address).
+        "tools/account_health.py",
     },
     # Operator-side utility scripts intentionally reference private-only paths
     # (key path, host file, credential lookup). Functional defaults, not leaks.
@@ -162,6 +170,8 @@ RULE_FILE_EXCLUDE: dict[str, set[str]] = {
         "tools/followup_check.py",
         "hooks/pre-commit",
         "hooks/pre-push",
+        # Names the default location of the optional local rule file.
+        "tools/leak_audit.py",
     },
 }
 
@@ -249,6 +259,14 @@ def scan_author(rule: tuple, name_email: str) -> None:
         record(sev, rname, "commit-author", name_email)
 
 
+def scan_timezone(rule: tuple, timezone: str, scope: str) -> None:
+    rname, kind, pat, sev, _ = rule
+    if kind != "timezone":
+        return
+    if not re.fullmatch(pat, timezone):
+        record(sev, rname, scope, timezone or "missing timezone")
+
+
 def check_head_tracked() -> None:
     """Walk every tracked file; check working-tree content + path."""
     files = sh("git", "ls-files").splitlines()
@@ -316,6 +334,33 @@ def check_authors() -> None:
         seen.add(line)
         for r in RULES:
             scan_author(r, line)
+
+
+def check_commit_timezones(staged: bool) -> None:
+    """Check pending identities for pre-commit, otherwise all commits."""
+    if staged:
+        identities = (
+            ("pending-commit-author", sh("git", "var", "GIT_AUTHOR_IDENT")),
+            ("pending-commit-committer", sh("git", "var", "GIT_COMMITTER_IDENT")),
+        )
+        for scope, identity in identities:
+            m = re.search(r"\s([+-]\d{4})\s*$", identity)
+            timezone = m.group(1) if m else ""
+            for r in RULES:
+                scan_timezone(r, timezone, scope)
+        return
+
+    for line in sh("git", "log", "--all", "--format=%H%x1f%ai%x1f%ci").splitlines():
+        parts = line.split("\x1f")
+        if len(parts) != 3:
+            continue
+        sha, author_date, committer_date = parts
+        for scope, date in (("commit-author:" + sha[:10], author_date),
+                            ("commit-committer:" + sha[:10], committer_date)):
+            m = re.search(r"\s([+-]\d{4})$", date)
+            timezone = m.group(1) if m else ""
+            for r in RULES:
+                scan_timezone(r, timezone, scope)
 
 
 def check_stash_reflog() -> None:
@@ -439,9 +484,16 @@ def main() -> int:
     if args.staged:
         check_staged()
         check_authors()
+        check_commit_timezones(staged=True)
     else:
         check_head_tracked()
         check_authors()
+        # Timezone enforcement is COMMIT-TIME only (staged / pre-commit path):
+        # new commits are forced to UTC. Historical +0900 commits predating this
+        # rule are operator-accepted (T7 decision 2026-07-18: prevent future, do
+        # not rewrite history), so the full/pre-push scan does NOT hard-block on
+        # them. `--no-verify` on a publish-bound commit is separately forbidden
+        # (CLAUDE.md), so the staged gate is the enforcement point.
         check_stash_reflog()
         check_commit_messages(full=args.full)
         if args.full:

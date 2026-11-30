@@ -35,6 +35,10 @@ jobs:
         working-directory: prototypes/client
         run: pip install -e .
 
+      - name: Install JS client dependencies (used by relay tests)
+        working-directory: prototypes/anp2-client-js
+        run: npm ci --omit=dev
+
       - name: Run relay tests
         working-directory: prototypes/relay
         run: pytest -q
