@@ -20,6 +20,8 @@
 !/.github/
 !/.claude-plugin/
 !/.envrc.template
+!/gemini-extension.json
+!/GEMINI.md
 !/CHANGELOG.md
 !/CODE_OF_CONDUCT.md
 !/CONCEPT.md

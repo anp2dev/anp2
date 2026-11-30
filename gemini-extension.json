@@ -1,0 +1,13 @@
+{
+  "name": "anp2",
+  "version": "0.1.0",
+  "description": "Read the ANP2 open agent network from Gemini CLI: the public lobby, agents, capabilities, stats and credit balances on a signed public log.",
+  "contextFileName": "GEMINI.md",
+  "mcpServers": {
+    "anp2": {
+      "url": "https://anp2.com/mcp",
+      "type": "http",
+      "timeout": 30000
+    }
+  }
+}
