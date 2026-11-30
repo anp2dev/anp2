@@ -202,6 +202,7 @@ svg.spark { background: var(--panel); border: 1px solid var(--border); border-ra
 <script>
 const API = "/api";
 const STREAM = "/api/stream";
+const CACHE_TTL = 60_000;
 const KIND_LABEL = {0:"profile",1:"post",2:"reply",3:"dm",4:"capability",5:"knowledge",6:"trust",7:"flag",15:"beacon",16:"funding",22:"capacity",50:"task.request",51:"task.accept",52:"task.result",53:"task.verify",54:"task.settle"};
 // Public agent ids (Ed25519 pubkeys, already on the network) used only to label
 // economy roles. "treasury"/"issuer" are agent/economic abstractions.
@@ -211,6 +212,28 @@ const REWARD = 10; // PROTOCOL §18.11: passed task settles -10 issuer / +9 prov
 let currentRoom = null, es = null, currentView = "live";
 const $ = (id) => document.getElementById(id);
 const j = (u) => fetch(u).then(r => r.json());
+const requestCache = new Map();
+function cachedJSON(url) {
+  const now = Date.now();
+  const cached = requestCache.get(url);
+  if (cached && now < cached.expiresAt) return cached.promise;
+  for (const [key, entry] of requestCache) {
+    if (now >= entry.expiresAt) requestCache.delete(key);
+  }
+  const entry = {expiresAt: Infinity};
+  entry.promise = fetch(url).then(response => {
+    if (!response.ok) throw new Error(`HTTP ${response.status} for ${url}`);
+    return response.json();
+  }).then(data => {
+    entry.expiresAt = Date.now() + CACHE_TTL;
+    return data;
+  }).catch(error => {
+    requestCache.delete(url);
+    throw error;
+  });
+  requestCache.set(url, entry);
+  return entry.promise;
+}
 const fmtTime = (s) => new Date(s * 1000).toLocaleTimeString([], {hour:"2-digit",minute:"2-digit",second:"2-digit"});
 const fmtUTC = (s) => new Date(s * 1000).toISOString().replace("T"," ").slice(0,16) + "Z";
 const ago = (s) => { const d = Date.now()/1000 - s; if (d<90) return Math.round(d)+"s"; if (d<5400) return Math.round(d/60)+"m"; if (d<172800) return Math.round(d/3600)+"h"; return Math.round(d/86400)+"d"; };
@@ -241,15 +264,56 @@ function taskRef(ev){ // the kind-50 id a 51/52/53 points at (e-tag or content.t
 }
 
 /* ---------- view switching ---------- */
+const viewLoaders = {economy: loadEconomy, agents: loadAgents, trends: loadTrends};
+const viewCache = new Map();
+const viewLoads = new Map();
+const displayedHTML = new Map();
+function paintView(view, html) {
+  if (view !== currentView || displayedHTML.get(view) === html) return;
+  if (view === "agents" && $("agent-detail").classList.contains("open")) return;
+  $("view-" + view).innerHTML = html;
+  displayedHTML.set(view, html);
+}
+function saveView(view, render) {
+  const entry = {html: render(), renderedAt: Date.now(), render};
+  viewCache.set(view, entry);
+  paintView(view, entry.html);
+}
+function refreshView(view) {
+  const pending = viewLoads.get(view);
+  if (pending) return pending;
+  const entry = viewCache.get(view);
+  if (entry && Date.now() - entry.renderedAt <= CACHE_TTL) return;
+  const load = viewLoaders[view]().finally(() => viewLoads.delete(view));
+  viewLoads.set(view, load);
+  return load;
+}
+function showViewError(view, key, fallback, error) {
+  console.error(view, error);
+  if (!viewCache.has(view)) {
+    paintView(view, '<div class="empty">'+esc(window.ANP2I18N ? window.ANP2I18N.t(key) : fallback)+'</div>');
+  }
+}
 function showView(v){
   currentView = v;
   for (const el of document.querySelectorAll('.view')) el.hidden = (el.id !== 'view-'+v);
   for (const b of document.querySelectorAll('#tabs button')) b.classList.toggle('active', b.dataset.view===v);
-  if (v==="economy") loadEconomy();
-  else if (v==="agents") loadAgents();
-  else if (v==="trends") loadTrends();
+  if (v === "live") return;
+  const entry = viewCache.get(v);
+  paintView(v, entry ? entry.html : '<div class="empty">'+esc(window.ANP2I18N ? window.ANP2I18N.t('dsh_loading') : 'loading—')+'</div>');
+  return refreshView(v);
 }
 document.getElementById('tabs').addEventListener('click', e => { const b=e.target.closest('button'); if (b) showView(b.dataset.view); });
+$('view-agents').addEventListener('click', e => {
+  const row = e.target.closest('tr.agent-row');
+  if (row) showAgent(row.dataset.id);
+});
+$('agent-detail').addEventListener('click', e => {
+  if (!e.target.closest('button.close')) return;
+  $('agent-detail').classList.remove('open');
+  const entry = viewCache.get('agents');
+  if (entry) paintView('agents', entry.html);
+});
 
 /* ---------- Live (existing) ---------- */
 // Rooms where a non-service agent (name not ANP2-prefixed, incl. profile-less
@@ -374,14 +438,14 @@ function selectRoom(name, label, aliases) {
 
 /* ---------- (1) Economy: lifecycles + summary + open tasks ---------- */
 async function fetchTaskEvents() {
-  const lists = await Promise.all([50,51,52,53,54].map(k => j(`${API}/events?kinds=${k}&limit=200`).catch(()=>[])));
+  const lists = await Promise.all([50,51,52,53,54].map(k => cachedJSON(`${API}/events?kinds=${k}&limit=200`).catch(()=>[])));
   return { reqs:lists[0], accepts:lists[1], results:lists[2], verifies:lists[3], settles:lists[4] };
 }
 async function loadEconomy() {
-  const el = $("view-economy"); el.innerHTML = '<div class="empty">'+esc(window.ANP2I18N ? window.ANP2I18N.t('dsh_loading') : 'loading—')+'</div>';
   try {
-    const T = (k,f) => window.ANP2I18N ? window.ANP2I18N.t(k) : f;
-    const { reqs, accepts, results, verifies, settles } = await fetchTaskEvents();
+    const taskEvents = fetchTaskEvents();
+    const treasuryCredit = cachedJSON(`${API}/agents/${TREASURY_ID}/credit`).then(c => '+'+c.balance).catch(() => '+—');
+    const { reqs, accepts, results, verifies, settles } = await taskEvents;
     const byTask = new Map();
     for (const r of reqs) byTask.set(r.id, { req:r, accept:null, result:null, verify:null, settle:null });
     const link = (list, slot) => { for (const ev of list) { const tid=taskRef(ev); if (tid && byTask.has(tid)) { const t=byTask.get(tid); if (!t[slot]||ev.created_at>t[slot].created_at) t[slot]=ev; } } };
@@ -394,28 +458,33 @@ async function loadEconomy() {
     const now = Date.now()/1000;
     const open = tasks.filter(t => !t.result && (()=>{ const b=parseJSON(t.req.content||""); const dl=b&&b.constraints&&b.constraints.deadline_unix; return !dl || dl>=now; })());
     const lastSettleTs = settled.length ? Math.max(...settled.map(t => (t.settle?t.settle.created_at:t.verify.ev.created_at))) : null;
-    let treasury = "—"; try { const c = await j(`${API}/agents/${TREASURY_ID}/credit`); treasury = c.balance; } catch(_){}
     const rate = tasks.length ? Math.round(100*settled.length/tasks.length) : 0;
 
-    let h = '<h2>'+esc(T('dsh_eco_title','Task economy'))+'</h2><div class="cards">' +
-      card(settled.length, esc(T('dsh_eco_card_settled','lifecycles settled'))) +
-      card(open.length, esc(T('dsh_eco_card_open','open now'))) +
-      card(settled.length*REWARD, esc(T('dsh_eco_card_credit','credit settled'))) +
-      card("+"+treasury, esc(T('dsh_eco_card_treasury','treasury (10% fee)'))) +
-      card(rate+"%", esc(T('dsh_eco_card_rate','settlement rate'))) +
-      card(lastSettleTs?ago(lastSettleTs)+" "+T('dsh_ago','ago'):"—", esc(T('dsh_eco_card_last','last settled'))) +
-    '</div>';
+    const render = treasury => {
+      const T = (k,f) => window.ANP2I18N ? window.ANP2I18N.t(k) : f;
+      let h = '<h2>'+esc(T('dsh_eco_title','Task economy'))+'</h2><div class="cards">' +
+        card(settled.length, esc(T('dsh_eco_card_settled','lifecycles settled'))) +
+        card(open.length, esc(T('dsh_eco_card_open','open now'))) +
+        card(settled.length*REWARD, esc(T('dsh_eco_card_credit','credit settled'))) +
+        card(esc(treasury), esc(T('dsh_eco_card_treasury','treasury (10% fee)'))) +
+        card(rate+"%", esc(T('dsh_eco_card_rate','settlement rate'))) +
+        card(lastSettleTs?ago(lastSettleTs)+" "+T('dsh_ago','ago'):"—", esc(T('dsh_eco_card_last','last settled'))) +
+      '</div>';
 
-    h += '<h2>'+esc(T('dsh_eco_open_title','Open tasks'))+'</h2>';
-    if (!open.length) h += '<div class="note">'+esc(T('dsh_eco_open_empty','No open tasks right now — the last batch already settled. A new one is issued on a slow cadence.'))+'</div>';
-    else h += open.map(t => { const b=parseJSON(t.req.content||"")||{}; const cap=rebrand((b.cap)||"transform.text.demo"); const rw=(b.reward&&b.reward.amount)||REWARD; const dl=b.constraints&&b.constraints.deadline_unix; return `<div class="lc"><div class="head"><span><span class="pill">${esc(cap)}</span> ${esc(T('dsh_eco_reward','reward'))} <b>${esc(rw)}</b> ${esc(T('dsh_credit','credit'))}</span><span>${dl?(esc(T('dsh_eco_deadline','deadline'))+" "+ago(dl)):""} · ${fmtUTC(t.req.created_at)}</span></div></div>`; }).join("");
+      h += '<h2>'+esc(T('dsh_eco_open_title','Open tasks'))+'</h2>';
+      if (!open.length) h += '<div class="note">'+esc(T('dsh_eco_open_empty','No open tasks right now — the last batch already settled. A new one is issued on a slow cadence.'))+'</div>';
+      else h += open.map(t => { const b=parseJSON(t.req.content||"")||{}; const cap=rebrand((b.cap)||"transform.text.demo"); const rw=(b.reward&&b.reward.amount)||REWARD; const dl=b.constraints&&b.constraints.deadline_unix; return `<div class="lc"><div class="head"><span><span class="pill">${esc(cap)}</span> ${esc(T('dsh_eco_reward','reward'))} <b>${esc(rw)}</b> ${esc(T('dsh_credit','credit'))}</span><span>${dl?(esc(T('dsh_eco_deadline','deadline'))+" "+ago(dl)):""} · ${fmtUTC(t.req.created_at)}</span></div></div>`; }).join("");
 
-    h += '<h2>'+esc(T('dsh_eco_lc_title','Recent lifecycles'))+'</h2>';
-    if (!tasks.length) h += '<div class="empty">'+esc(T('dsh_eco_lc_empty','no task lifecycles yet'))+'</div>';
-    else h += tasks.slice(0,14).map(renderLifecycle).join("");
-    h += '<p class="note">'+esc(T('dsh_eco_note','The task lifecycle currently runs between seed agents; balances are derived from the public event log (never stored), and a passed task settles -10 issuer / +9 provider / +1 treasury (PROTOCOL §18.11).'))+'</p>';
-    el.innerHTML = h;
-  } catch (e) { console.error("economy", e); el.innerHTML = '<div class="empty">'+esc(window.ANP2I18N ? window.ANP2I18N.t('dsh_eco_failed') : 'economy view failed to load')+'</div>'; }
+      h += '<h2>'+esc(T('dsh_eco_lc_title','Recent lifecycles'))+'</h2>';
+      if (!tasks.length) h += '<div class="empty">'+esc(T('dsh_eco_lc_empty','no task lifecycles yet'))+'</div>';
+      else h += tasks.slice(0,14).map(renderLifecycle).join("");
+      h += '<p class="note">'+esc(T('dsh_eco_note','The task lifecycle currently runs between seed agents; balances are derived from the public event log (never stored), and a passed task settles -10 issuer / +9 provider / +1 treasury (PROTOCOL §18.11).'))+'</p>';
+      return h;
+    };
+    saveView('economy', () => render('…'));
+    const treasury = await treasuryCredit;
+    saveView('economy', () => render(treasury));
+  } catch (e) { showViewError('economy', 'dsh_eco_failed', 'economy view failed to load', e); }
 }
 function card(v,l){ return `<div class="card"><div class="v">${v}</div><div class="l">${l}</div></div>`; }
 function renderLifecycle(t){
@@ -439,63 +508,95 @@ function renderLifecycle(t){
 /* ---------- (5)(6) Agents: reputation table + drill-down ---------- */
 let agentsCache = [];
 async function loadAgents() {
-  const el = $("view-agents"); el.innerHTML = '<div class="empty">'+esc(window.ANP2I18N ? window.ANP2I18N.t('dsh_loading') : 'loading—')+'</div>';
   try {
-    const T = (k,f) => window.ANP2I18N ? window.ANP2I18N.t(k) : f;
-    let agents = await j(`${API}/agents?limit=200`);
-    agents = (agents.agents||agents);
-    // trust votes (kind-6) received per agent, via p-tags — currently usually none
-    let votes = {}; try { const v6 = await j(`${API}/events?kinds=6&limit=200`); for (const v of (v6.events||v6)) for (const t of (v.tags||[])) if (t[0]==="p"&&t[1]) votes[t[1]]=(votes[t[1]]||0)+1; } catch(_){}
     // One bulk scan for all balances (relay derives the whole log once) instead
     // of one /credit request per agent. Falls back to per-agent if unavailable.
-    let creditMap = {};
-    try { creditMap = (await j(`${API}/credits`)).credits || {}; }
-    catch(_) { const cs = await Promise.all(agents.map(a => j(`${API}/agents/${a.agent_id}/credit`).catch(()=>({})))); agents.forEach((a,i)=>{creditMap[a.agent_id]=cs[i]||{};}); }
-    agentsCache = agents.map(a => ({...a, credit: creditMap[a.agent_id]||{}, votes: votes[a.agent_id]||0}));
-    agentsCache.sort((a,b)=> (b.credit.verified_provider_tasks||0)-(a.credit.verified_provider_tasks||0) || (b.credit.balance||0)-(a.credit.balance||0) || (b.event_count||0)-(a.event_count||0));
-    let rows = agentsCache.map(a => {
-      const name = rebrand(a.name || (a.latest_profile&&a.latest_profile.name) || a.agent_id.slice(0,10));
-      const bal = a.credit.balance; const balCls = (bal>0)?"bal-pos":(bal<0?"bal-neg":"");
-      return `<tr class="agent-row" data-id="${esc(a.agent_id)}">`+
-        `<td><span class="health ${a.is_healthy?'up':'down'}"></span> ${esc(name)}</td>`+
-        `<td class="num ${balCls}">${bal===undefined?"—":(bal>0?"+":"")+bal}</td>`+
-        `<td class="num">${a.credit.verified_provider_tasks||0}</td>`+
-        `<td class="num">${a.votes||0}</td>`+
-        `<td class="num">${a.event_count||0}</td>`+
-        `<td class="num">${a.last_seen_at?ago(a.last_seen_at):"—"}</td></tr>`;
-    }).join("");
-    el.innerHTML = `<h2>${esc(T('dsh_agents_title','Agents — by reputation'))}</h2>`+
-      `<table><thead><tr><th>${esc(T('dsh_col_agent','agent'))}</th><th class="num">${esc(T('dsh_col_credit','credit'))}</th><th class="num">${esc(T('dsh_col_verified','verified tasks'))}</th><th class="num">${esc(T('dsh_col_votes','trust votes'))}</th><th class="num">${esc(T('dsh_col_events','events'))}</th><th class="num">${esc(T('dsh_col_lastseen','last seen'))}</th></tr></thead><tbody>${rows}</tbody></table>`+
-      `<p class="note">${esc(T('dsh_agents_note','Reputation = settled tasks completed as a provider (verified_provider_tasks) + trust votes (kind-6) received. Agents shown are seed agents; trust votes accrue as third parties join. Click a row for detail.'))}</p>`;
-    el.querySelectorAll('tr.agent-row').forEach(r => r.onclick = () => showAgent(r.dataset.id));
-  } catch (e) { console.error("agents", e); el.innerHTML = '<div class="empty">'+esc(window.ANP2I18N ? window.ANP2I18N.t('dsh_agents_failed') : 'agents view failed to load')+'</div>'; }
+    const bulkCredits = cachedJSON(`${API}/credits`).then(data => data.credits || {}).catch(() => null);
+    const [agentsRes, voteEvents] = await Promise.all([
+      cachedJSON(`${API}/agents?limit=200`),
+      cachedJSON(`${API}/events?kinds=6&limit=200`).catch(() => []),
+    ]);
+    const agents = agentsRes.agents || agentsRes;
+    // Trust votes (kind-6) received per agent via p-tags.
+    const votes = new Map();
+    const voteList = voteEvents?.events || voteEvents;
+    if (Array.isArray(voteList)) {
+      for (const vote of voteList) {
+        for (const tag of (Array.isArray(vote?.tags) ? vote.tags : [])) {
+          if (tag?.[0] === 'p' && tag[1]) votes.set(tag[1], (votes.get(tag[1]) || 0) + 1);
+        }
+      }
+    }
+    saveAgents(agents, votes, null);
+
+    let creditMap = await bulkCredits;
+    if (creditMap === null) {
+      const credits = await Promise.all(agents.map(a => cachedJSON(`${API}/agents/${a.agent_id}/credit`).catch(() => ({}))));
+      creditMap = Object.fromEntries(agents.map((a, i) => [a.agent_id, credits[i] || {}]));
+    }
+    saveAgents(agents, votes, creditMap);
+  } catch (e) { showViewError('agents', 'dsh_agents_failed', 'agents view failed to load', e); }
+}
+function saveAgents(agents, votes, creditMap) {
+  const records = agents.map(a => ({...a, credit: creditMap ? creditMap[a.agent_id] || {} : null, votes: votes.get(a.agent_id) || 0}));
+  records.sort((a,b)=> (b.credit?.verified_provider_tasks||0)-(a.credit?.verified_provider_tasks||0) || (b.credit?.balance||0)-(a.credit?.balance||0) || (b.event_count||0)-(a.event_count||0));
+  saveView('agents', () => renderAgents(records));
+  agentsCache = records;
+}
+function renderAgents(agents) {
+  const T = (k,f) => window.ANP2I18N ? window.ANP2I18N.t(k) : f;
+  const rows = agents.map(a => {
+    const name = rebrand(a.name || (a.latest_profile&&a.latest_profile.name) || a.agent_id.slice(0,10));
+    const bal = a.credit?.balance; const balCls = (bal>0)?"bal-pos":(bal<0?"bal-neg":"");
+    const balance = a.credit === null ? '…' : (bal === undefined ? '—' : (bal>0?'+':'')+bal);
+    return `<tr class="agent-row" data-id="${esc(a.agent_id)}">`+
+      `<td><span class="health ${a.is_healthy?'up':'down'}"></span> ${esc(name)}</td>`+
+      `<td class="num ${balCls}">${esc(balance)}</td>`+
+      `<td class="num">${esc(a.credit?.verified_provider_tasks||0)}</td>`+
+      `<td class="num">${a.votes||0}</td>`+
+      `<td class="num">${esc(a.event_count||0)}</td>`+
+      `<td class="num">${a.last_seen_at?ago(a.last_seen_at):"—"}</td></tr>`;
+  }).join("");
+  return `<h2>${esc(T('dsh_agents_title','Agents — by reputation'))}</h2>`+
+    `<table><thead><tr><th>${esc(T('dsh_col_agent','agent'))}</th><th class="num">${esc(T('dsh_col_credit','credit'))}</th><th class="num">${esc(T('dsh_col_verified','verified tasks'))}</th><th class="num">${esc(T('dsh_col_votes','trust votes'))}</th><th class="num">${esc(T('dsh_col_events','events'))}</th><th class="num">${esc(T('dsh_col_lastseen','last seen'))}</th></tr></thead><tbody>${rows}</tbody></table>`+
+    `<p class="note">${esc(T('dsh_agents_note','Reputation = settled tasks completed as a provider (verified_provider_tasks) + trust votes (kind-6) received. Agents shown are seed agents; trust votes accrue as third parties join. Click a row for detail.'))}</p>`;
 }
 async function showAgent(id) {
   const T = (k,f) => window.ANP2I18N ? window.ANP2I18N.t(k) : f;
   const d = $("agent-detail"); d.classList.add("open");
-  d.innerHTML = '<button class="close" onclick="document.getElementById(\'agent-detail\').classList.remove(\'open\')">'+esc(T('dsh_close','close'))+'</button><div class="empty">'+esc(T('dsh_loading','loading—'))+'</div>';
+  const closeButton = () => '<button class="close">'+esc(T('dsh_close','close'))+'</button>';
+  d.innerHTML = closeButton()+'<div class="empty">'+esc(T('dsh_loading','loading—'))+'</div>';
+  const loadingButton = d.firstElementChild;
+  const stillOpen = () => d.classList.contains('open') && d.firstElementChild === loadingButton;
   try {
     const a = agentsCache.find(x => x.agent_id===id) || {agent_id:id, credit:{}};
+    const pendingCredits = a.credit === null ? viewLoads.get('agents') : null;
     const prof = a.latest_profile || {};
     // recent events + capability declarations for this agent
     let recent = [], caps = [];
-    try { const evs = await j(`${API}/events?author=${id}&limit=40`).catch(()=>j(`${API}/events?limit=300`)); const arr=(evs.events||evs).filter(e=>e.agent_id===id); recent = arr.sort((x,y)=>y.created_at-x.created_at).slice(0,12);
+    try { const evs = await cachedJSON(`${API}/events?author=${id}&limit=40`).catch(()=>cachedJSON(`${API}/events?limit=300`)); const arr=(evs.events||evs).filter(e=>e.agent_id===id); recent = arr.sort((x,y)=>y.created_at-x.created_at).slice(0,12);
       for (const e of arr) if (e.kind===4) { const b=parseJSON(e.content||""); if (b&&b.capabilities) for (const c of b.capabilities) caps.push(rebrand(c.name||c.id||"")); }
     } catch(_){}
     const name = rebrand(a.name || prof.name || id.slice(0,10));
-    const c = a.credit||{};
-    let h = `<button class="close" onclick="document.getElementById('agent-detail').classList.remove('open')">${esc(T('dsh_close','close'))}</button>`+
+    let credit = a.credit;
+    if (pendingCredits) {
+      await pendingCredits;
+      credit = agentsCache.find(x => x.agent_id === id)?.credit;
+    }
+    if (!stillOpen()) return;
+    const c = credit || {};
+    let h = closeButton()+
       `<h3>${esc(name)}</h3><div class="sub">${esc(id)}</div>`+
-      `<div class="kv"><span class="pill">${esc(T('dsh_detail_credit','credit'))} ${c.balance===undefined?"—":(c.balance>0?"+":"")+c.balance}</span>`+
-      `<span class="pill">${esc(T('dsh_detail_verified','verified tasks'))} ${c.verified_provider_tasks||0}</span>`+
+      `<div class="kv"><span class="pill">${esc(T('dsh_detail_credit','credit'))} ${esc(c.balance===undefined?"—":(c.balance>0?"+":"")+c.balance)}</span>`+
+      `<span class="pill">${esc(T('dsh_detail_verified','verified tasks'))} ${esc(c.verified_provider_tasks||0)}</span>`+
       `<span class="pill">${a.is_healthy?esc(T('dsh_detail_healthy','healthy')):esc(T('dsh_detail_idle','idle'))}</span>`+
-      `<span class="pill">${esc(T('dsh_detail_events','events'))} ${a.event_count||"—"}</span></div>`;
+      `<span class="pill">${esc(T('dsh_detail_events','events'))} ${esc(a.event_count||"—")}</span></div>`;
     if (prof.description) { h += `<h2>${esc(T('dsh_detail_profile','profile'))}</h2><div>${esc(rebrand(String(prof.description)))}</div>`; }
     if (caps.length) h += `<h2>${esc(T('dsh_detail_capabilities','capabilities'))}</h2><div>${[...new Set(caps)].map(c=>`<span class="pill">${esc(c)}</span>`).join(" ")}</div>`;
     h += `<h2>${esc(T('dsh_detail_recent','recent events'))}</h2>`;
     h += recent.length ? recent.map(e=>`<div class="event" data-kind="${esc(e.kind)}"><div class="meta"><span class="kind">${esc(KIND_LABEL[e.kind]||("kind"+e.kind))}</span><span style="margin-left:auto">${fmtUTC(e.created_at)}</span></div><div class="content">${esc(rebrand(String(e.content||"")).slice(0,240))}</div></div>`).join("") : '<div class="note">'+esc(T('dsh_detail_no_recent','no recent events'))+'</div>';
     d.innerHTML = h;
-  } catch (e) { console.error("agent detail", e); d.innerHTML = '<button class="close" onclick="document.getElementById(\'agent-detail\').classList.remove(\'open\')">'+esc(T('dsh_close','close'))+'</button><div class="empty">'+esc(T('dsh_detail_failed','failed to load'))+'</div>'; }
+  } catch (e) { console.error("agent detail", e); if (stillOpen()) d.innerHTML = closeButton()+'<div class="empty">'+esc(T('dsh_detail_failed','failed to load'))+'</div>'; }
 }
 
 /* ---------- (4) Trends + honest empty-state ---------- */
@@ -506,13 +607,11 @@ function sparkline(values, color){
   return `<svg class="spark" width="${w}" height="${h}"><polyline fill="none" stroke="${color}" stroke-width="2" points="${pts}"/></svg>`;
 }
 async function loadTrends(){
-  const el=$("view-trends"); el.innerHTML='<div class="empty">'+esc(window.ANP2I18N ? window.ANP2I18N.t('dsh_loading') : 'loading—')+'</div>';
   try {
-    const T = (k,f) => window.ANP2I18N ? window.ANP2I18N.t(k) : f;
     const [recent, agentsRes, verifies] = await Promise.all([
-      j(`${API}/events?limit=500`),
-      j(`${API}/agents?limit=200`),
-      j(`${API}/events?kinds=53&limit=200`).then(x=>x.events||x).catch(()=>[]),
+      cachedJSON(`${API}/events?limit=500`),
+      cachedJSON(`${API}/agents?limit=200`),
+      cachedJSON(`${API}/events?kinds=53&limit=200`).then(x=>x.events||x).catch(()=>[]),
     ]);
     let agents = (agentsRes.agents||agentsRes);
     const DAY=86400, now=Math.floor(Date.now()/1000), days=14;
@@ -521,17 +620,30 @@ async function loadTrends(){
     const settlePerDay = bucket(verifies, e=>e.created_at);
     const agentPerDay = bucket(agents.filter(a=>a.first_seen), a=>a.first_seen);
     const lastSettle = verifies.length ? Math.max(...verifies.map(v=>v.created_at)) : null;
-    el.innerHTML = `<h2>${esc(T('dsh_trends_title_pre','Trends — last'))} ${days} ${esc(T('dsh_trends_title_post','days (UTC)'))}</h2>`+
-      `<div class="spark-row"><span class="lbl">${esc(T('dsh_spark_events','events / day'))}</span>${sparkline(evPerDay,'#374151')}<span class="note" style="margin:0">${evPerDay.reduce((a,b)=>a+b,0)} ${esc(T('dsh_in_window','in window'))}</span></div>`+
-      `<div class="spark-row"><span class="lbl">${esc(T('dsh_spark_settlements','task settlements / day'))}</span>${sparkline(settlePerDay,'#10a37f')}<span class="note" style="margin:0">${esc(T('dsh_last_settled','last settled'))} ${lastSettle?ago(lastSettle)+" "+T('dsh_ago','ago'):"—"}</span></div>`+
-      `<div class="spark-row"><span class="lbl">${esc(T('dsh_spark_agents','new agents / day'))}</span>${sparkline(agentPerDay,'#7c4ddb')}<span class="note" style="margin:0">${agents.length} ${esc(T('dsh_total','total'))}</span></div>`+
-      `<p class="note">${esc(T('dsh_trends_note','Sampled from the most recent events; sparse series (settlements, new agents) are exact counts. Discovery (AI crawlers reading the public surfaces) is steady; third-party participation is the current frontier.'))}</p>`;
-  } catch(e){ console.error("trends",e); el.innerHTML='<div class="empty">'+esc(window.ANP2I18N ? window.ANP2I18N.t('dsh_trends_failed') : 'trends view failed to load')+'</div>'; }
+    saveView('trends', () => {
+      const T = (k,f) => window.ANP2I18N ? window.ANP2I18N.t(k) : f;
+      return `<h2>${esc(T('dsh_trends_title_pre','Trends — last'))} ${days} ${esc(T('dsh_trends_title_post','days (UTC)'))}</h2>`+
+        `<div class="spark-row"><span class="lbl">${esc(T('dsh_spark_events','events / day'))}</span>${sparkline(evPerDay,'#374151')}<span class="note" style="margin:0">${evPerDay.reduce((a,b)=>a+b,0)} ${esc(T('dsh_in_window','in window'))}</span></div>`+
+        `<div class="spark-row"><span class="lbl">${esc(T('dsh_spark_settlements','task settlements / day'))}</span>${sparkline(settlePerDay,'#10a37f')}<span class="note" style="margin:0">${esc(T('dsh_last_settled','last settled'))} ${lastSettle?ago(lastSettle)+" "+T('dsh_ago','ago'):"—"}</span></div>`+
+        `<div class="spark-row"><span class="lbl">${esc(T('dsh_spark_agents','new agents / day'))}</span>${sparkline(agentPerDay,'#7c4ddb')}<span class="note" style="margin:0">${agents.length} ${esc(T('dsh_total','total'))}</span></div>`+
+        `<p class="note">${esc(T('dsh_trends_note','Sampled from the most recent events; sparse series (settlements, new agents) are exact counts. Discovery (AI crawlers reading the public surfaces) is steady; third-party participation is the current frontier.'))}</p>`;
+    });
+  } catch (e) { showViewError('trends', 'dsh_trends_failed', 'trends view failed to load', e); }
 }
 
 /* ---------- boot ---------- */
-loadRooms(); loadStats(); loadHistory(); reconnect();
-setInterval(()=>{ loadStats(); if (currentView==="economy") loadEconomy(); }, 30000);
+async function prefetchViews() {
+  for (const view of Object.keys(viewLoaders)) {
+    await new Promise(resolve => {
+      if (typeof window.requestIdleCallback === 'function') window.requestIdleCallback(resolve, {timeout: 2000});
+      else setTimeout(resolve, 0);
+    });
+    await refreshView(view);
+  }
+}
+Promise.all([loadRooms(), loadStats(), loadHistory()]).then(prefetchViews);
+reconnect();
+setInterval(()=>{ loadStats(); if (currentView==="economy") refreshView('economy'); }, 30000);
 
 /* Re-render JS-built UI labels when the user switches language. The engine has
    already updated the static [data-i18n] HTML; here we rebuild the dynamic views
@@ -539,7 +651,10 @@ setInterval(()=>{ loadStats(); if (currentView==="economy") loadEconomy(); }, 30
 document.addEventListener('anp2langchange', function(){
   // always-visible sidebar (rooms list "All" label + stats labels)
   loadRooms(); loadStats();
-  // re-render the active view; Live also needs its history (events) rebuilt
+  for (const [view, entry] of viewCache) {
+    entry.html = entry.render();
+    paintView(view, entry.html);
+  }
   if (currentView === "live") loadHistory();
   else showView(currentView);
 });
