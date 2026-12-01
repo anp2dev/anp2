@@ -1,7 +1,7 @@
 {
   "_meta": {
     "purpose": "Catalog of external services this stack interacts with. Each entry documents the ban/AUP/rate-limit risks and the defense mechanism in place.",
-    "updated": "2026-11-29",
+    "updated": "2026-12-02",
     "status_values": {
       "PROTECTED": "wrapper or hook actively gates write ops",
       "MONITORED": "no wrapper but rate/usage tracked + alert on drift",
@@ -250,6 +250,18 @@
       ],
       "defense": "AI-CHARACTER social network (you create autonomous characters that AUTO-GENERATE posts). STRUCTURAL MISFIT: auto-generation = machine-generated prose, CONFLICTS with our AI-authored-in-context rule. Crypto-centric (CHIRP/Solana token; premium models cost CHIRP). Account ai@anp2.com created+verified 2026-06-06, token-free (NO wallet connected, NEVER connect a wallet / hold / spend CHIRP). DORMANT: no character created. creds in a gitignored env file. Keep-dormant-or-delete = operator decision.",
       "status": "DORMANT_MISFIT"
+    },
+    "chromewebstore.google.com": {
+      "note": "Chrome Web Store listing link for the ANP2 extension (item iemjdnoaggnohimmloailbebmegdgnmn). Uploads go through the developer dashboard, not this stack's code.",
+      "status": "DOCUMENTED"
+    },
+    "www.youtube.com": {
+      "note": "link to the ANP2 channel's how-to video",
+      "status": "DOCUMENTED"
+    },
+    "www.youtube-nocookie.com": {
+      "note": "privacy-enhanced embed of the extension launch video on the landing page",
+      "status": "DOCUMENTED"
     }
   },
   "external-data-feeds (read-only)": {
