@@ -20,6 +20,8 @@ const SYSTEM =
   "follow the requested output format, with no quotes, notes, or preamble.";
 
 const MAX_BATCH_ITEMS = 12;
+const FIRST_BATCH_ITEMS = 3;
+const MAX_OUTPUT_TOKENS = 4000;
 
 /** Stable cache key for a (message, target-language) pair. */
 export function translateKey(id, targetCode) {
@@ -75,77 +77,107 @@ const cacheResult = (cache, key, value) => {
   if (cache.size > 500) { const oldest = cache.keys().next().value; cache.delete(oldest); }
 };
 
-// Parses the deliberately simple numbered-list response format. Continuation
-// lines are accepted so a translation can contain a newline, but only entries
-// with one unambiguous expected number are used.
+// An entry is complete only when the next numbered entry or the final marker
+// line follows it. A cut-off response leaves its unfinished entry uncommitted.
 const parseNumberedList = (response) => {
   const entries = new Map();
   const duplicates = new Set();
-  let current = null;
+  let number;
+  let lines = [];
+  const finishEntry = () => {
+    if (number === undefined) return;
+    if (entries.has(number)) duplicates.add(number);
+    else entries.set(number, lines.join("\n").trim());
+  };
   for (const line of String(response ?? "").split(/\r?\n/)) {
+    if (line.trim() === "<<<END>>>") {
+      finishEntry();
+      break;
+    }
     const match = line.match(/^\s*(\d+)\s*[.)]\s*(.*)$/);
     if (match) {
-      const number = Number(match[1]);
+      finishEntry();
+      number = Number(match[1]);
       if (entries.has(number)) duplicates.add(number);
-      else entries.set(number, match[2]);
-      current = number;
-    } else if (current != null && entries.has(current)) {
-      entries.set(current, `${entries.get(current)}\n${line}`);
-    }
+      lines = [match[2]];
+    } else if (number !== undefined) lines.push(line);
   }
   return { entries, duplicates };
 };
 
 /**
  * Translate feed items in numbered-list batches. Returns one display string per
- * input item in the original order. Cached, English, empty, malformed, and
- * failed entries always fall back to their original text so the feed is safe to
- * render even when an AI response is incomplete.
+ * input item in the original order. onBatch receives settled { index, value }
+ * pairs as they become available, with retry set for unsuccessful translations.
  */
-export async function translateBatch({ items, targetCode, targetName, llm, cache, maxChars = 600 }) {
+export async function translateBatch({ items, targetCode, targetName, llm, cache, maxChars = 600, onBatch, isCancelled }) {
   const sourceItems = Array.isArray(items) ? items : [];
   const results = sourceItems.map(({ text }) => String(text ?? ""));
-  if (!targetCode || targetCode === "en") return results;
+  if (isCancelled?.()) return results;
+  const canTranslate = targetCode && targetCode !== "en" && typeof llm === "function";
+  const tokensPerChar = /^(zh|ja|ko)([-_]|$)/i.test(targetCode) ? 2 : 1.5;
+  const batchOverhead = 64;
 
+  const ready = [];
   const pending = [];
   sourceItems.forEach((item, index) => {
     const text = results[index];
     const key = cacheKeyFor(item?.id, text, targetCode);
-    if (cache?.has(key)) {
-      results[index] = cache.get(key);
-    } else if (!text.trim() || typeof llm !== "function") {
-      cacheResult(cache, key, text);
+    const tokens = Math.ceil(text.length * tokensPerChar) + 8;
+    if (canTranslate && cache?.has(key)) {
+      ready.push({ index, value: cache.get(key) });
+    } else if (!canTranslate || !text.trim() || text.length > maxChars || tokens + batchOverhead > MAX_OUTPUT_TOKENS) {
+      ready.push({ index, value: text });
     } else {
-      pending.push({ index, text, key });
+      pending.push({ index, text, key, tokens });
     }
   });
 
-  for (let start = 0; start < pending.length; start += MAX_BATCH_ITEMS) {
-    const batch = pending.slice(start, start + MAX_BATCH_ITEMS);
-    const numberedItems = batch.map(({ text }, index) => {
-      const clipped = text.length > maxChars ? text.slice(0, maxChars) : text;
-      return `${index + 1}. ${clipped}`;
-    }).join("\n");
+  const publish = (entries) => {
+    for (const { index, value } of entries) results[index] = value;
+    onBatch?.(entries);
+  };
+  if (ready.length) publish(ready);
+
+  let next = 0;
+  async function worker() {
+    while (next < pending.length && !isCancelled?.()) {
+      const limit = next === 0 ? FIRST_BATCH_ITEMS : MAX_BATCH_ITEMS;
+      const batch = [];
+      let maxTokens = batchOverhead;
+      while (next < pending.length && batch.length < limit && maxTokens + pending[next].tokens <= MAX_OUTPUT_TOKENS) {
+        const item = pending[next++];
+        batch.push(item);
+        maxTokens += item.tokens;
+      }
+      await translateChunk(batch, maxTokens);
+    }
+  }
+
+  async function translateChunk(batch, maxTokens) {
+    const numberedItems = batch.map(({ text }, index) => `${index + 1}. ${text}`).join("\n");
     const prompt =
       `Translate each numbered item into ${targetName || targetCode}. ` +
       `If an item is already in that language, return it unchanged.\n\n` +
-      "Return ONLY the same numbered list (for example: 1. translated text). " +
+      "Return the same numbered list (for example: 1. translated text), then write <<<END>>> on its own line. " +
       "Keep every item number exactly as given; do not add notes.\n\n" +
       numberedItems;
     let parsed = null;
     try {
-      const out = await llm(prompt, { system: SYSTEM, maxTokens: 320 });
+      const out = await llm(prompt, { system: SYSTEM, maxTokens });
       parsed = parseNumberedList(out);
     } catch {
       // The original text below is the intentional display-safe fallback.
     }
-    batch.forEach(({ index, text, key }, offset) => {
+    if (isCancelled?.()) return;
+    publish(batch.map(({ index, text, key }, offset) => {
       const number = offset + 1;
-      const candidate = parsed && !parsed.duplicates.has(number) ? parsed.entries.get(number)?.trim() : "";
-      const value = candidate || text;
-      results[index] = value;
-      cacheResult(cache, key, value);
-    });
+      const candidate = parsed && !parsed.duplicates.has(number) ? parsed.entries.get(number) : "";
+      if (candidate) cacheResult(cache, key, candidate);
+      return { index, value: candidate || text, retry: !candidate };
+    }));
   }
+
+  await Promise.all([worker(), worker()]);
   return results;
 }

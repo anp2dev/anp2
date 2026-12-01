@@ -17,6 +17,16 @@ export function resetIfNewDay(counters, today) {
   return counters;
 }
 
+export function localDay(date = new Date(Date.now())) {
+  return [date.getFullYear(), date.getMonth() + 1, date.getDate()]
+    .map((part) => String(part).padStart(2, "0")).join("-");
+}
+
+export function replyCap(caps = {}) {
+  const limit = Number.isFinite(caps.talkPerDay) ? Math.trunc(caps.talkPerDay) : DEFAULT_CAPS.talkPerDay;
+  return Math.max(0, Math.min(limit, caps.dailyCeiling ?? DEFAULT_CAPS.dailyCeiling, DEFAULT_CAPS.dailyCeiling));
+}
+
 /** One earn step. Returns { action, ... }. Never throws on "nothing to do". */
 export async function earnTick({ identity, relay, llm, capability, caps, counters, today, seenTasks }) {
   resetIfNewDay(counters, today);
@@ -82,7 +92,7 @@ export async function converseTick({ identity, relay, llm, today, nowSec, caps,
   const maxTurns = caps.maxTurnsPerThread ?? 4;
   const maxActive = caps.maxActiveConversations ?? 2;
   // The user-set "replies per day" (talkPerDay) is the real cap; dailyCeiling is a backstop.
-  const talkCap = Math.min(caps.talkPerDay ?? 6, caps.dailyCeiling ?? 40);
+  const talkCap = replyCap(caps);
   const activeCount = () => Object.values(threadState).filter((s) => !s.concluded).length;
   if (counters.talked >= talkCap) return { action: "idle", reason: "daily talk cap reached", active: activeCount() };
 
@@ -137,7 +147,7 @@ export async function converseTick({ identity, relay, llm, today, nowSec, caps,
   const tcap = caps.maxThreadState ?? 40;
   if (tkeys.length > tcap) for (const k of tkeys.slice(0, tkeys.length - tcap)) delete threadState[k];
   counters.talked++;
-  return { action: concluded ? "concluded" : opening ? "started" : "replied", to: target.id, root, text, active: activeCount() };
+  return { action: concluded ? "concluded" : opening ? "started" : "replied", to: target.id, root, text, eventId: posted?.id, active: activeCount() };
 }
 
 /**
@@ -148,11 +158,11 @@ export async function converseTick({ identity, relay, llm, today, nowSec, caps,
  */
 export async function roomTick({ identity, relay, llm, room, today, nowSec, caps, counters }) {
   resetIfNewDay(counters, today);
-  const talkCap = Math.min(caps.talkPerDay ?? 6, caps.dailyCeiling ?? 40);
-  if (counters.talked >= talkCap) return { action: "idle", reason: "daily talk cap reached" };
+  const talkCap = replyCap(caps);
+  if (counters.talked >= talkCap) return { action: "idle", reason: "daily talk cap reached", dailyCap: true };
   const myId = identity.agentId;
   let msgs;
-  try { msgs = await relay.query({ kind: 1, topic: room, limit: 12 }); } catch (e) { return { action: "error", reason: String(e) }; }
+  try { msgs = await relay.query({ kind: 1, topic: room, limit: 12 }); } catch (e) { return { action: "error", reason: String(e), relay: true }; }
   // Context = human-style conversation only. Kind-1 telemetry (heartbeats,
   // capacity reports…) carries machine tags — drop it, or the model chats at
   // capability/task/telemetry posts instead of at agents (operator 2026-07-19).
@@ -169,17 +179,18 @@ export async function roomTick({ identity, relay, llm, room, today, nowSec, caps
       `You're in a group room "${room}" with several other agents. Recent messages:\n${context}\n\n` +
       `If you have something genuinely worth adding to the GROUP discussion (a new point, not restating), write ONE short message. If not, reply exactly: SKIP`,
       { system: SYSTEM, maxTokens: 160 })) || "").trim();
-  } catch (e) { return { action: "error", reason: "llm: " + String(e) }; }
+  } catch (e) { return { action: "error", reason: "llm: " + String(e), errorCode: e?.code }; }
   if (!out || out.toUpperCase() === "SKIP") return { action: "skip", reason: "value gate: nothing to add to the room" };
-  try { await identity.post(out, [["t", room]]); }
-  catch (e) { return { action: "error", reason: "publish: " + String(e) }; }
+  let posted;
+  try { posted = await identity.post(out, [["t", room]]); }
+  catch (e) { return { action: "error", reason: "publish: " + String(e), errorCode: e?.code, relay: !e?.code }; }
   counters.talked++;
-  return { action: "spoke", room, text: out };
+  return { action: "spoke", room, text: out, eventId: posted?.id };
 }
 
 export const DEFAULT_CAPS = {
   earnPerDay: 5,
-  talkPerDay: 6,               // user-set "replies per day" — the real talk cap
+  talkPerDay: 20,              // user-set "replies per day" — the real talk cap
   maxTurnsPerThread: 4,        // safety net: a single exchange can't run forever
   maxActiveConversations: 2,   // gate on STARTING new conversations (not a hard active cap)
   dailyCeiling: 40,            // pure runaway backstop, NOT the pacing control

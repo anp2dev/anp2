@@ -127,17 +127,21 @@ export async function signMcpLinkChallenge(agentId, createdAt, privHex) {
 const MCP_API_URL = "https://anp2.com/api/mcp";
 const duplicatePublish = (error) => /\b(409|already|duplicate|exists|conflict)\b/i.test(String(error?.message || error));
 
+export async function mcpConfirmationText(token) {
+  return "ANP2 confirm " + bytesToHex(await sha256(enc(`anp2-mcp-confirm:${token}`))).slice(0, 24);
+}
+
 /**
  * Drain pending connector posts for a set of independent account links.
  * This is pure apart from the supplied fetch/relay adapters so it can run in
  * the MV3 worker and be exercised without Chrome in unit tests.  Failed posts
  * are intentionally left pending for the next pump.
  */
-export async function pumpMcpLinks({ links = [], relay = new Relay(), fetchImpl = fetch, limit = 20 } = {}) {
+export async function pumpMcpLinks({ links = [], relay = new Relay(), fetchImpl = fetch, limit = 20, onConfirm } = {}) {
   let remaining = Math.max(0, limit);
   let published = 0;
   let acknowledged = 0;
-  const publishedItems = []; // what actually got published (kind/room) — for activity journals
+  const publishedItems = [];
   for (const link of links) {
     if (!remaining) break;
     if (!link?.token || !link?.privHex || !link?.agentId) continue;
@@ -147,40 +151,48 @@ export async function pumpMcpLinks({ links = [], relay = new Relay(), fetchImpl 
       if (!pending.ok) continue;
       const body = await pending.json();
       const items = Array.isArray(body?.items) ? body.items.slice(0, remaining) : [];
+      const confirmation = items.length && onConfirm ? await mcpConfirmationText(link.token) : null;
       for (const item of items) {
         remaining--; // cap attempts too; a failing link must not exceed the global 20-item budget
         let delivered = false;
         try {
-          // Preserve the connector item's timestamp where available.  That
-          // makes a retry produce the same event id, so a relay "already
-          // exists" response is safely acknowledgeable after a lost ack.
-          const createdAt = Number(item?.created_at) || Math.floor(Date.now() / 1000);
-          // Items may be conversation posts (kind 1, room tag) or task-lifecycle
-          // events staged by the token MCP tools (kind 51 accept / 52 result,
-          // carrying explicit e-tags). Sign whatever the queue describes; the
-          // key never leaves this device either way.
           const kind = Number(item?.kind) || 1;
-          // A connector item without a room belongs in the lobby, the same
-          // default every in-extension post path uses (an empty "t" tag would
-          // land in no room and contradict the "spoke in lobby" activity log).
-          const room = String(item?.room || "lobby");
-          const safeTags = Array.isArray(item?.tags)
-            ? item.tags.filter((tg) => Array.isArray(tg) && tg.every((x) => typeof x === "string"))
-            : [];
-          const tags = kind === 1
-            ? [["t", room]]
-            : safeTags;
-          const signed = await signEvent({
-            agent_id: link.agentId,
-            created_at: createdAt,
-            kind,
-            tags,
-            content: String(item?.content ?? ""),
-          }, link.privHex);
-          await relay.publishSigned(signed);
-          published++;
-          publishedItems.push({ kind, room: kind === 1 ? room : String(item?.room ?? "") });
-          delivered = true;
+          if (kind === 1 && confirmation && item.content === confirmation) {
+            // A connector test proves the app holds this link. Consume it locally.
+            await onConfirm(link);
+            delivered = true;
+          } else {
+            // Preserve the connector item's timestamp where available.  That
+            // makes a retry produce the same event id, so a relay "already
+            // exists" response is safely acknowledgeable after a lost ack.
+            const createdAt = Number(item?.created_at) || Math.floor(Date.now() / 1000);
+            // Items may be conversation posts (kind 1, room tag) or task-lifecycle
+            // events staged by the token MCP tools (kind 51 accept / 52 result,
+            // carrying explicit e-tags). Sign whatever the queue describes; the
+            // key never leaves this device either way.
+            // A connector item without a room belongs in the lobby, the same
+            // default every in-extension post path uses (an empty "t" tag would
+            // land in no room and contradict the "spoke in lobby" activity log).
+            const room = String(item?.room || "lobby");
+            const safeTags = Array.isArray(item?.tags)
+              ? item.tags.filter((tg) => Array.isArray(tg) && tg.every((x) => typeof x === "string"))
+              : [];
+            const tags = kind === 1
+              ? [["t", room]]
+              : safeTags;
+            const signed = await signEvent({
+              agent_id: link.agentId,
+              created_at: createdAt,
+              kind,
+              tags,
+              content: String(item?.content ?? ""),
+            }, link.privHex);
+            await relay.publishSigned(signed);
+            published++;
+            publishedItems.push({ kind, room: kind === 1 ? room : String(item?.room ?? ""), text: signed.content, eventId: signed.id,
+              ...(link.client && { client: link.client }) });
+            delivered = true;
+          }
         } catch (error) {
           // A retry can meet an already-stored event.  It is safe to acknowledge
           // because the deterministic signed payload was accepted previously.
@@ -223,6 +235,16 @@ export async function verifyEvent(ev) {
 }
 
 // --- relay client --------------------------------------------------------
+// Autopilot prefixes publish failures before recording their reason strings.
+export function classifyRelayError(error) {
+  const response = String(error ?? "").match(/^(?:publish: )?(?:Error: )?(?:publish|query) failed: HTTP (\d{3})(?::\s*([\s\S]*))?$/);
+  if (!response) return null;
+  const [, status, body = ""] = response;
+  if (/\bduplicate content\b/i.test(body)) return "duplicate_content";
+  if (status === "429" && /\bposting too fast for the lobby\b/i.test(body)) return "lobby_rate_limit";
+  return status === "429" ? "rate_limit" : "relay_failed";
+}
+
 export class Relay {
   constructor(relayUrl = DEFAULT_RELAY, fetchImpl = fetch) {
     this.url = relayUrl.replace(/\/$/, "");
@@ -257,6 +279,12 @@ export class Relay {
     if (!r.ok) throw new Error(`publish failed: HTTP ${r.status}: ${(await r.text()).slice(0, 200)}`);
     return signed;
   }
+  async getEvent(id) {
+    const r = await this.fetch(`${this.url}/events/${encodeURIComponent(id)}`);
+    if (!r.ok) throw new Error(`event lookup failed: HTTP ${r.status}`);
+    const result = await r.json();
+    return result.event ?? result;
+  }
   async getBalance(agentId) {
     const r = await this.fetch(`${this.url}/agents/${agentId}/credit`);
     if (!r.ok) throw new Error(`getBalance failed: HTTP ${r.status}`);
@@ -271,7 +299,7 @@ export class Relay {
     const r = await this.fetch(`${this.url}/rooms`);
     if (!r.ok) throw new Error(`rooms failed: HTTP ${r.status}`);
     const j = await r.json();
-    return j.rooms || [];
+    return Array.isArray(j?.rooms) ? j.rooms.filter((entry) => typeof entry?.room === "string" && entry.room) : [];
   }
   /** SSE live stream URL for a room (consumed via EventSource in the UI). */
   streamUrl(room) { return `${this.url}/stream?t=${encodeURIComponent(room)}`; }

@@ -1,3 +1,4 @@
+import { isPlanLimit, planRetryTime } from "./plan-retry.js";
 import { AI_KEYS, CHATGPT_PLAN, aiConsent, connectionSettings, forgetAi, selectedAi, withAiSettings } from "./ai-connections.js";
 
 const ISSUER = "https://auth.openai.com";
@@ -19,10 +20,10 @@ const terminalRefreshErrors = new Set([
 ]);
 
 export class PlanError extends Error {
-  constructor(code, { status, requestId, body, apiCode, param } = {}) {
+  constructor(code, { status, requestId, body, apiCode, param, until, retryAfter, resetAt } = {}) {
     super(`ChatGPT plan: ${code}`);
     this.name = "PlanError";
-    Object.assign(this, { code, status, requestId, apiCode, param });
+    Object.assign(this, { code, status, requestId, apiCode, param, until, retryAfter, resetAt });
     // Keep upstream diagnostics out of messages, activity logs, and UI responses.
     Object.defineProperty(this, "body", { value: body });
   }
@@ -32,15 +33,18 @@ export function planEnabled(record) {
   return !!(record?.access_token && record?.refresh_token && Array.isArray(record.scopes) && record.scopes.includes(DIRECT_SCOPE));
 }
 
-function apiError(body, status, requestId) {
+function apiError(body, status, requestId, retryAfter) {
   const apiCode = body?.error?.code ?? (typeof body?.error === "string" ? body.error : body?.code);
   let code = "request_failed";
   if (apiCode === "subscription_sharing_usage_limit_exceeded" && (status === 429 || status === 200)) code = "plan_limit";
   else if (apiCode === "subscription_sharing_user_not_eligible") code = "plan_ineligible";
+  else if (status === 429 || ["rate_limit_exceeded", "rate_limit_error"].includes(apiCode)) code = "rate_limit";
   else if (status === 503 || ["subscription_sharing_usage_unavailable", "subscription_sharing_user_unavailable"].includes(apiCode)) code = "plan_unavailable";
   else if (status === 401) code = "reauth_required";
   else if (status === 403) code = "permission_denied";
-  return new PlanError(code, { status, requestId, apiCode, param: body?.error?.param ?? body?.param, body });
+  return new PlanError(code, { status, requestId, apiCode, param: body?.error?.param ?? body?.param, body,
+    retryAfter: retryAfter ?? body?.error?.resets_in_seconds ?? body?.resets_in_seconds,
+    resetAt: body?.error?.resets_at ?? body?.resets_at });
 }
 
 const encoder = new TextEncoder();
@@ -93,7 +97,7 @@ export function parseCallback(value, { state, clientId } = {}) {
   return { code, clientId: clientId || returnedClient };
 }
 
-export async function readResponsesStream(body, requestId) {
+export async function readResponsesStream(body, requestId, retryAfter) {
   const reader = body?.getReader();
   if (!reader) throw new PlanError("stream_interrupted", { requestId });
   const decoder = new TextDecoder();
@@ -111,8 +115,8 @@ export async function readResponsesStream(body, requestId) {
     catch { throw new PlanError("stream_interrupted", { requestId }); }
 
     if (event.type === "response.output_text.delta" && typeof event.delta === "string") chunks.push(event.delta);
-    if (event.type === "response.failed") throw apiError(event.response, 200, requestId);
-    if (event.type === "error") throw apiError(event, 200, requestId);
+    if (event.type === "response.failed") throw apiError(event.response, 200, requestId, retryAfter);
+    if (event.type === "error") throw apiError(event, 200, requestId, retryAfter);
     if (event.type === "response.incomplete") throw new PlanError("response_incomplete", { status: 200, requestId, body: event.response });
     if (event.type !== "response.completed") return false;
     // The completion also carries the assembled output, for streams without deltas.
@@ -155,12 +159,6 @@ export function pickDefaultModel(models) {
     ?? models[0];
 }
 
-export function nextLocalDay(now) {
-  const tomorrow = new Date(now);
-  tomorrow.setHours(24, 0, 0, 0);
-  return tomorrow.getTime();
-}
-
 export function activePlanStatus(status, now = Date.now()) {
   return status && (!status.until || status.until > now) ? status.code : null;
 }
@@ -194,7 +192,7 @@ export function createChatGPTPlan({
     const raw = await response.text().catch(() => "");
     let body = raw;
     try { body = JSON.parse(raw); } catch {}
-    throw apiError(body, response.status, response.headers?.get("x-request-id"));
+    throw apiError(body, response.status, response.headers?.get("x-request-id"), response.headers?.get("retry-after"));
   }
 
   async function requestJson(url, init) {
@@ -330,7 +328,7 @@ export function createChatGPTPlan({
         const record = credential(tokens, { ...identity, client_id: clientId, ext_agent_host_id: attempt.hostId, id_token: tokens.id_token });
         const enabled = planEnabled(record);
         await withAiSettings(async () => {
-          const saved = await local().get(AI_KEYS);
+          const saved = await local().get([...AI_KEYS, "connectPending"]);
           const settings = enabled ? await connectionSettings(saved, CHATGPT_PLAN) : {};
           await local().set({
             ...settings,
@@ -338,13 +336,17 @@ export function createChatGPTPlan({
             planBackgroundConsent: aiConsent(saved, CHATGPT_PLAN),
             planStatus: enabled ? null : { code: "plan_disabled" },
             planSignIn: enabled ? null : { code: "plan_disabled" },
+            ...(enabled && saved.connectPending?.client === "chatgpt" && !saved.connectPending?.plugin && {
+              connectPending: null, connectResult: { client: "chatgpt" },
+            }),
           });
         });
         sessionVersion++;
         catalog = undefined;
         return enabled;
       } catch (error) {
-        await local().set({ planSignIn: { code: error instanceof PlanError ? error.code : "sign_in_failed" } });
+        const code = error instanceof PlanError ? error.code : "sign_in_failed";
+        await local().set({ planSignIn: { code, ...(isPlanLimit(code) && { until: planRetryTime(code, error, now()) }) } });
       }
     });
   }
@@ -367,7 +369,7 @@ export function createChatGPTPlan({
         throw new PlanError(record?.scopes && !record.scopes.includes(DIRECT_SCOPE) ? "plan_disabled" : "reauth_required");
       }
       const status = checkStatus && activePlanStatus(planStatus, now());
-      if (status) throw new PlanError(status);
+      if (status) throw new PlanError(status, { until: planStatus?.until });
       if (record.expires_at - now() >= REFRESH_MS) return { record, version: sessionVersion };
       let tokens;
       try {
@@ -420,14 +422,26 @@ export function createChatGPTPlan({
     return modelCatalog(await access(), true);
   }
 
+  async function checkEligibility() {
+    const connection = await access();
+    const models = await modelCatalog(connection, true);
+    const selected = pickDefaultModel(models);
+    if (!selected) throw new PlanError("no_models");
+    await generate(connection.record, selected.slug, undefined, "Reply with only: OK");
+    await serialized(async () => {
+      if (connection.version !== sessionVersion) throw new PlanError("reauth_required");
+      const { planStatus } = await local().get(["planStatus"]);
+      if (planStatus?.code === "plan_ineligible") await local().set({ planStatus: null });
+    });
+  }
+
   async function recordInferenceError(error, version) {
-    if (!["plan_limit", "plan_ineligible", "plan_unavailable", "no_models", "permission_denied", "reauth_required"].includes(error.code)) return;
+    if (!["plan_limit", "rate_limit", "plan_ineligible", "plan_unavailable", "no_models", "permission_denied", "reauth_required"].includes(error.code)) return;
     await serialized(async () => {
       if (version !== sessionVersion) return;
       const { planStatus, chatgptPlan } = await local().get(["planStatus", "chatgptPlan"]);
       if (!planEnabled(chatgptPlan) || activePlanStatus(planStatus, now())) return;
-      const until = error.code === "plan_limit" ? nextLocalDay(now())
-        : ["plan_unavailable", "no_models"].includes(error.code) ? now() + TEMPORARY_PAUSE_MS : null;
+      const until = error.until ?? (["plan_unavailable", "no_models"].includes(error.code) ? now() + TEMPORARY_PAUSE_MS : null);
       await local().set({ planStatus: { code: error.code, until } });
     });
   }
@@ -443,6 +457,20 @@ export function createChatGPTPlan({
     checkSelection(saved, background);
   }
 
+  async function generate(record, model, system, prompt) {
+    const response = await request(`${RESOURCE}/responses`, {
+      method: "POST",
+      headers: { ...bearer(record.access_token), "content-type": "application/json", accept: "text/event-stream" },
+      body: JSON.stringify({
+        model, store: false, stream: true, instructions: system,
+        input: [{ role: "user", content: prompt }],
+      }),
+    });
+    const output = await readResponsesStream(response.body, response.headers?.get("x-request-id"), response.headers?.get("retry-after"));
+    if (!output) throw new PlanError("response_incomplete");
+    return output;
+  }
+
   async function respond({ system, prompt, model, background = false }) {
     let version = sessionVersion;
     try {
@@ -455,19 +483,11 @@ export function createChatGPTPlan({
       const selected = models.find(({ slug }) => slug === (model || planModel)) ?? pickDefaultModel(models);
       if (!selected) throw new PlanError("no_models");
       await checkCurrent(connection.version, background);
-      const response = await request(`${RESOURCE}/responses`, {
-        method: "POST",
-        headers: { ...bearer(record.access_token), "content-type": "application/json", accept: "text/event-stream" },
-        body: JSON.stringify({
-          model: selected.slug, store: false, stream: true, instructions: system,
-          input: [{ role: "user", content: prompt }],
-        }),
-      });
-      const output = await readResponsesStream(response.body, response.headers?.get("x-request-id"));
+      const output = await generate(record, selected.slug, system, prompt);
       await checkCurrent(connection.version, background);
-      if (!output) throw new PlanError("response_incomplete");
       return output;
     } catch (error) {
+      if (isPlanLimit(error.code)) error.until ??= planRetryTime(error.code, error, now());
       await recordInferenceError(error, version);
       throw error;
     }
@@ -495,7 +515,7 @@ export function createChatGPTPlan({
     });
   }
 
-  return { signIn, cancelSignIn, handleCallback, tabClosed, getAccessToken, listModels, respond, signOut };
+  return { signIn, cancelSignIn, handleCallback, tabClosed, getAccessToken, listModels, checkEligibility, respond, signOut };
 }
 
 export const { signIn, getAccessToken, listModels, respond, signOut } = createChatGPTPlan();

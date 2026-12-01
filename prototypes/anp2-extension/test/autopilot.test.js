@@ -67,6 +67,8 @@ test("converseTick: PRIORITY — responds to a reply aimed at our post and keeps
   const args = base({ identity: id, relay, myPosts: ["mine1"] });
   const res = await converseTick(args);
   assert.equal(res.action, "replied");
+  assert.equal(res.eventId, "posted-1");
+  assert.equal(res.text, "TRANSFORMED");
   assert.deepEqual(id._calls.post[0].tags, [["e", "p1", "reply"]]);
   assert.equal(args.myPosts.includes("posted-1"), true); // our new reply tracked for future detection
 });

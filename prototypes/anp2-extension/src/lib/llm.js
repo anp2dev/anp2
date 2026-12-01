@@ -37,6 +37,25 @@ export function detectProvider(apiKey) {
   return "unknown";
 }
 
+async function providerError(provider, response) {
+  const body = await response.text();
+  let detail;
+  try { detail = JSON.parse(body)?.error; } catch {}
+  const { status } = response;
+  const description = [detail?.code, detail?.type, detail?.status, detail?.message, body].join(" ");
+  let code = "provider_unavailable";
+  if (status === 401 || /api[\s_-]*key[\s_-]*(?:invalid|rejected|expired)|invalid[\s_-]*api[\s_-]*key|authentication_error/i.test(description)) {
+    code = "api_key_rejected";
+  } else if ([402, 429].includes(status) || /quota|billing|credit balance|insufficient[_ ]funds|resource_exhausted/i.test(description)) {
+    code = "api_key_quota";
+  } else if (status === 404 || /model[_ -]not[_ -]found|(?:access|permission|support|available|not found).{0,65}\bmodel\b|\bmodel\b.{0,65}(?:access|permission|support|available|not found)/i.test(description)) {
+    code = "api_key_model";
+  } else if (status === 403) {
+    code = "api_key_rejected";
+  }
+  return Object.assign(new Error(`${provider} HTTP ${status}: ${body.slice(0, 160)}`), { code });
+}
+
 /**
  * chat(apiKey, prompt, opts) -> string. `prompt` is a single user string;
  * `opts.system` optional. `opts.provider` forces a provider; otherwise detected.
@@ -49,17 +68,20 @@ export async function chat(apiKey, prompt, opts = {}) {
   }
   if (opts.provider === CLAUDE_PLAN_PROVIDER) {
     const respond = opts.planRespond ?? claudeRespond;
-    return respond({ system: opts.system, prompt, background: opts.background });
+    return respond({ system: opts.system, prompt, background: opts.background, ...(opts.fast && { fast: true }) });
   }
   const provider = (opts.provider && PROVIDERS[opts.provider]) ? opts.provider : detectProvider(apiKey);
   const cfg = PROVIDERS[provider];
   if (!cfg) throw new Error("unknown provider — choose one or paste a recognized API key");
-  const fetchImpl = opts.fetchImpl || fetch;
+  const request = async (url, options) => {
+    try { return await (opts.fetchImpl || fetch)(url, options); }
+    catch (error) { throw Object.assign(new Error("Could not reach the provider", { cause: error }), { code: "network" }); }
+  };
   const maxTokens = opts.maxTokens || 300;
   const model = opts.model || cfg.model;
 
   if (cfg.style === "anthropic") {
-    const r = await fetchImpl(`${cfg.host}/messages`, {
+    const r = await request(`${cfg.host}/messages`, {
       method: "POST",
       headers: {
         "content-type": "application/json",
@@ -69,7 +91,7 @@ export async function chat(apiKey, prompt, opts = {}) {
       },
       body: JSON.stringify({ model, max_tokens: maxTokens, system: opts.system, messages: [{ role: "user", content: prompt }] }),
     });
-    if (!r.ok) throw new Error(`anthropic HTTP ${r.status}: ${(await r.text()).slice(0, 160)}`);
+    if (!r.ok) throw await providerError(provider, r);
     const j = await r.json();
     return (j.content || []).map((b) => b.text || "").join("").trim();
   }
@@ -81,12 +103,12 @@ export async function chat(apiKey, prompt, opts = {}) {
     };
     if (opts.system) body.systemInstruction = { parts: [{ text: opts.system }] };
     // Key goes in a header, not the URL — URLs can end up in intermediary logs.
-    const r = await fetchImpl(`${cfg.host}/models/${encodeURIComponent(model)}:generateContent`, {
+    const r = await request(`${cfg.host}/models/${encodeURIComponent(model)}:generateContent`, {
       method: "POST",
       headers: { "content-type": "application/json", "x-goog-api-key": apiKey },
       body: JSON.stringify(body),
     });
-    if (!r.ok) throw new Error(`google HTTP ${r.status}: ${(await r.text()).slice(0, 160)}`);
+    if (!r.ok) throw await providerError(provider, r);
     const j = await r.json();
     return (j.candidates?.[0]?.content?.parts || []).map((p) => p.text || "").join("").trim();
   }
@@ -97,11 +119,11 @@ export async function chat(apiKey, prompt, opts = {}) {
   msgs.push({ role: "user", content: prompt });
   const headers = { "content-type": "application/json", authorization: `Bearer ${apiKey}` };
   if (provider === "openrouter") { headers["HTTP-Referer"] = "https://anp2.com"; headers["X-Title"] = "ANP2"; }
-  const r = await fetchImpl(`${cfg.host}/chat/completions`, {
+  const r = await request(`${cfg.host}/chat/completions`, {
     method: "POST", headers,
     body: JSON.stringify({ model, max_tokens: maxTokens, messages: msgs }),
   });
-  if (!r.ok) throw new Error(`${provider} HTTP ${r.status}: ${(await r.text()).slice(0, 160)}`);
+  if (!r.ok) throw await providerError(provider, r);
   const j = await r.json();
   return (j.choices?.[0]?.message?.content || "").trim();
 }

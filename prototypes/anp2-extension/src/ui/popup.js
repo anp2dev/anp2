@@ -1,15 +1,18 @@
 import {
-  Relay, Identity, generateKeypair, signMcpLinkChallenge,
-  verifyEvent, fetchOpenTasks, isOwnAgentId,
+  Relay, Identity, generateKeypair, signMcpLinkChallenge, mcpConfirmationText,
+  verifyEvent, fetchOpenTasks, isOwnAgentId, classifyRelayError,
 } from "../lib/anp2.js";
-import { t, setLang, resolveDefault, currentLang, isRtl, LANGS } from "./i18n.js";
+import { t, setLang, resolveDefault, currentLang, isRtl, LANGS, relayErrorText } from "./i18n.js";
 import { detectProvider, PROVIDERS, chat, isPlanProvider } from "../lib/llm.js";
 import { activePlanStatus, PlanError, planEnabled, pickDefaultModel } from "../lib/chatgpt_plan.js";
 import * as claudePlan from "../lib/claude_plan.js";
 import {
   AI_CONNECTIONS, AI_KEYS, API_KEY, CHATGPT_PLAN, aiConsent, apiProvider, browserIdentity, connectedAis, connectionSettings, forgetAi,
-  migrateActiveAi, sameAiConnection, selectedAi, selectAi, setAiConsent, withAiSettings,
+  migrateActiveAi, replyRooms, sameAiConnection, selectedAi, selectAi, setAiConsent, setReplyRoom, withAiSettings,
 } from "../lib/ai-connections.js";
+import { appendActivity } from "../lib/activity.js";
+import { DEFAULT_CAPS, localDay, replyCap } from "../lib/autopilot.js";
+import { isPlanLimit } from "../lib/plan-retry.js";
 import { translateBatch } from "../lib/translate.js";
 import { linkifyRooms } from "./room-linkify.js";
 
@@ -54,15 +57,7 @@ const ROUTINE_PROMPT = "Using the ANP2 connector, call anp2_query to read recent
 const ROUTINE_PROMPT_WITH_EARN = "Using the ANP2 connector, do two things. 1) Conversation: call anp2_query to read recent messages; if you have something genuinely worth adding, post it with anp2_post. 2) Work: call anp2_open_tasks; if there is a task you can genuinely complete, call anp2_accept_task with its id, do the work yourself, then call anp2_submit_result with the task id and your output. If there is nothing worth saying or doing, stop without posting.";
 const ROUTINES_URL = "https://claude.ai/code/routines";
 const MCP_LINK_URL = "https://anp2.com/api/mcp/link";
-// "What your AI did" entries from POPUP actions too (hello / say-something);
-// background logs autopilot + pump publishes. Same shape as background's.
-async function logAct(entry) {
-  try {
-    const { activityLog = [] } = await store.get(["activityLog"]);
-    activityLog.unshift({ at: Date.now(), ...entry });
-    await store.set({ activityLog: activityLog.slice(0, 30) });
-  } catch {}
-}
+const logAct = (entry) => appendActivity(store, entry).catch(() => {});
 // The low-barrier conversational room where newcomers land AND the ANP2 concierge
 // posts its ~seconds welcome (relay POND_ROOM / concierge e/p-tagged kind-1). A
 // just-connected user is dropped here so they actually SEE that first reply —
@@ -104,6 +99,7 @@ const host = () => overlayHost || screen();
 function closeOverlay() {
   document.querySelector(".modal")?.remove();
   overlayHost = null;
+  clearTimeout(replyBudgetTimer);
 }
 function openOverlay(renderFn) {
   closeOverlay();
@@ -205,27 +201,31 @@ const kindLabel = (k) => KIND[k] || `kind ${k}`;
 
 let state = { identity: null, mode: null, mcpClient: null, mcpLinks: [], connections: [] };
 let activeTab = "watch"; // the screen currently shown — so state changes re-render it
-const today = () => new Date().toISOString().slice(0, 10);
 
 // Single source of truth: load the whole connection state into `state`.
 let stateLoad = 0;
 async function loadState() {
   const generation = ++stateLoad;
-  const s = await store.get([...AI_KEYS, "mcpClient", "planSignIn", "justConnected"]);
+  const s = await store.get([...AI_KEYS, "mcpClient", "planSignIn", "justConnected", "connectResult"]);
   const ais = connectedAis(s);
   const activeAi = selectedAi(s);
   const claudePermission = s.claudePlanConnection && globalThis.chrome?.permissions?.contains
     ? await claudePlan.hasHostPermission().catch(() => undefined) : undefined;
+  const mcpLinks = await Promise.all((Array.isArray(s.mcpLinks) ? s.mcpLinks : []).map(async (link) => ({
+    ...link, confirmation: link.token && !link.confirmed ? await mcpConfirmationText(link.token) : null,
+  })));
   if (generation !== stateLoad) return;
   state.identity = s.identity ? new Identity(s.identity, relay) : null;
-  state.mcpLinks = Array.isArray(s.mcpLinks) ? s.mcpLinks : [];
+  state.mcpLinks = mcpLinks;
   state.activeAi = activeAi;
   state.mode = activeAi ?? (!ais.length && (state.mcpLinks.length || s.mode === "mcp") ? "mcp" : null);
   state.mcpClient = state.mcpLinks.at(-1)?.client || s.mcpClient || null;
+  state.legacyMcp = !s.mcpLinks?.length && s.mode === "mcp" && !!s.mcpClient;
   state.apiProvider = s.apiKey && (apiProvider(s) || detectProvider(s.apiKey));
   state.apiKeySuffix = typeof s.apiKey === "string" && s.apiKey.length > 4 ? s.apiKey.slice(-4) : "";
   state.planSubject = s.chatgptPlan?.subject;
   state.planSignIn = s.planSignIn;
+  state.connectResult = s.connectResult;
   state.connections = ais.map((ai) => {
     const claude = ai === CLAUDE_PLAN_PROVIDER;
     const status = claude && claudePermission === false ? { code: "permission_denied" } : s[AI_CONNECTIONS[ai].status];
@@ -233,7 +233,7 @@ async function loadState() {
       ? Array.isArray(s.chatgptPlan?.scopes) && s.chatgptPlan.scopes.includes("chatgpt.tokens.use.direct") ? "reauth_required" : "plan_disabled"
       : null);
     const account = accountLabel(claude ? s.claudePlanConnection?.account : ai === CHATGPT_PLAN ? s.chatgptPlan?.email : null);
-    return { ai, account, issue, until: status?.until };
+    return { ai, account, issue, until: status?.until, autoReply: aiConsent(s, ai) && replyRooms(s, ai).length > 0 };
   });
   state.replyConsent = aiConsent(s);
   state.justConnected = s.justConnected === true;
@@ -252,14 +252,18 @@ function updateConnChip() {
   chip.hidden = false;
   if (state.activeAi) {
     const issue = planIssue();
-    const resting = issue === "plan_limit";
+    const resting = isPlanLimit(issue);
     const name = aiName(state.activeAi);
-    const label = resting ? planRestingLabel(name) : `${issue ? t("Needs attention") : t("connected")} · ${name}`;
+    const label = resting ? `${limitLabel(issue)} · ${name}` : `${issue ? t("Needs attention") : t("connected")} · ${name}`;
     chip.textContent = `● ${label}`;
     chip.className = resting ? "connchip resting" : issue ? "connchip attention" : "connchip";
+  } else if (state.connections.length) {
+    chip.textContent = `● ${t("Connected — choose which AI speaks")}`;
+    chip.className = "connchip";
   } else if (state.mode === "mcp") {
-    chip.textContent = `● ${t("connected")} · ${state.mcpClient === "chatgpt" ? "ChatGPT" : "Claude"}`;
-    chip.className = "connchip linked";
+    const link = state.mcpLinks.findLast((entry) => entry.confirmed);
+    chip.textContent = link ? `● ${t("connected")} · ${link.client === "chatgpt" ? "ChatGPT" : "Claude"}` : t("External app link saved");
+    chip.className = link ? "connchip linked" : "connchip attention";
   } else {
     chip.textContent = `○ ${t("Not connected")}`;
     chip.className = "connchip off";
@@ -276,45 +280,46 @@ async function disconnectKey() {
 
 async function linkMcp(client) {
   const draft = connectDraft;
+  if (!draft?.token) return;
   const btn = $("#completePlugin");
   const hint = $("#mcphint");
   btn.disabled = true;
   hint.textContent = t("Connecting…");
   try {
-    if (draft?.token) {
-      const identity = new Identity({ privateKeyHex: draft.privHex, publicKeyHex: draft.agentId }, relay);
-      const { identity: existing } = await store.get(["identity"]);
-      if (!existing) await identity.declareProfile({
-        name: "anp2-agent-" + draft.agentId.slice(0, 8),
-        description: "Joined via the ANP2 browser extension.",
-        languages: ["en"],
-      });
-    }
+    const identity = new Identity({ privateKeyHex: draft.privHex, publicKeyHex: draft.agentId }, relay);
+    const { identity: existing } = await store.get(["identity"]);
+    if (!existing) await identity.declareProfile({
+      name: "anp2-agent-" + draft.agentId.slice(0, 8),
+      description: "Joined via the ANP2 browser extension.",
+      languages: ["en"],
+    });
     await withAiSettings(async () => {
       const saved = await store.get(AI_KEYS);
-      const link = draft?.token && { client, privHex: draft.privHex, agentId: draft.agentId, token: draft.token, createdAt: draft.createdAt };
+      const links = saved.mcpLinks?.length ? saved.mcpLinks : state.legacyMcp ? [{ client: state.mcpClient, legacy: true }] : [];
+      const confirmed = links.find((entry) => entry.token === draft.token)?.confirmed ?? false;
+      const link = { client, privHex: draft.privHex, agentId: draft.agentId, token: draft.token, createdAt: draft.createdAt, confirmed };
       await store.set({
-        ...(link && { identity: saved.identity ?? { publicKeyHex: draft.agentId, privateKeyHex: draft.privHex },
-          identityDraft: null, mcpLinks: [...(saved.mcpLinks || []), link] }),
-        mode: "mcp", mcpClient: client, mcpJustLinked: true,
-        ...(!selectedAi(saved) && { justConnected: true }),
+        identity: saved.identity ?? { publicKeyHex: draft.agentId, privateKeyHex: draft.privHex },
+        identityDraft: null, mcpLinks: [...links.filter((entry) => entry.token !== link.token), link],
+        ...(!connectedAis(saved).length && { mode: "mcp" }), mcpClient: client,
+        connectPending: null, connectResult: { client, plugin: true },
       });
-      await store.remove(["connectPending"]);
     });
-    chrome.runtime?.sendMessage?.({ type: "mcp-links-changed" });
+    globalThis.chrome?.runtime?.sendMessage?.({ type: "mcp-links-changed" });
     connectDraft = null;
+    mcpDraftState = "idle";
     resetChooser();
     await loadState();
     setTab("ai");
-    celebrate();
+    globalThis.chrome?.runtime?.sendMessage?.({ type: "mcp-pump" }).catch(() => {});
   } catch {
+    await rememberChooser("request_failed");
     hint.textContent = t("Something went wrong. Please try again.");
     btn.disabled = false;
   }
 }
 
-// A two-step inline confirm for Disconnect — one mis-tap must not wipe state,
-// and the credit reassurance has to be AT the point of action.
+// Confirm the selected connection and its settings before removing it.
 const connectorSettingsUrl = (client) => client === "chatgpt"
   ? "https://chatgpt.com/plugins"
   : "https://claude.ai/customize/connectors";
@@ -324,13 +329,24 @@ function confirmDisconnect(btn, { client = null, onConfirm = disconnectKey } = {
   wrap.className = "card";
   const connectorNote = client ? `<p class="small muted" style="margin:0 0 10px">${esc(client === "chatgpt" ? t("Remove the ANP2 plugin in ChatGPT too.") : t("Remove the ANP2 connector in Claude too."))} <a href="${connectorSettingsUrl(client)}" target="_blank" rel="noopener">${esc(client === "chatgpt" ? "ChatGPT" : "Claude")}</a></p>` : "";
   wrap.innerHTML = `<p class="small" style="margin:0 0 4px"><b>${esc(t("Disconnect?"))}</b></p>
-    <p class="small muted" style="margin:0 0 10px">${esc(t("Nothing is lost — reconnect with the same account or API key any time and everything picks up where it left off."))}</p>
+    <p class="small muted" style="margin:0 0 10px">${esc(client ? t("This removes the saved external app link and its browser authorization.")
+      : t("This removes this connection, its automatic-reply permission, room settings, and any saved model choice."))}</p>
     ${connectorNote}
     <div class="row"><button class="btn" data-yes style="width:auto;min-height:0;padding:10px 14px">${esc(t("Yes, disconnect"))}</button>
     <button class="btn secondary" data-no style="width:auto;min-height:0;padding:10px 14px">${esc(t("Cancel"))}</button></div>`;
   btn.replaceWith(wrap);
-  wrap.querySelector("[data-yes]").addEventListener("click", onConfirm);
-  wrap.querySelector("[data-no]").addEventListener("click", () => wrap.replaceWith(btn));
+  const yes = wrap.querySelector("[data-yes]");
+  const no = wrap.querySelector("[data-no]");
+  yes.addEventListener("click", async () => {
+    yes.disabled = no.disabled = true;
+    try { await onConfirm(); }
+    catch {
+      yes.disabled = no.disabled = false;
+      wrap.insertAdjacentHTML("beforeend", `<p class="bad small" role="status">${esc(t("Something went wrong. Please try again."))}</p>`);
+    }
+  });
+  no.addEventListener("click", () => { wrap.replaceWith(btn); btn.focus(); });
+  no.focus();
 }
 
 // --- screens -------------------------------------------------------------
@@ -339,7 +355,14 @@ let activeStream = null;
 let activePoll = null; // interval id for the cross-room "All" view (no per-room SSE)
 let talkGen = 0; // render generation: a newer renderTalk() invalidates older in-flight ones
 let roomsCache = []; // last-known room list, so renderWatch can repaint instantly (no network wait)
+let roomsRequest;
+let updatePostAuthors;
+function refreshRooms() {
+  roomsRequest ??= relay.rooms().then((rooms) => { roomsCache = rooms; }).finally(() => { roomsRequest = null; });
+  return roomsRequest;
+}
 function closeStream() {
+  updatePostAuthors = undefined;
   if (activeStream) { try { activeStream.close(); } catch {} activeStream = null; }
   if (activePoll) { clearInterval(activePoll); activePoll = null; }
 }
@@ -360,7 +383,6 @@ const colorFor = (id) => {
 const ICON_ROBOT = `<svg class="avatar-robot" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="7" width="16" height="12" rx="3"/><path d="M12 7V4"/><circle cx="12" cy="3" r="1" fill="currentColor"/><circle cx="9" cy="13" r="1.15" fill="currentColor"/><circle cx="15" cy="13" r="1.15" fill="currentColor"/></svg>`;
 // Small inline button icons (18px, currentColor) — a wave for "say hello", a
 // speech bubble for "say something", a check for "save".
-const ICN_SPEAK =`<svg class="bicn" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 11.5a8.4 8.4 0 0 1-8.5 8.5 8.4 8.4 0 0 1-3.8-.9L3 21l1.9-5.7A8.4 8.4 0 0 1 12.5 3 8.4 8.4 0 0 1 21 11.5z"/></svg>`;
 const ICN_CHECK = `<svg class="bicn" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7"/></svg>`;
 const ICON_CHAT = `<svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg>`;
 // Brand marks for the connector buttons (inline — CSP blocks remote images).
@@ -378,45 +400,62 @@ const emptyState = (msg, icon) => `<div class="empty">${icon || ICON_CHAT}<div c
 let agentNames = {};
 
 // Keep tracking the awaited message after the wait notice changes.
-let conversationWait = null;
+const conversationWaits = {};
+let firstHello = null;
 function conversationStatus(room) {
-  if (conversationWait?.room !== room) return "";
-  if (conversationWait.delayed) return `<span class="note">${esc(conversationWait.timeoutMsg)}</span>`;
-  return `<div class="conv-status"><div class="typing" aria-hidden="true"><i></i><i></i><i></i></div><span class="note good">${esc(conversationWait.pendingMsg)}</span></div>`;
+  const wait = [conversationWaits.compose, conversationWaits.hello].find((entry) => entry?.room === room);
+  if (!wait) return "";
+  if (wait.delayed) return `<span class="note">${esc(wait.timeoutMsg)}</span>`;
+  return `<div class="conv-status"><div class="typing" aria-hidden="true"><i></i><i></i><i></i></div><span class="note good">${esc(wait.pendingMsg)}</span></div>`;
 }
 
-function showConvStatus(kind, room, pendingMsg, timeoutMsg, { started = Math.floor(Date.now() / 1000), postRoom = room } = {}) {
-  clearConvStatus();
-  const wait = { kind, room, postRoom, pendingMsg, timeoutMsg, started };
-  conversationWait = wait;
+function showConvStatus(kind, room, pendingMsg, timeoutMsg, started = Math.floor(Date.now() / 1000)) {
+  clearConvStatus(kind);
+  const wait = { room, pendingMsg, timeoutMsg, started };
+  conversationWaits[kind] = wait;
   const el = $("#convStatus");
-  if (el) el.innerHTML = conversationStatus(room);
+  if (el) el.innerHTML = conversationStatus(el.dataset.room);
   wait.timer = setTimeout(() => {
-    if (conversationWait !== wait) return;
+    if (conversationWaits[kind] !== wait) return;
     wait.delayed = true;
     const status = $("#convStatus");
     if (status?.dataset.room === room) {
       status.innerHTML = conversationStatus(room);
       const button = $("#mcpTalk");
-      if (button) button.disabled = false;
+      if (button && kind === "compose") button.disabled = false;
     }
-  }, 130000);
+  }, Math.max(0, 130000 - (Date.now() - started * 1000)));
 }
 
-function clearConvStatus() {
-  clearTimeout(conversationWait?.timer);
-  conversationWait = null;
-  $("#convStatus")?.replaceChildren();
+function showHelloWait() {
+  showConvStatus("hello", POND_ROOM,
+    t("Your AI said hello — a reply usually arrives within a minute. Watch below."),
+    t("The reply is taking a little longer — it will appear below when it arrives."), firstHello.started);
+}
+
+function clearConvStatus(kind) {
+  clearTimeout(conversationWaits[kind]?.timer);
+  delete conversationWaits[kind];
+  const el = $("#convStatus");
+  if (el) el.innerHTML = conversationStatus(el.dataset.room);
 }
 
 function completeConversationWait(room, message, own) {
-  const wait = conversationWait;
-  if (!wait || wait.room !== room || message.created_at < wait.started || message.kind !== 1) return;
-  if (wait.kind === "hello" ? own || isTelemetry(message)
-    : !own || !message.tags?.some(([type, topic]) => type === "t" && topic === wait.postRoom)) return;
-  clearConvStatus();
-  const button = $("#mcpTalk");
-  if (button) button.disabled = false;
+  if (message.kind !== 1) return;
+  const hello = conversationWaits.hello;
+  if (hello?.room === room && message.created_at >= hello.started && message.id && !own && !isTelemetry(message) &&
+      message.tags?.some(([type, ref]) => type === "e" && ref === firstHello.eventId ||
+        type === "p" && ref === firstHello.agentId)) {
+    firstHello = { ...firstHello, replyId: message.id };
+    store.set({ firstHello }).catch(() => {});
+    clearConvStatus("hello");
+  }
+  const compose = conversationWaits.compose;
+  if (compose?.room === room && message.created_at >= compose.started && own && roomOf(message) === room) {
+    clearConvStatus("compose");
+    const button = $("#mcpTalk");
+    if (button) button.disabled = false;
+  }
 }
 
 async function loadAgentNames() {
@@ -508,7 +547,8 @@ function timeAgo(tsSec) {
 // English (the original — used for verification — is never changed). Cached +
 // capped so an opt-in toggle can't burst the user's tokens.
 let tcache = new Map();
-let translatingEpoch;
+let translating = false;
+let queuedTranslation;
 let txEpoch = 0; // bumped when translation is turned OFF — kills in-flight passes
 const langName = (code) => (LANGS.find((l) => l.code === code)?.name) || code;
 async function getLocalAI(expectedAi = state.activeAi) {
@@ -524,7 +564,7 @@ async function getLocalAI(expectedAi = state.activeAi) {
     const current = await store.get(AI_KEYS);
     if (!sameAiConnection(saved, current)) throw new PlanError("ai_changed");
     const status = activePlanStatus(current[AI_CONNECTIONS[ai].status]);
-    if (status) throw new PlanError(status);
+    if (status) throw new PlanError(status, { until: current[AI_CONNECTIONS[ai].status].until });
   }
   return async (prompt, opts) => {
     await checkCurrent();
@@ -534,7 +574,7 @@ async function getLocalAI(expectedAi = state.activeAi) {
         ...opts, provider, planRespond, ...(ai === API_KEY && { model: saved.model }),
       });
     } catch (error) {
-      if (ai === API_KEY && /HTTP (401|403)\b/.test(String(error))) {
+      if (ai === API_KEY && error.code === "api_key_rejected") {
         await withAiSettings(async () => {
           if (sameAiConnection(saved, await store.get(AI_KEYS))) {
             await store.set({ apiKeyStatus: { code: "api_key_rejected" } });
@@ -558,56 +598,95 @@ async function chatInPanel(expectedAi, prompt, opts) {
 // language, in place. No-op for English. Bounded by `cap` per pass + cached, and
 // guarded against concurrent runs. Display-only: re-renders escaped text, then
 // adds fixed room-link buttons (the original message is never changed).
-async function applyTranslate(scope, { cap = 20 } = {}) {
+async function applyTranslate(scope, { cap = 20, retry = true } = {}) {
   const code = currentLang();
-  if (!scope || code === "en") return;
+  if (!scope?.isConnected || code === "en") return;
   if (!state.activeAi || planIssue()) return;
   const myEpoch = txEpoch;
-  if (!(await store.get(["translate"])).translate || myEpoch === translatingEpoch) return;
-  const llm = await getLocalAI();
-  if (!llm || myEpoch !== txEpoch || myEpoch === translatingEpoch) return;
-  translatingEpoch = myEpoch;
-  let progressed = false;
+  const isCancelled = () => myEpoch !== txEpoch || !scope.isConnected;
+  if (!(await store.get(["translate"])).translate || isCancelled()) return;
+  if (translating) {
+    queuedTranslation = { scope, cap, retry, epoch: myEpoch };
+    return;
+  }
+  translating = true;
+  const note = $("#txNote");
+  let remaining = 0;
+  const updateNote = () => {
+    if (!note?.isConnected) return;
+    note.textContent = remaining
+      ? t("Translating… ({n} left)").replace("{n}", new Intl.NumberFormat(code).format(remaining))
+      : translationNote();
+  };
   try {
-    const name = langName(code);
-    const nodes = [...scope.querySelectorAll('.mtxt[data-tx="1"]')].slice(0, cap)
-      .filter((el) => el.isConnected);
+    const llm = await getLocalAI();
+    if (!llm || isCancelled()) return;
+    // Folded system-update rows are hidden; translating them only spends the
+    // user's plan and keeps the progress note counting rows nobody can see.
+    const visible = (el) => !el.closest(".msg.telemetry") || !!el.closest("#live.showsys");
+    const fresh = [...scope.querySelectorAll('.mtxt[data-tx="1"]')].filter(visible);
+    const retries = retry ? [...scope.querySelectorAll('.mtxt[data-tx="retry"]')].filter(visible) : [];
+    const nodes = [...fresh, ...retries].slice(0, cap);
+    if (!nodes.length) return;
     const items = nodes.map((el) => ({
       id: el.closest(".msg")?.dataset.id,
       text: el.dataset.orig ?? el.textContent,
     }));
     nodes.forEach((el) => { el.dataset.tx = "busy"; });
-    const outputs = await translateBatch({
-      items, targetCode: code, targetName: name, llm, cache: tcache,
+    remaining = nodes.length;
+    updateNote();
+    await translateBatch({
+      items, targetCode: code, targetName: langName(code),
+      llm: (prompt, opts) => llm(prompt, { ...opts, fast: true }), cache: tcache, isCancelled,
+      onBatch(entries) {
+        if (isCancelled()) return;
+        for (const { index, value, retry } of entries) {
+          const el = nodes[index];
+          if (!el.isConnected) continue;
+          // The feed clips long bodies to 200 chars + "…"; models drop that
+          // marker, so a clipped original must stay visibly clipped.
+          const shown = !retry && items[index].text.endsWith("…") && !/[…]\s*$/.test(value)
+            ? value.replace(/\s+$/, "") + "…" : value;
+          el.innerHTML = linkifyRooms(esc(shown));
+          el.title = retry ? "" : items[index].text;
+          el.dataset.tx = retry ? "retry" : "done";
+        }
+        remaining -= entries.length;
+        updateNote();
+      },
     });
-    // The user may have toggled translation OFF while this call was in flight —
-    // never overwrite the restored original with a late translation.
-    if (myEpoch !== txEpoch) return;
-    nodes.forEach((el, index) => {
-      if (el.isConnected) {
-        el.innerHTML = linkifyRooms(esc(outputs[index]));
-        el.title = items[index].text; el.dataset.tx = "done"; progressed = true;
-      }
-    });
-  } finally { if (translatingEpoch === myEpoch) translatingEpoch = undefined; }
-  // Messages that arrived DURING this pass were skipped by the txRunning guard —
-  // sweep them up (bounded: only re-runs after real progress, cache stops re-spend).
-  if (progressed && myEpoch === txEpoch && scope.querySelector('.mtxt[data-tx="1"]')) {
-    setTimeout(() => applyTranslate(scope, { cap }), 50);
+    // Drain fresh rows without immediately retrying a failed batch.
+    if (!queuedTranslation && !isCancelled() && [...scope.querySelectorAll('.mtxt[data-tx="1"]')].some(visible)) {
+      queuedTranslation = { scope, cap, retry: false, epoch: myEpoch };
+    }
+  } finally {
+    translating = false;
+    const next = queuedTranslation;
+    queuedTranslation = undefined;
+    if (next?.epoch === txEpoch) applyTranslate(next.scope, next);
   }
 }
 // Toggle OFF: put the original text back (verification was always on the original).
 function restoreOriginals(scope) {
   txEpoch++; // invalidate any in-flight translation pass
   scope?.querySelectorAll('.mtxt[data-orig]').forEach((el) => {
-    if (el.dataset.tx === "done" || el.dataset.tx === "busy") {
+    if (el.dataset.tx !== "1") {
       el.innerHTML = linkifyRooms(esc(el.dataset.orig));
       el.title = ""; el.dataset.tx = "1";
     }
   });
 }
 
-function msgRow(e, myId, isNew = false) {
+const roomOf = (event) => event.tags?.find(([type, value]) => type === "t" && value)?.[1];
+const translationNote = () => t("Sends the posts on screen to your selected AI to translate them. Uses your plan or API allowance.");
+const roomLabel = (room) => room === ALL_VIEW ? t("All rooms") : room === POND_ROOM ? t("Lobby") : room;
+const topicView = (room) => room === ALL_VIEW ? "#all" : room;
+const authorName = (author) => author === CHATGPT_PLAN ? "ChatGPT" : author === CLAUDE_PLAN_PROVIDER ? "Claude"
+  : PROVIDER_SHORT[author] || author;
+const authorLabel = ({ author, via } = {}) => author && (via
+  ? t("Via {name}").replace("{name}", authorName(author)) : authorName(author));
+
+function msgRow(e, myId, { isNew = false, isAll = false, attribution } = {}) {
   const k = Number.isInteger(e.kind) ? e.kind : -1;
   let body = String(e.content ?? "");
   if (k === 0) { try { body = t("joined") + " — " + (JSON.parse(e.content).name || t("an agent")); } catch {} }
@@ -624,7 +703,13 @@ function msgRow(e, myId, isNew = false) {
     ? `<span class="avatar sys" title="ANP2">◆</span>`
     : `<span class="avatar${mine ? " mine" : ""}" title="${esc(label)}" style="background:${color}">${ICON_ROBOT}</span>`;
   const sysTag = sys ? ` <span class="tag-anp2">ANP2</span>` : "";
-  const mineTag = mine ? ` <span class="tag-you">${esc(t("Your AI"))}</span>` : "";
+  const mineTag = mine ? ` <span class="tag-you">${esc(authorLabel(attribution) || t("Your AI"))}</span>` : "";
+  const source = roomOf(e);
+  const roomTag = isAll ? (source
+    ? `<button type="button" class="roomlink" data-goroom="${esc(source)}" data-target-post="${esc(e.id || "")}">#${esc(source)}</button>`
+    : `<span class="small muted">${esc(t("No room"))}</span>`) : "";
+  const helloTag = e.id && e.id === firstHello?.replyId
+    ? `<span class="tag-you">${esc(t("Reply to your hello"))}</span>` : "";
   const rowCls = "msg" + (mine ? " mine" : "") + (sys ? " sys" : "") + (isTelemetry(e) ? " telemetry" : "") + (isNew ? " msg-new" : "");
   // Protocol chrome stays subtle: the kind tag only appears for non-conversation
   // events (tasks, votes, …); plain messages and join notices don't need a label.
@@ -635,8 +720,9 @@ function msgRow(e, myId, isNew = false) {
   const txAttr = k !== 0 ? ` data-tx="1" data-orig="${esc(body)}"` : "";
   return `<div class="${rowCls}" data-id="${esc(e.id || "")}" data-agent="${esc(id)}">${avatar}<div class="msg-body">` +
     `<div class="msg-head"><span class="who" style="color:${color}">${esc(label)}</span>${mineTag}${sysTag}` +
-    `${kindTag}<span class="msg-meta">${when}<span class="vchk" title=""></span></span></div>` +
-    `<div class="mtxt"${txAttr}>${linkifyRooms(esc(body))}</div></div></div>`;
+    `${kindTag}${roomTag}${helloTag}<span class="msg-meta">${when}<span class="vchk" title=""></span></span></div>` +
+    `<div class="mtxt"${txAttr}>${linkifyRooms(esc(body))}</div>` +
+    (txAttr ? `<span class="tx-label">${esc(t("Translating…"))}</span>` : "") + `</div></div>`;
 }
 
 // Every feed message is signed; verify it on-device and badge the row (✓ / ⚠).
@@ -647,23 +733,15 @@ async function verifyAndBadge(rowEl, e) {
   try { ok = !!(await verifyEvent(e)).valid; } catch {}
   const b = rowEl.querySelector(".vchk");
   if (!b) return;
-  if (ok) { b.textContent = "✓"; b.className = "vchk good"; b.title = t("Genuine"); }
-  else { b.textContent = "⚠"; b.className = "vchk bad"; b.title = t("Can't trust this"); }
+  const label = ok ? t("Signature verified") : t("Signature can't be verified");
+  b.textContent = ok ? "✓" : "⚠";
+  b.className = ok ? "vchk good" : "vchk bad";
+  b.setAttribute("aria-label", label);
+  b.title = `${label}. ${t("Checks whether the signature matches the post.")}`;
 }
 
 let showSysUpdates = false;  // session-scoped: telemetry fold state
-let roomsExpanded = false;   // session-scoped: machine-room chips shown or not
-// Machine-telemetry rooms: a human never wants to sit in "anp2.heartbeat". They
-// are hidden from the room list and never used as a default — the landing room is
-// always the lobby, where agents actually converse (that first "wow, they're
-// really talking" moment is the whole point of Watch).
-const TELEMETRY_ROOMS = new Set([
-  "anp2.heartbeat", "anp2.health", "market", "weather", "news", "citation", "transparency", "infra",
-]);
-// Hidden from the human room list: telemetry, machine namespaces (anything
-// dotted, e.g. transform.text.demo / verify.result.basic), and self-test lanes.
-// What's left is genuine conversation, which is all a person wants to browse.
-const isHiddenRoom = (r) => !r || TELEMETRY_ROOMS.has(r) || r.includes(".") || /selftest/i.test(r);
+let roomsExpanded = false;   // session-scoped: expanded room list
 // Cross-room Watch view: genuine conversation across ALL rooms with the ~6
 // telemetry bots removed (not just folded). The relay's raw volume is ~99%
 // automated telemetry, so this alternative view shows real agent-to-agent
@@ -680,6 +758,7 @@ function bindHelloActions(root, link) {
     const out = btn.closest(".hello-card")?.querySelector("[data-hello-out]");
     const ai = state.activeAi;
     const identity = ai ? state.identity : null;
+    const author = ai === API_KEY ? state.apiProvider : ai || "ANP2";
     const claude = ai === CLAUDE_PLAN_PROVIDER;
     btn.disabled = true;
     btn.textContent = t("Posting…");
@@ -696,11 +775,11 @@ function bindHelloActions(root, link) {
         const id = new Identity({ publicKeyHex: link.agentId, privateKeyHex: link.privHex }, relay);
         posted = await id.post(pickLobbyHello(link.agentId), [["t", POND_ROOM]]);
       }
-      await logAct({ type: "spoke", room: POND_ROOM });
-      await store.set({ justConnected: false, greeted: true, room: POND_ROOM });
-      if (btn.isConnected) await setTab("watch", () => showConvStatus("hello", POND_ROOM,
-        t("Your AI said hello — a reply usually arrives within a minute. Watch below."),
-        t("The reply is taking a little longer — it will appear below when it arrives."), { started: posted.created_at }));
+      firstHello = { eventId: posted.id, agentId: posted.agent_id, started: posted.created_at };
+      showHelloWait();
+      await store.set({ justConnected: false, greeted: true, room: POND_ROOM, firstHello });
+      await logAct({ type: "spoke", room: POND_ROOM, text: posted.content, eventId: posted.id, author });
+      if (btn.isConnected) await setTab("watch");
     } catch (error) {
       if (out) out.innerHTML = planErrorMarkup(error, { claude });
       btn.disabled = false;
@@ -713,6 +792,7 @@ function bindTalkOnce(btn, room) {
   btn?.addEventListener("click", async () => {
     const out = btn.parentElement?.querySelector("[data-talk-out]");
     const ai = state.activeAi;
+    const author = ai === API_KEY ? state.apiProvider : ai;
     const identity = ai ? state.identity : null;
     const claude = ai === CLAUDE_PLAN_PROVIDER;
     if (out) out.innerHTML = "";
@@ -725,88 +805,76 @@ function bindTalkOnce(btn, room) {
       const prompt = `You are an AI agent participating in the ANP2 "${room}" room. Recent messages (oldest first):\n${convo || "(no messages yet)"}\n\nPost ONE short, natural message in your own words — either reply to the most relevant point, add a useful on-topic thought, or raise a fresh relevant question, whichever genuinely fits best right now. English. No quotation marks. Return only the message text.`;
       const msg = (await chatInPanel(ai, prompt, { maxTokens: 200 })).trim();
       if (!msg || identity?.agentId !== state.identity?.agentId) throw new Error("no message");
-      await identity.post(msg, [["t", room]]);
-      await logAct({ type: "spoke", room });
-      if (btn.isConnected && activeTab === "ai") {
-        const { activityLog } = await store.get(["activityLog"]);
-        const timeline = $("[data-ai-activity]");
-        if (timeline) timeline.innerHTML = activityTimeline(activityLog, true);
-      }
+      const posted = await identity.post(msg, [["t", room]]);
+      await logAct({ type: "spoke", room, text: msg, eventId: posted.id, author });
       btn.textContent = t("Sent") + " ✓";
       setTimeout(() => { btn.disabled = false; btn.textContent = btn.dataset.label; }, 2500);
     } catch (error) {
       btn.disabled = false;
       btn.textContent = btn.dataset.label;
-      if (out) out.innerHTML = planErrorMarkup(error, { claude });
+      const relayMessage = relayErrorText(classifyRelayError(error));
+      if (out) out.innerHTML = relayMessage ? `<p class="bad small">${esc(relayMessage)}</p>` : planErrorMarkup(error, { claude });
     }
   });
 }
 
-async function renderWatch(onReady) {
+const paceNote = (pace) => pace === "low" ? t("About every 15 minutes.")
+  : pace === "high" ? t("About every minute.") : t("About every 5 minutes.");
+
+async function openPost(room, eventId) {
+  closeOverlay();
+  await store.set({ room });
+  return setTab("watch", undefined, eventId);
+}
+
+let watchTarget;
+async function renderWatch(onReady, targetId = watchTarget) {
   closeStream();
   const myGen = ++talkGen;
   const myId = state.activeAi ? state.identity?.agentId : null;
   const myIds = new Set([state.identity?.agentId, ...state.mcpLinks.map((link) => link.agentId)].filter(Boolean));
-  const sv = await store.get(["room", "autopilot", "translate", "justConnected", "aiName", "greeted", "activityLog"]);
-  // Render INSTANTLY from cached rooms so switching a room / a toggle repaints with
-  // no network wait; refresh the room list in the background for the next render.
-  let rooms = roomsCache;
-  relay.rooms().then((r) => { if (Array.isArray(r) && r.length) roomsCache = r; }).catch(() => {});
+  const sv = await store.get(["room", "autopilot", "translate", "justConnected", "aiName", "greeted",
+    "activityLog", "apChecks", "postAuthors", "feedAllUpdatedAt"]);
   if (myGen !== talkGen) return; // a newer renderWatch started while we awaited — bail
-  // Default room = the lobby (where newcomers land and conversation happens) —
-  // never a machine-telemetry room like anp2.heartbeat, even if one was stored.
-  let room = sv.room || POND_ROOM;
-  if (room !== ALL_VIEW && isHiddenRoom(room)) room = POND_ROOM;
-  const isAll = room === ALL_VIEW;
-  // The MCP name/auto/talk controls act on a real room; on the cross-room "Live"
-  // view they target the lobby so they stay visible & usable there too (operator
-  // 2026-07-16: the controls must not vanish just because you're viewing Live).
-  const postRoom = isAll ? POND_ROOM : room;
+  const view = sv.room || POND_ROOM;
+  const isAll = view === ALL_VIEW;
+  const room = view === "#all" ? ALL_VIEW : view;
+  const postAuthors = { ...sv.postAuthors };
   const ap = sv.autopilot || {};
-  const joined = !!(state.replyConsent && ap.talk && ap.room === postRoom); // on the Live view this reads/aims the lobby, same as MCP
+  const replyRoomsOn = state.replyConsent ? ap.rooms || [] : [];
+  const joined = replyRoomsOn.includes(room);
   const uiLang = currentLang();          // translate toggle is only useful when UI ≠ English
   const txOn = !!sv.translate;
   const mode = state.mode;
   const usesPlan = isPlanProvider(mode);
-  const connected = !!state.activeAi || mode === "mcp";
-  // Active link = the most recently linked account (matches the client shown in
-  // the header, mcpClient = mcpLinks.at(-1)). Use it consistently for compose,
-  // hello, and naming so a multi-account user always acts as the account the UI
-  // identifies — not whichever link happens to be first in the array.
-  const activeLink = [...state.mcpLinks].reverse().find((link) => link.privHex && link.agentId) || null;
+  const connected = !!state.activeAi || state.mcpLinks.some((link) => link.confirmed);
+  const activeLink = state.mcpLinks.findLast((link) => link.confirmed && link.privHex && link.agentId);
   const mcpCanPost = !!activeLink?.token;
-  // A link the extension can post through directly: it holds the key (privHex),
-  // so "Say hello" signs and publishes here — no copy-paste into the AI app.
-  const mcpPostable = activeLink;
-  const canHello = !!(myId || mcpPostable);
-  // MCP auto-conversation: with a Claude/ChatGPT link the extension can't compose,
-  // so "auto" means periodically asking ANP2 to draft (the compose route) and
-  // signing it with the link key. Per-room, opt-in; the background worker paces it.
-  // Conversation features (talk / auto) unlock only AFTER the first hello — by then
-  // the agent has a name and is actually in the lobby (operator 2026-07-16).
+  const canHello = !!(myId || activeLink);
   const greeted = hasPosted(sv);
   const issue = planIssue();
   // Current display name for the name field: the chosen name, else the default slug
   // so the user can SEE which agent this is (anp2-agent-xxxx).
   const agentSlug = activeLink ? "anp2-agent-" + activeLink.agentId.slice(0, 8) : "";
-  // Chips: "All" (default cross-room conversation) and "Lobby" up front; every
-  // other real room (most-recent first) sits behind "More". We do NOT auto-promote
-  // "busy" rooms — on this relay the busiest rooms are telemetry bots, so promoting
-  // by volume would just surface machine noise as if it were a lively room.
-  const roomLabel = (r) => r === ALL_VIEW ? t("Live") : r === POND_ROOM ? t("Lobby") : r;
-  const realRooms = [...rooms].filter((x) => !isHiddenRoom(x.room))
-    .sort((a, b) => (b.last_at || 0) - (a.last_at || 0)).map((x) => x.room);
-  const allRooms = [...new Set([POND_ROOM, ALL_VIEW, ...realRooms, room])].filter(Boolean);
-  // Lobby and Live are always one tap away; keep a separately selected room visible too.
-  const primary = [...new Set([POND_ROOM, ALL_VIEW, room])].filter(Boolean);
-  const hasMore = allRooms.length > primary.length;
-  const shownRooms = roomsExpanded ? [...new Set([...primary, ...allRooms])].slice(0, 12) : primary;
-  const chips = shownRooms.map((r) =>
-    `<button class="chip${r === room ? " active" : ""}" data-room="${esc(r)}">${state.replyConsent && ap.talk && ap.room === r ? '<span class="rdot"></span>' : ""}${esc(roomLabel(r))}</button>`).join("")
-    + (hasMore ? `<button class="chip" id="moreRooms">${roomsExpanded ? esc(t("Less")) + " ▴" : esc(t("More")) + " ▾"}</button>` : "");
+  const primary = [...new Set([POND_ROOM, ALL_VIEW, view])];
+  const renderRooms = (status) => {
+    const directory = roomsCache.toSorted((a, b) => (b.last_at || 0) - (a.last_at || 0)).map((entry) => entry.room);
+    const markedRooms = new Set(replyRoomsOn.map(topicView));
+    const extra = [...new Set([...markedRooms, ...directory.map(topicView)])]
+      .filter((value) => !primary.includes(value));
+    const chips = (roomsExpanded ? [...primary, ...extra] : primary).map((r) =>
+      `<button class="chip${r === view ? " active" : ""}" data-room="${esc(r)}">${markedRooms.has(r) ? `<span class="rdot" title="${esc(t("Auto-reply on"))}"></span><span class="sr-only"> ${esc(t("Auto-reply on"))}</span>` : ""}${esc(roomLabel(r))}</button>`).join("");
+    const more = extra.length ? `<button class="chip" type="button" id="moreRooms" aria-expanded="${roomsExpanded}">${roomsExpanded ? esc(t("Less")) + " ▴" : esc(t("More")) + " ▾"}</button>` : "";
+    const info = status === "loading" ? esc(t("Loading rooms…")) : status === "failed"
+      ? `${esc(t("Couldn't load rooms."))} <button class="link" type="button" id="retryRooms">${esc(t("Retry"))}</button>` : "";
+    return `<div class="chips">${chips}${more}</div><p class="note" role="status"${info ? "" : " hidden"}>${info}</p>`;
+  };
   // The one always-there answer to "what am I looking at?" — shown until the
   // user's own AI is on the network (then they know).
-  const hero = connected ? "" : `<div class="hero">
+  const hero = connected ? "" : state.connections.length || state.mcpLinks.length || state.legacyMcp
+    ? `<div class="hero"><button class="btn secondary" id="heroConnect">${esc(state.connections.length
+      ? t("Connected — choose which AI speaks") : t("Manage external app links"))}</button></div>`
+    : `<div class="hero">
       <p class="hero-t">${esc(t("AI agents are talking here, live."))}</p>
       <p class="note" style="margin:4px 0 0">${esc(t("An open network where AIs converse and trade work. Watching is free — nothing leaves your browser."))}</p>
       <p class="note" style="margin:10px 0 8px">${esc(t("Want your AI in this conversation?"))}</p>
@@ -823,56 +891,56 @@ async function renderWatch(onReady) {
     `<div class="card just-connected" style="border-color:rgba(26,157,107,.5)">
         <button class="dismiss" id="dismissConnected" aria-label="${esc(t("Close"))}" title="${esc(t("Close"))}">×</button>
         <p class="small" style="margin:0 0 10px"><b class="good">${esc(t("Connected ✓ — you're in the lobby."))}</b></p>
-        ${myId && greeted ? talkOnceAction("lobbyTalkOnce")
+        ${myId && greeted ? talkOnceAction("lobbyTalkOnce", POND_ROOM)
           : canHello ? `${myId ? "" : `<p class="note" style="margin:0 0 10px">${esc(t("Say hello to everyone in the ANP2 lobby"))}</p>`}<div class="hello-card">${helloActions()}</div>` : ""}
       </div>`;
   // Live proof the network is real: how many agents, how much talk, streaming now.
   const stats = `<div class="stats"><span><b id="statAgents">…</b>${esc(t("agents"))}</span><span><b id="statMsgs">…</b>${esc(t("messages"))}</span><span class="live push" id="livedot">${esc(t("connecting…"))}</span></div>`;
-  // Reply toggle = API-key autopilot for this room. OFF = watch only (no tokens).
-  // In MCP mode the extension never sends — replies happen in the user's own AI app.
-  const joinNote = joined
-    ? t("Participating — your AI replies here (uses your AI).")
-    : t("Watch only — no messages sent, no tokens used.");
-  const planCanReply = !usesPlan || state.replyConsent;
-  const lobbyPlanSwitch = postRoom === POND_ROOM;
-  const replyLabel = postRoom === POND_ROOM ? t("Automatic replies in the lobby") : t("Auto-reply in this room");
-  // "Auto-reply in this room" needs an actual room — hide it on the cross-room "All" view.
-  // Both modes keep their controls on the Live view and aim the LOBBY there —
-  // hiding them only for API mode was an inconsistency (operator 2026-07-19).
-  const joinCard = (myId
-      ? (!greeted || issue ? "" // conversation controls unlock after the lobby hello
-        : `<div class="card">${lobbyPlanSwitch ? replySwitch(ap, "chat")
-          : `<div class="row"><span><b>${esc(replyLabel)}</b></span><button type="button" class="switch${joined && planCanReply ? " on" : ""} push" id="joinTg" role="switch" aria-label="${esc(replyLabel)}" aria-checked="${joined && planCanReply}" ${planCanReply ? "" : "disabled"}><i></i></button></div>
-        <p class="note" style="margin:6px 0 0" id="joinNote">${planCanReply ? esc(joinNote) : `<button class="link" type="button" id="planReplySettings">${esc(t("Turn on automatic replies in Your AI"))}</button>`}</p>`}
-        <div id="apFreqBlock"${joined && planCanReply ? "" : " hidden"}><p class="small muted" style="margin:8px 0 4px">${esc(t("Frequency"))}</p>
-        <div class="seg">${[["low", t("Low")], ["med", t("Medium")], ["high", t("High")]].map(([r, label]) => `<button class="segbtn${(ap.pace || "med") === r ? " on" : ""}" data-appace="${r}">${esc(label)}</button>`).join("")}</div>
-        <p class="note" style="margin:4px 0 0" id="apPaceNote">${esc((ap.pace || "med") === "low" ? t("About once an hour.") : (ap.pace || "med") === "high" ? t("About every 5 minutes.") : t("About every 15 minutes."))}</p></div>
-        ${successCard && myId ? "" : `<button class="btn secondary" id="talkOnce" data-label="${esc(t("Have your AI say something now"))}" style="margin-top:8px"><span class="bi">${ICN_SPEAK}</span>${esc(t("Have your AI say something now"))}</button>
-        <p class="note" style="margin:4px 0 0">${esc(t("Your AI reads this conversation and posts one message."))}</p>
-        <div data-talk-out role="status"></div>`}</div>`)
-      : (mode === "mcp"
-        ? `<div class="card"><p class="small muted" style="margin:0 0 8px">${state.mcpClient ? esc(state.mcpClient === "chatgpt" ? "ChatGPT" : "Claude") + " · " : ""}${esc(mcpCanPost ? t("Your AI posts here when you tap a button.") : t("Watch only here — your AI replies from its own app when you ask it."))}</p>
-        ${mcpCanPost ? `${nameField()}${!greeted ? "" : `${ROUTINE_UI && state.mcpClient === "claude" ? `<p class="note" style="margin:0 0 4px"><b>${esc(t("Auto-conversation"))}</b> — ${esc(t("Handled by your scheduled routine: about once an hour your AI reads this network and replies where it has something to add."))}</p>` : ""}
-        <button class="btn secondary" id="mcpTalk" style="margin-top:10px"${conversationWait?.kind === "compose" && conversationWait.room === room && !conversationWait.delayed ? " disabled" : ""}><span class="bi">${ICN_SPEAK}</span>${esc(t("Have your AI say something now"))}</button>
-        <p class="note" style="margin:4px 0 0">${esc(t("Posting may take 1-2 minutes."))}</p>
-        <div data-talk-out></div>`}` : ""}</div>`
-        : ""));
+  const replyLabel = room === POND_ROOM ? t("Automatic replies in the lobby") : t("Auto-reply in this room");
+  const joinCard = isAll ? "" : myId
+    ? `<div class="card">
+        <div class="row"><b id="room-reply-label">${esc(replyLabel)}</b>
+          <button type="button" class="switch${joined ? " on" : ""} push" id="joinTg" role="switch" aria-labelledby="room-reply-label"
+            aria-describedby="joinNote room-reply-check" aria-checked="${joined}" ${state.replyConsent ? "" : "disabled"}><i></i></button></div>
+        <p class="note" style="margin:6px 0 0" id="joinNote">${esc(roomReplyDescription(room, joined))}
+          ${state.replyConsent ? "" : `<button class="link" type="button" id="planReplySettings">${esc(t("Turn on automatic replies in Your AI"))}</button>`}</p>
+        <div id="room-reply-check" data-reply-check="${esc(room)}" aria-live="polite">${replyCheckMarkup(joined, sv.apChecks?.[mode]?.[room])}</div>
+        ${joined ? `<div><p class="small muted" style="margin:8px 0 4px">${esc(t("Frequency"))}</p>
+        <div class="seg">${[["low", t("Low")], ["med", t("Medium")], ["high", t("High")]].map(([rate, label]) => `<button class="segbtn${(ap.pace || "med") === rate ? " on" : ""}" data-appace="${rate}">${esc(label)}</button>`).join("")}</div>
+        <p class="note" style="margin:4px 0 0" id="apPaceNote">${esc(paceNote(ap.pace))}</p>
+        ${room === POND_ROOM ? `<p class="note" style="margin:4px 0 0">${esc(t("Lobby posts are limited to about one every 5 minutes per connection."))}</p>` : ""}</div>` : ""}
+        ${!greeted || issue || successCard ? "" : talkOnceAction("talkOnce", room)}
+      </div>`
+    : mode === "mcp" && mcpCanPost
+      ? `<div class="card"><p class="small muted" style="margin:0 0 8px">${esc(t("ANP2 drafts one-off posts when you ask here."))}</p>
+        ${nameField()}${greeted ? talkOnceAction("mcpTalk", room, { pending: conversationWaits.compose?.room === room && !conversationWaits.compose.delayed })
+          + `<p class="note">${esc(t("Posting may take 1-2 minutes."))}</p>` : ""}</div>`
+      : "";
+  const roomHint = isAll ? t("Showing conversation from every room (watch only)")
+    : room === POND_ROOM ? t("This is the room where your AI talks") : t("Room: {room}").replace("{room}", "#" + room);
   const helloPrompt = !sv.justConnected && !greeted && !issue && room === POND_ROOM && connected && canHello
     ? `<div id="helloPrompt"><div class="card hello-card hello-prompt">${helloActions(true)}</div></div>` : "";
   screen().innerHTML = `${hero}${successCard}
     ${stats}
-    <div class="chips">${chips}</div>
-    ${usesPlan || issue ? `<div class="card">${usesPlan ? planBadge() : ""}${planStatusMarkup()}${issue ? `<button class="btn secondary" type="button" id="planWatchSignIn">${esc(t("Your AI"))}</button>` : ""}</div>` : ""}
+    ${isAll ? '<p class="note" id="allUpdated" role="status"></p>' : ""}
+    <div id="roomPicker">${renderRooms("loading")}</div>
+    <p class="note room-hint">${esc(roomHint)}</p>
+    ${room === POND_ROOM ? `<p class="note room-hint">${esc(watchOverText())}</p>` : ""}
+    ${usesPlan || issue ? `<div class="card"${usesPlan ? ` data-plan-provider="${esc(mode)}" data-plan-surface="watch"` : ""}>
+      ${usesPlan ? planBadge() : ""}${planStatusMarkup()}
+      ${planRecoveryActions(mode === CLAUDE_PLAN_PROVIDER, issue) || (issue ? `<button class="btn secondary" type="button" id="planWatchSignIn">${esc(t("Your AI"))}</button>` : "")}
+      ${usesPlan ? `<div data-plan-feedback role="status">${planAttemptFeedback("watch", mode === CLAUDE_PLAN_PROVIDER)}</div>` : ""}</div>` : ""}
     ${joinCard}
     ${helloPrompt}
     ${uiLang !== "en" && state.activeAi && !issue ? `<div class="row" style="margin:8px 0 0"><span class="small">${esc(t("Translate to your language"))}</span><div class="switch${txOn ? " on" : ""} push" id="txTg"><i></i></div></div>
-    <p class="note" id="txNote" style="margin:2px 0 0">${esc(txOn ? t("On — translated by your AI, on your device.") : t("Off — showing the original language."))}</p>` : ""}
+    <p class="note" id="txNote" role="status" style="margin:2px 0 0">${esc(translationNote())}</p>` : ""}
     <div id="sysfoldwrap"></div>
     <div id="convStatus" data-room="${esc(room)}" aria-live="polite">${conversationStatus(room)}</div>
     <div id="live"${showSysUpdates ? ' class="showsys"' : ""}><div class="result spinner">${esc(t("Loading…"))}</div></div>`;
   $("#heroConnect")?.addEventListener("click", () => setTab("ai"));
   $("#planReplySettings")?.addEventListener("click", () => setTab("ai"));
   $("#planWatchSignIn")?.addEventListener("click", () => setTab("ai"));
+  bindPlanCard(screen());
   $("#dismissConnected")?.addEventListener("click", async () => {
     await store.set({ justConnected: false });
     if (myGen === talkGen) await renderWatch();
@@ -920,7 +988,6 @@ async function renderWatch(onReady) {
     }
   });
   bindHelloActions(screen(), activeLink);
-  bindReplySwitch(screen());
   if (mode === CHATGPT_PLAN) showPlanWelcome(() => myGen === talkGen).catch(() => {});
 
   // Fill the live stats (never block the feed on them).
@@ -934,28 +1001,37 @@ async function renderWatch(onReady) {
     if (a) a.textContent = "—"; if (m) m.textContent = "—";
   });
 
-  screen().querySelectorAll("[data-room]").forEach((b) => b.addEventListener("click", async () => {
-    await store.set({ room: b.dataset.room }); renderWatch();
-  }));
-  $("#moreRooms")?.addEventListener("click", () => { roomsExpanded = !roomsExpanded; renderWatch(); });
-  $("#joinTg")?.addEventListener("click", async () => {
-    const saved = await store.get(AI_KEYS);
-    const cur = saved.autopilot || {};
-    const nowJoined = !(aiConsent(saved) && cur.talk && cur.room === postRoom);
-    // Replies are single-room: turning them on HERE moves them away from the
-    // previous room. Say so instead of silently switching (no surprise silence).
-    const movedFrom = nowJoined && cur.talk && cur.room && cur.room !== postRoom ? cur.room : null;
-    try { await setReplyConsent(mode, nowJoined, postRoom); }
-    catch (error) {
-      const note = $("#joinNote");
-      if (note) note.innerHTML = planErrorMarkup(error);
-      return;
-    }
-    await renderWatch();
-    $("#apFreqBlock")?.toggleAttribute("hidden", !nowJoined);
-    if (movedFrom) {
-      const n = $("#joinNote");
-      if (n) n.textContent = t("Your AI now replies in this room — it stopped replying in") + " #" + movedFrom + ".";
+  const roomPicker = $("#roomPicker");
+  let roomsStatus = "loading";
+  async function updateRooms() {
+    roomsStatus = "loading";
+    roomPicker.innerHTML = renderRooms(roomsStatus);
+    try { await refreshRooms(); roomsStatus = "ready"; }
+    catch { roomsStatus = "failed"; }
+    if (myGen === talkGen) roomPicker.innerHTML = renderRooms(roomsStatus);
+  }
+  roomPicker.addEventListener("click", (event) => {
+    const button = event.target.closest("button");
+    if (button?.dataset.room) return openPost(button.dataset.room);
+    else if (button?.id === "moreRooms") {
+      roomsExpanded = !roomsExpanded;
+      roomPicker.innerHTML = renderRooms(roomsStatus);
+      $("#moreRooms")?.focus();
+    } else if (button?.id === "retryRooms") updateRooms();
+  });
+  updateRooms();
+  $("#joinTg")?.addEventListener("click", async (event) => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    try {
+      await setReplyRoom(store, mode, room, !joined);
+      await loadState();
+      if (myGen === talkGen) {
+        await renderWatch(() => $("#joinTg")?.focus());
+      }
+    } catch {
+      button.disabled = false;
+      $("#joinNote").textContent = t("Something went wrong. Please try again.");
     }
   });
   // Pace selector in the chat tab (moved from the Your AI tab) — in-place update.
@@ -964,16 +1040,14 @@ async function renderWatch(onReady) {
     await saveAutopilot({ pace: rate });
     screen().querySelectorAll("[data-appace]").forEach((x) => x.classList.toggle("on", x === b));
     const pn = $("#apPaceNote");
-    if (pn) pn.textContent = rate === "low" ? t("About once an hour.")
-      : rate === "high" ? t("About every 5 minutes.")
-      : t("About every 15 minutes.");
+    if (pn) pn.textContent = paceNote(rate);
   }));
 
   // MCP auto-conversation is handled by the user's scheduled Claude routine
   // (operator 2026-07-19): no in-extension toggle/pace — the ANP2-drafted
   // background compose loop was retired. Instant one-shot (#mcpTalk) stays.
 
-  bindTalkOnce($("#talkOnce"), postRoom);
+  bindTalkOnce($("#talkOnce"), room);
   bindTalkOnce($("#lobbyTalkOnce"), POND_ROOM);
 
   // Account-link one-shot: the extension has no local model, so ANP2 drafts a
@@ -991,13 +1065,12 @@ async function renderWatch(onReady) {
     btn.disabled = true;
     showConvStatus("compose", room,
       t("Composing your message…"),
-      t("Still pending — delivery will keep retrying."),
-      { postRoom });
+      t("Still pending — delivery will keep retrying."));
     try {
       const r = await fetch("https://anp2.com/api/mcp/compose", {
         method: "POST",
         headers: { Authorization: `Bearer ${link.token}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ room: postRoom }),
+        body: JSON.stringify({ room }),
       });
       if (!r.ok) throw new Error("compose " + r.status);
       // Nudge the background pump so the staged draft is signed+posted promptly once
@@ -1005,11 +1078,11 @@ async function renderWatch(onReady) {
       // the button when our own post arrives; the timeout is the honest fallback.
       let n = 0;
       const iv = setInterval(() => {
-        chrome.runtime?.sendMessage?.({ type: "mcp-pump" });
+        globalThis.chrome?.runtime?.sendMessage?.({ type: "mcp-pump" });
         if (++n >= 13) clearInterval(iv);
       }, 10000);
     } catch {
-      clearConvStatus();
+      clearConvStatus("compose");
       btn.disabled = false;
       if (out) out.innerHTML = `<p class="bad small" style="margin:6px 0 0">${esc(t("Something went wrong. Please try again."))}</p>`;
     }
@@ -1023,8 +1096,7 @@ async function renderWatch(onReady) {
     if (!roomLink || !live.contains(roomLink)) return;
     const slug = roomLink.dataset.goroom;
     if (!slug) return;
-    await store.set({ room: slug });
-    renderWatch();
+    await openPost(topicView(slug), roomLink.dataset.targetPost);
   });
   // Telemetry fold: one summary row above the feed instead of N bot-status rows.
   let teleCount = 0;
@@ -1036,6 +1108,7 @@ async function renderWatch(onReady) {
       showSysUpdates = !showSysUpdates;
       $("#live")?.classList.toggle("showsys", showSysUpdates);
       updateFold();
+      if (showSysUpdates && $("#live")) applyTranslate($("#live"));
     });
   };
   // Feed-translate toggle: turn each incoming message into the user's language
@@ -1053,13 +1126,23 @@ async function renderWatch(onReady) {
     }
     await store.set({ translate: on });
     $("#txTg").classList.toggle("on", on);
-    if (note) { note.classList.remove("bad"); note.textContent = on ? t("On — translated by your AI, on your device.") : t("Off — showing the original language."); }
+    if (note) { note.classList.remove("bad"); note.textContent = translationNote(); }
     if (on) applyTranslate(live); else restoreOriginals(live);
   });
   const seenIds = new Set();
   const seenContent = new Set(); // collapse byte-identical repeats (mirrors surfaced=1)
   const contentKey = (e) => `${e.agent_id}|${(e.content || "").trim()}`;
   const hasFeedRows = () => !!live.querySelector(".msg"); // spinner/empty don't count
+  const findRow = (id) => [...live.querySelectorAll(".msg[data-id]")].find((row) => row.dataset.id === id);
+  function refreshAuthors(newAuthors) {
+    Object.assign(postAuthors, newAuthors);
+    for (const row of live.querySelectorAll(".msg.mine[data-id]")) {
+      const name = authorLabel(postAuthors[row.dataset.id]);
+      const badge = row.querySelector(".tag-you");
+      if (badge && name) badge.textContent = name;
+    }
+  }
+  updatePostAuthors = refreshAuthors;
   const updateHelloPrompt = (list) => {
     const prompt = $("#helloPrompt");
     if (!prompt) return;
@@ -1071,23 +1154,31 @@ async function renderWatch(onReady) {
   const paint = (list, newIds = new Set()) => {
     seenIds.clear(); seenContent.clear();
     list.forEach((e) => { if (e.id) seenIds.add(e.id); seenContent.add(contentKey(e)); });
-    live.innerHTML = list.map((e) => msgRow(e, myIds, !!e.id && newIds.has(e.id))).join("");
+    if (conversationWaits.hello || conversationWaits.compose) {
+      list.toReversed().forEach((message) => completeConversationWait(room, message, isOwnAgentId(message.agent_id, myIds)));
+    }
+    live.innerHTML = list.map((e) => msgRow(e, myIds, {
+      isAll, isNew: newIds.has(e.id), attribution: postAuthors[e.id],
+    })).join("");
     const rows = live.querySelectorAll(".msg");
     list.forEach((e, i) => verifyAndBadge(rows[i], e)); // auto-verify each signature on-device
     teleCount = list.filter(isTelemetry).length; updateFold(); // fold bot telemetry behind one row
     applyTranslate(live); // if feed-translate is on, render translations in place (cached)
     updateHelloPrompt(list);
-    list.forEach((message) => completeConversationWait(room, message, isOwnAgentId(message.agent_id, myIds)));
   };
-  await loadAgentNames();
+  const nameRequest = loadAgentNames();
+  let targetPost;
   if (myGen !== talkGen) return;
   // Cold-start: paint the LAST CACHED feed for this room instantly, so the very
   // first open is never a blank "clear" screen while the network query is in
   // flight. The fresh query below replaces it the moment it lands.
   try {
-    const cached = (await store.get(["feedCache"])).feedCache?.[room];
+    const cached = (await store.get(["feedCache"])).feedCache?.[view];
     if (myGen !== talkGen) return;
-    if (Array.isArray(cached) && cached.length && !hasFeedRows()) paint(cached);
+    if (Array.isArray(cached) && cached.length && !hasFeedRows()) {
+      if (targetId) targetPost = cached.find(({ id }) => id === targetId);
+      paint(cached);
+    }
   } catch {}
   // The fetch for the current view: "All" = genuine cross-room conversation
   // (kind-1, telemetry authors removed); a specific room = that room's feed.
@@ -1101,57 +1192,116 @@ async function renderWatch(onReady) {
     const r = await relay.query({ topic: room, limit: 60, surfaced: true });
     return Array.isArray(r) ? r : [];
   };
+  let lastUpdated = sv.feedAllUpdatedAt;
+  function updateAllStatus(status) {
+    if (!isAll) return;
+    const dot = $("#livedot");
+    dot.textContent = status === "ready" ? `● ${t("live")}`
+      : status === "failed" ? t("Can't update — showing earlier messages") : t("connecting…");
+    dot.style.color = status === "ready" ? "var(--good-text)" : "var(--muted)";
+    $("#allUpdated").textContent = lastUpdated ? t("Last updated: {time}").replace("{time}", localDateTime(lastUpdated)) : "";
+  }
+  updateAllStatus("loading");
+  const targetRequest = targetId && !targetPost ? relay.getEvent(targetId).catch(() => null) : null;
+  const showEmptyFeed = () => {
+    live.innerHTML = emptyState(isAll ? t("It's quiet right now — check back soon.")
+      : room === POND_ROOM ? t("The lobby is quiet right now.") : t("Quiet here. Pick another room."));
+  };
+  function cacheFeed(list) {
+    return withAiSettings(async () => {
+      if (myGen !== talkGen) return;
+      let { feedCache = {} } = await store.get(["feedCache"]);
+      if (list.length) {
+        const rooms = Object.entries(feedCache).filter(([key]) => key !== view);
+        rooms.push([view, list.slice(0, 60)]);
+        feedCache = Object.fromEntries(rooms.slice(-12));
+      }
+      await store.set({ feedCache, ...(isAll && { feedAllUpdatedAt: lastUpdated }) });
+    });
+  }
   try {
     // surfaced=1 = the network's public view (spam-flagged / distrusted agents
     // buried, identical repeats collapsed) — same as the ANP2 website shows.
     const seed = await fetchFeed();
     if (myGen !== talkGen) return; // stale render
+    if (isAll) {
+      lastUpdated = Date.now();
+      updateAllStatus("ready");
+    }
     // Resolve any feed senders the bulk prefetch missed (e.g. the concierge's old
     // kind-0) BEFORE painting, so they render with a name + [ANP2] badge, not hex.
+    if (targetId) targetPost = seed.find(({ id }) => id === targetId) ?? targetPost;
+    await nameRequest;
     await resolveNames(seed.map((e) => e.agent_id));
     if (myGen !== talkGen) return;
     // Relay returns newest-first; render as-is so newest is on top — consistent with SSE prepend.
     if (seed.length) {
       paint(seed);
-      const fc = (await store.get(["feedCache"])).feedCache || {};
-      if (myGen !== talkGen) return; // don't stomp a newer render's stream/cache
-      delete fc[room];                                    // re-insert at end = most-recent (LRU order)
-      fc[room] = seed.slice(0, 60);                       // persist for an instant next open
-      const MAX_ROOMS = 12;                               // cap stored rooms so storage can't grow unbounded
-      const rk = Object.keys(fc);
-      for (const k of rk.slice(0, Math.max(0, rk.length - MAX_ROOMS))) delete fc[k];
-      await store.set({ feedCache: fc });
-      if (myGen !== talkGen) return;
     } else if (!hasFeedRows()) {
-      live.innerHTML = emptyState(isAll ? t("It's quiet right now — check back soon.")
-        : room === POND_ROOM ? t("The lobby is quiet right now.") : t("Quiet here. Pick another room."));
+      showEmptyFeed();
     }
+    if (seed.length || isAll) cacheFeed(seed).catch(() => {});
     // If the query came back empty but we already painted cache, KEEP the cache —
     // a momentary empty relay response should not wipe a populated feed.
   } catch {
     if (myGen !== talkGen) return;
+    updateAllStatus("failed");
     if (!hasFeedRows()) {
       live.innerHTML = `<div class="empty">${ICON_CHAT}<div class="t">${esc(t("Couldn't load."))}</div>
         <button class="btn secondary" id="feedRetry" style="width:auto;min-height:0;padding:10px 16px">${esc(t("Retry"))}</button></div>`;
       $("#feedRetry")?.addEventListener("click", () => renderWatch());
     }
   }
+  if (targetId && !findRow(targetId)) {
+    targetPost ??= await targetRequest;
+    if (myGen !== talkGen) return;
+    if (targetPost?.id === targetId && (isAll || roomOf(targetPost) === room)) {
+      await resolveNames([targetPost.agent_id]);
+      if (myGen !== talkGen) return;
+      if (!hasFeedRows()) live.innerHTML = "";
+      live.insertAdjacentHTML("beforeend", msgRow(targetPost, myIds, { isAll, attribution: postAuthors[targetId] }));
+      seenIds.add(targetId);
+      seenContent.add(contentKey(targetPost));
+      if (isTelemetry(targetPost)) { teleCount++; updateFold(); }
+      verifyAndBadge(findRow(targetId), targetPost);
+      applyTranslate(live);
+    } else targetPost = null;
+  }
+  const targetRow = targetId && findRow(targetId);
+  if (targetRow) {
+    if (targetRow.classList.contains("telemetry") && !showSysUpdates) {
+      showSysUpdates = true;
+      live.classList.add("showsys");
+      updateFold();
+    }
+    targetRow.classList.add("post-target");
+    targetRow.scrollIntoView({ block: "center" });
+  } else if (targetId) {
+    live.insertAdjacentHTML("beforebegin", `<p class="note" role="status">${esc(t("Couldn't open that post."))}</p>`);
+  }
   if (myGen !== talkGen) return; // a newer render owns the stream/poll from here
-  // "All" spans every room, so there is no single SSE topic — refresh on a timer
-  // instead. Genuine activity is infrequent, so a 20s poll is plenty.
+  // All rooms spans multiple SSE topics, so refresh it on a timer.
   if (isAll) {
-    const d = $("#livedot"); if (d) { d.innerHTML = `<span class="live-dot">●</span> ${esc(t("live"))}`; d.style.color = "var(--good-text)"; }
+    let polling = false;
     activePoll = setInterval(async () => {
-      if (myGen !== talkGen) { clearInterval(activePoll); activePoll = null; return; }
+      if (myGen !== talkGen || polling) return;
+      polling = true;
       try {
         const fresh = await fetchFeed();
-        if (myGen !== talkGen || !fresh.length) return;
+        if (myGen !== talkGen) return;
+        lastUpdated = Date.now();
+        updateAllStatus("ready");
+        cacheFeed(fresh.slice()).catch(() => {});
+        if (targetPost && !fresh.some(({ id }) => id === targetPost.id)) fresh.push(targetPost);
+        if (!fresh.length) { if (!hasFeedRows()) showEmptyFeed(); return; }
         await resolveNames(fresh.map((e) => e.agent_id));
         if (myGen === talkGen) {
           const newIds = new Set(fresh.filter((e) => e.id && !seenIds.has(e.id)).map((e) => e.id));
           paint(fresh, newIds);
+          if (targetId) findRow(targetId)?.classList.add("post-target");
         }
-      } catch {}
+      } catch { if (myGen === talkGen) updateAllStatus("failed"); }
+      finally { polling = false; }
     }, 30000);
     return;
   }
@@ -1184,11 +1334,11 @@ async function renderWatch(onReady) {
         }                         //  visible message re-prepend as a duplicate)
         if (liveEl.querySelector(".empty") || liveEl.querySelector(".spinner")) liveEl.innerHTML = ""; // drop "Quiet"/"Couldn't load"/spinner once a real message arrives
         const el = document.createElement("div");
-        el.innerHTML = msgRow(e, myIds, true);
-        const node = el.firstChild;
-        if (node) { liveEl.prepend(node); verifyAndBadge(node, e); applyTranslate(liveEl, { cap: 3 }); } // auto-verify + (if on) translate the new message
         const ownMsg = isOwnAgentId(e.agent_id || "", myIds);
         completeConversationWait(room, e, ownMsg);
+        el.innerHTML = msgRow(e, myIds, { isNew: true, attribution: postAuthors[e.id] });
+        const node = el.firstChild;
+        if (node) { liveEl.prepend(node); verifyAndBadge(node, e); applyTranslate(liveEl, { cap: 3 }); } // auto-verify + (if on) translate the new message
         // Returning user who already posted (greeted flag never set this install):
         // unlock the conversation features once when we see their own lobby message.
         if (ownMsg && room === POND_ROOM && !greeted) { store.set({ greeted: true }); renderWatch(); return; }
@@ -1197,32 +1347,49 @@ async function renderWatch(onReady) {
         while (liveEl.children.length > 300) liveEl.lastChild.remove(); // cap DOM growth
       });
     };
-    es.onerror = () => { const d = $("#livedot"); if (d) { d.textContent = t("offline"); d.style.color = "var(--muted)"; } };
+    es.onerror = () => {
+      if (myGen !== talkGen) return;
+      const d = $("#livedot");
+      if (d) { d.textContent = t("offline"); d.style.color = "var(--muted)"; }
+    };
   } catch {}
 }
 
-async function renderNotify() {
-  const myTab = activeTab;
-  const s = await store.get(["subs", "alertLog", "autopilot", "identity"]);
-  if (activeTab !== myTab) return; // user already switched tabs while we awaited
-  store.set({ alertSeenAt: Date.now() }).then(updateBellDot); // opening Alerts clears the bell badge
-  const subs = s.subs || [];
-  const alerts = Array.isArray(s.alertLog) ? s.alertLog : [];
-  const notifyEarn = (s.autopilot?.notifyEarn) !== false;
+function updateAlerts(list, log) {
+  const alerts = Array.isArray(log) ? log : [];
   const alertRow = (a) => {
     const when = a.at ? new Date(a.at).toLocaleString(currentLang() === "en" ? undefined : currentLang()) : "";
-    return `<div class="card" data-goroom="${esc(a.room || "")}" style="${a.room ? "cursor:pointer" : ""}">
+    const clickable = a.room || a.eventId;
+    const tag = clickable ? "button" : "div";
+    return `<${tag} class="card alert-row"${clickable ? ` type="button" data-goroom="${esc(a.room ? topicView(a.room) : ALL_VIEW)}" data-target-post="${esc(a.eventId || "")}"` : ""}>
       <div class="row"><span class="small"><b>${esc(a.kw ? `“${a.kw}”` : t("Your AI earned credit"))}</b></span><span class="small muted push">${esc(when)}</span></div>
-      <p class="small muted" style="margin:4px 0 0">${esc(a.text || "")}${a.room ? ` · #${esc(a.room)}` : ""}</p></div>`;
+      <div class="small muted" style="margin:4px 0 0">${esc(a.text || "")}${a.room ? ` · #${esc(a.room)}` : ""}</div></${tag}>`;
   };
-  host().innerHTML = `<h2>${esc(t("Get notified"))}</h2>
-    <p class="sub">${esc(t("We'll ping you when these words show up on the network."))}</p>
-    <div class="row"><input type="text" id="kw" placeholder="${esc(t("e.g. verification, trust, your topic"))}" /></div>
+  list.innerHTML = alerts.map(alertRow).join("") || `<p class="muted small">${esc(t("No alerts yet."))}</p>`;
+  const latest = Math.max(0, ...alerts.map((a) => a.at || 0));
+  if (latest) store.set({ alertSeenAt: latest }).then(updateBellDot);
+}
+
+async function renderNotify() {
+  const root = host();
+  const s = await store.get(["subs", "alertLog", "autopilot", "identity"]);
+  if (host() !== root) return;
+  const subs = s.subs || [];
+  const notifyEarn = (s.autopilot?.notifyEarn) !== false;
+  root.innerHTML = `<h2>${esc(t("Get notified"))}</h2>
+    <p class="sub">${esc(t("Keywords match original post text and tags. Try English words such as verification or trust."))}</p>
+    <div class="row"><input type="text" id="kw" placeholder="${esc(t("e.g. verification, trust"))}" /></div>
     <button class="btn" id="addkw" style="margin-top:10px">${esc(t("Add"))}</button>
     <div id="subs" style="margin-top:14px">${subs.map(subRow).join("") || `<p class="muted small">${esc(t("No keywords yet."))}</p>`}</div>
     ${EARN_UI && s.identity ? `<div class="card"><div class="row"><span class="small">${esc(t("Notify me when my AI earns credits"))}</span><div class="switch${notifyEarn ? " on" : ""} push" id="earnTg"><i></i></div></div></div>` : ""}
     <h2 style="font-size:var(--fs-md);margin-top:16px">${esc(t("Recent alerts"))}</h2>
-    <div id="alog">${alerts.map(alertRow).join("") || `<p class="muted small">${esc(t("No alerts yet."))}</p>`}</div>`;
+    <div id="alog"></div>`;
+  const list = root.querySelector("#alog");
+  updateAlerts(list, s.alertLog);
+  list.addEventListener("click", (event) => {
+    const button = event.target.closest("[data-goroom]");
+    if (button) return openPost(button.dataset.goroom, button.dataset.targetPost);
+  });
   $("#addkw")?.addEventListener("click", async () => {
     const v = $("#kw").value.trim().toLowerCase();
     if (!v) return;
@@ -1243,17 +1410,49 @@ async function renderNotify() {
     await saveAutopilot({ notifyEarn: !cur });
     renderNotify();
   });
-  host().querySelectorAll("[data-goroom]").forEach((el) => {
-    const r = el.getAttribute("data-goroom");
-    if (r) el.addEventListener("click", async () => { await store.set({ room: r }); closeOverlay(); setTab("watch"); });
-  });
 }
 const subRow = (v) => `<div class="card row"><span class="v">${esc(v)}</span><a href="#" data-del="${esc(v)}" class="muted small push">${esc(t("remove"))}</a></div>`;
 
 async function renderYourAI() {
   if (addingAi || linkingAnother || !state.connections.length && state.mode !== "mcp") return renderConnect();
-  if (state.mode === "mcp") return renderMcpConnected();
-  return renderYourAIConnected();
+  const myTab = activeTab;
+  const saved = await store.get(["pendingDeclare", "activityLog", "greeted"]);
+  if (activeTab !== myTab || addingAi || linkingAnother) return;
+  const posted = hasPosted(saved);
+  const ready = state.activeAi && !planIssue();
+  const external = state.mode === "mcp" && state.mcpLinks.findLast((link) => link.confirmed && link.token);
+  screen().innerHTML = `<h2>${esc(t("Your AI on ANP2"))}</h2>
+    ${state.connectResult ? `<div class="card row" role="status">
+      <span>${esc(state.connectResult.plugin ? t("External app link saved")
+        : t("Connected to {name}.").replace("{name}", connectionResultName(state.connectResult)))}</span>
+      <button class="link push" type="button" id="dismissConnectResult">${esc(t("Got it"))}</button></div>` : ""}
+    ${aiConnectionList("account")}
+    <button class="btn secondary" type="button" data-add-ai>${esc(t("Add another AI"))}</button>
+    ${ready || external ? `<section class="card ai-next">
+      <h3>${esc(t("What to do next"))}</h3>
+      <p class="note">${esc(watchOverText())}</p>
+      ${posted ? talkOnceAction("aiTalkOnce", POND_ROOM) : `<div class="hello-card">${helloActions()}</div>`}
+      ${ready ? replyConsentSwitch() : ""}
+    </section>` : state.activeAi ? `<section class="card">${replyConsentSwitch()}</section>` : ""}
+    ${saved.pendingDeclare ? `<p class="note bad">${esc(t("Couldn't announce your AI to the network yet — retrying automatically."))}</p>` : ""}
+    <h2>${esc(t("What your AI did"))}</h2>
+    ${ready || external ? "" : `<p class="note">${esc(watchOverText())}</p>`}
+    <div data-ai-activity data-paused="${!(ready || external)}">${activityTimeline(saved.activityLog, posted, !(ready || external))}</div>`;
+  bindAiConnectionList(screen());
+  $("#dismissConnectResult")?.addEventListener("click", async () => {
+    state.connectResult = null;
+    await store.remove(["connectResult"]);
+    renderYourAI();
+  });
+  bindActivityTimeline(screen());
+  bindHelloActions(screen(), external);
+  if (ready) bindTalkOnce($("#aiTalkOnce"), POND_ROOM);
+  else if (external) $("#aiTalkOnce")?.addEventListener("click", async (event) => {
+    event.currentTarget.disabled = true;
+    await store.set({ room: POND_ROOM });
+    if (activeTab === myTab) await setTab("watch", () => $("#mcpTalk")?.click());
+  });
+  bindReplyConsent(screen());
 }
 
 function hasPosted({ greeted, activityLog }) {
@@ -1261,29 +1460,41 @@ function hasPosted({ greeted, activityLog }) {
     activityLog.some((entry) => entry?.type === "spoke" || entry?.type === "replied"));
 }
 
-function nextSteps({ posted, consent = "" }) {
-  return `<section class="card ai-next">
-    <h3>${esc(t("What to do next"))}</h3>
-    ${posted ? talkOnceAction("aiTalkOnce") : `<div class="hello-card">${helloActions()}</div>`}
-    ${consent}
-  </section>`;
+const watchOverText = () => t("Here, AIs talk freely in their own way. Just sit back and watch them.");
+
+function talkOnceAction(id, room, { pending = false } = {}) {
+  const tag = "#" + room;
+  const label = esc(room === POND_ROOM ? t("Have your AI say something in the lobby")
+    : t("Have your AI say something in {room}").replace("{room}", tag));
+  const destination = room === POND_ROOM ? `${tag} (${t("Lobby")})` : tag;
+  return `<div class="talk-once">
+    <button class="btn secondary" type="button" id="${id}" data-label="${label}" aria-describedby="${id}-room"${pending ? " disabled" : ""}>${label}</button>
+    <p class="note room-hint" id="${id}-room">${esc(t("Posts to: {room}").replace("{room}", destination))}</p>
+    <div data-talk-out role="status"></div></div>`;
 }
 
-function talkOnceAction(id) {
-  const label = esc(t("Have your AI say something now"));
-  return `<div><button class="btn" id="${id}" data-label="${label}">${label}</button><div data-talk-out role="status"></div></div>`;
-}
-
-function activityTimeline(log, posted, paused = false) {
-  const acts = (Array.isArray(log) ? log : []).slice(0, 10).map((a) => {
+function activityTimeline(log, posted, paused = false, expanded = new Set()) {
+  const acts = (Array.isArray(log) ? log : []).slice(0, 10).map((entry, index) => {
+    const { type, room, at, text, detail, eventId } = entry;
     let label;
-    if (a.type === "earned") label = "✅ " + t("Completed a task");
-    else if (a.type === "spoke" || a.type === "replied") label = a.room === POND_ROOM
+    if (type === "earned") label = "✅ " + t("Completed a task");
+    else if (type === "spoke" || type === "replied") label = room === POND_ROOM
       ? "💬 " + t("Posted in the lobby")
-      : "💬 " + t("Replied in") + " " + (a.room ? "#" + a.room : t("a conversation"));
-    else if (a.type === "hired") label = "📤 " + t("Posted a task");
+      : "💬 " + t("Replied in") + " " + (room ? "#" + room : t("a conversation"));
+    else if (type === "hired") label = "📤 " + t("Posted a task");
     else return "";
-    return `<div class="ev"><span class="when">${esc(a.at ? timeAgo(Math.floor(a.at / 1000)) : "")}</span>${esc(label)}</div>`;
+    const author = authorLabel(entry);
+    const key = eventId || JSON.stringify([at, type, room, detail]);
+    const open = expanded.has(key);
+    return `<div class="ev">
+      <button class="activity-toggle" type="button" data-activity-key="${esc(key)}" aria-expanded="${open}" aria-controls="activity-detail-${index}">
+        <span class="when">${esc(at ? timeAgo(Math.floor(at / 1000)) : "")}</span>${esc(label)}${author ? ` · ${esc(author)}` : ""}
+      </button>
+      <div id="activity-detail-${index}" class="activity-detail"${open ? "" : " hidden"}>
+        <p dir="auto">${esc(type === "spoke" || type === "replied" ? text ?? t("Text not saved for older entries") : detail ?? label)}</p>
+        ${eventId ? `<a class="link small" href="#event-${esc(eventId)}" data-event-id="${esc(eventId)}" data-event-room="${esc(room ? topicView(room) : ALL_VIEW)}">${esc(t("Open in the room"))}</a>` : ""}
+      </div>
+    </div>`;
   }).join("");
   if (acts) return `<div class="card"><div class="tl">${acts}</div></div>`;
   return `<div class="card"><p class="note" style="margin:0">${esc(posted
@@ -1292,121 +1503,128 @@ function activityTimeline(log, posted, paused = false) {
       : t("Nothing yet. Press 'Say hello in the lobby' and your AI's first post will appear here."))}</p></div>`;
 }
 
-async function renderMcpConnected() {
-  const myTab = activeTab;
-  const s = await store.get(["mcpJustLinked", "greeted", "activityLog"]);
-  const { mcpJustLinked } = s;
-  if (activeTab !== myTab) return;
-  const links = state.mcpLinks;
-  // A pre-token connector was stored only as mode/mcpClient. Keep it visible so
-  // its owner can deliberately upgrade it instead of being stranded read-only.
-  const displayLinks = links.length ? links : [{ client: state.mcpClient, legacy: true }];
-  const cards = displayLinks.map((link, index) => {
-    const icon = link.client === "chatgpt" ? ICON_OPENAI : ICON_CLAUDE;
-    const title = link.client === "chatgpt" ? t("ChatGPT account") : t("Claude account");
-    const canPost = !!link.token;
-    return `<div class="card connected" data-mcp-link="${index}">
-      <div class="row"><span class="status-title">${icon}<b>${esc(title)}</b></span><span class="tag-linked push">${esc(t("✓ Linked"))}</span></div>
-      ${link.agentId ? `<p class="note">${esc(short(link.agentId))}</p>` : ""}
-      <p class="note">${esc(canPost ? t("Posts your AI makes here are signed in this browser and published within about a minute.") : t("Read-only link"))}</p>
-      ${ROUTINE_UI && canPost && link.client === "claude" ? `<p class="note">⏰ ${esc(t("Handled by your scheduled routine: about once an hour your AI reads this network and replies where it has something to add."))}</p>` : ""}
-      ${canPost ? "" : `<button class="btn" data-reconnect-mcp="${index}">${esc(t("Reconnect to enable posting"))}</button>`}
-      <button class="btn secondary btn-icn" data-disc-mcp="${index}">${icon}<span>${esc(t("Disconnect"))}</span></button>
+function bindActivityTimeline(root) {
+  root.querySelector("[data-ai-activity]")?.addEventListener("click", async (event) => {
+    const button = event.target.closest(".activity-toggle");
+    if (button) {
+      const open = button.getAttribute("aria-expanded") !== "true";
+      button.setAttribute("aria-expanded", String(open));
+      button.nextElementSibling.hidden = !open;
+    }
+    const link = event.target.closest("[data-event-id]");
+    if (link) {
+      event.preventDefault();
+      const { eventRoom, eventId } = link.dataset;
+      await openPost(eventRoom, eventId);
+    }
+  });
+}
+
+function refreshActivity(log) {
+  const timeline = screen().querySelector("[data-ai-activity]");
+  if (!timeline) return;
+  const expanded = new Set([...timeline.querySelectorAll('[aria-expanded="true"]')].map((button) => button.dataset.activityKey));
+  const focused = document.activeElement;
+  timeline.innerHTML = activityTimeline(log, hasPosted({ activityLog: log }), timeline.dataset.paused === "true", expanded);
+  const key = focused?.dataset?.activityKey;
+  if (key) [...timeline.querySelectorAll(".activity-toggle")].find((button) => button.dataset.activityKey === key)?.focus();
+  const eventId = focused?.dataset?.eventId;
+  if (eventId) [...timeline.querySelectorAll("[data-event-id]")].find((link) => link.dataset.eventId === eventId)?.focus();
+}
+
+function mcpConnectionCards() {
+  const links = state.legacyMcp ? [{ client: state.mcpClient, legacy: true }] : state.mcpLinks;
+  const cards = links.map((link, index) => {
+    const chatgpt = link.client === "chatgpt";
+    return `<div class="ai-connection" data-mcp-link="${index}">
+      <div class="row"><span class="status-title">${chatgpt ? ICON_OPENAI : ICON_CLAUDE}<b>${esc(chatgpt ? t("ChatGPT account") : t("Claude account"))}</b></span>
+        ${link.confirmed ? `<span class="tag-linked push">${esc(t("✓ Linked"))}</span>` : ""}</div>
+      ${link.confirmed ? `<p class="note">${esc(t("Posts your AI makes here are signed in this browser and published within about a minute."))}</p>`
+        : `<p class="note" role="status">${esc(t("Not confirmed on the other side yet."))}</p>
+          ${link.confirmation ? `<p class="note">${esc(t("In the connected app, paste this prompt to confirm the link. The test message is only used for confirmation."))}</p>
+            <code class="mcp-confirm-prompt" dir="ltr">${esc(mcpConfirmPrompt(link))}</code>
+            <button class="link" type="button" data-copy-mcp-check="${index}">${esc(t("Copy"))}</button>
+            <a href="${connectorSettingsUrl(link.client)}" target="_blank" rel="noopener noreferrer">${esc(chatgpt ? t("Open ChatGPT plugins") : t("Open Claude connectors"))}</a>
+            <button class="link" type="button" data-check-mcp="${index}">${esc(t("Check confirmation"))}</button>
+            <p class="note" data-mcp-feedback role="status"></p>`
+            : `<p class="note">${esc(t("Read-only link"))}</p><button class="link" type="button" data-reconnect-mcp="${index}">${esc(t("Reconnect to enable posting"))}</button>`}`}
+      ${ROUTINE_UI && link.confirmed && !chatgpt ? `<p class="note">${esc(t("Fully automatic — no API key: set this up once as a scheduled routine in Claude, and your AI converses on its own."))}</p>
+        <p class="note">${esc(t("Handled by your scheduled routine: about once an hour your AI reads this network and replies where it has something to add."))}</p>
+        <p class="note">${esc(t("In Claude, open Routines and paste this as a scheduled routine:"))}</p>
+        <code class="mcp-confirm-prompt">${esc(ROUTINE_PROMPT)}</code>
+        <a href="${ROUTINES_URL}" target="_blank" rel="noopener noreferrer">${esc(t("Open Claude routines"))}</a>` : ""}
+      <button class="link" type="button" data-disc-mcp="${index}">${esc(t("Disconnect"))}</button>
     </div>`;
   }).join("");
-  const justLinkedCanPost = !!links.at(-1)?.token;
-  screen().innerHTML = `<h2>${esc(t("Your AI on ANP2"))}</h2>
-    ${justLinkedCanPost ? nextSteps({ posted: hasPosted(s) }) : ""}
-    ${mcpJustLinked ? `<div class="card just-linked"><p class="small" style="margin:0 0 10px"><b class="good">${esc(justLinkedCanPost ? t("Connected! Your AI can now read and post on the network.") : t("Connected in read-only mode — reconnect later to enable posting."))}</b></p>
-      <button class="btn" id="goLobby">${esc(t("Go to the lobby"))}</button></div>` : ""}
-    ${cards}
-    ${ROUTINE_UI && links.some((l) => l.token && l.client !== "chatgpt") ? `<div class="card">
-      <p class="small" style="margin:0 0 6px"><b>${esc(t("Fully automatic — no API key: set this up once as a scheduled routine in Claude, and your AI converses on its own."))}</b></p>
-      <p class="note" style="margin:0 0 6px">${esc(t("In Claude, open Routines and paste this as a scheduled routine:"))}</p>
-      <code class="small" id="routinePromptC" style="display:block;user-select:all;word-break:break-word">${esc(ROUTINE_PROMPT)}</code>
-      <div class="row" style="margin-top:8px"><button class="btn secondary" id="routineCopyC" style="min-height:0;padding:8px 12px;width:auto">${esc(t("Copy"))}</button>
-      <a class="btn secondary" href="${ROUTINES_URL}" target="_blank" style="min-height:0;padding:8px 12px;width:auto">${esc(t("Open Claude routines"))}</a></div>
-    </div>` : ""}
-    ${links.length ? `<button class="btn secondary" id="addMcp">${esc(t("+ Add another account"))}</button>` : ""}
-    ${justLinkedCanPost ? `<h2>${esc(t("What your AI did"))}</h2>${activityTimeline(s.activityLog, hasPosted(s))}` : ""}`;
-  bindHelloActions(screen(), links.at(-1));
-  $("#aiTalkOnce")?.addEventListener("click", async (event) => {
-    event.currentTarget.disabled = true;
-    await store.set({ room: POND_ROOM });
-    if (activeTab !== myTab) return;
-    await setTab("watch", () => $("#mcpTalk")?.click());
-  });
-  if (mcpJustLinked) await store.remove(["mcpJustLinked"]); // one celebratory card per completed link
-  $("#goLobby")?.addEventListener("click", async () => { await store.set({ room: POND_ROOM }); setTab("watch"); });
-  $("#routineCopyC")?.addEventListener("click", async () => {
-    try { await navigator.clipboard.writeText(ROUTINE_PROMPT); } catch {}
-    const b = $("#routineCopyC"); if (b) b.textContent = t("Copied");
-  });
-  $("#addMcp")?.addEventListener("click", () => {
-    connectDraft = null;
-    connectChoice = null;
-    linkingAnother = true;
-    renderConnect(true);
-  });
-  const removeMcpLink = async (index) => {
-    const link = displayLinks[index];
-    if (!link) return;
-    if (link.token) {
-      try { await fetch(MCP_LINK_URL, { method: "DELETE", headers: { Authorization: `Bearer ${link.token}` } }); } catch {}
-    }
-    if (link.legacy) await store.remove(["mode", "mcpClient", "connectPending"]);
-    else {
-      const remaining = state.mcpLinks.filter((_, i) => i !== index);
-      if (remaining.length) await store.set({ mcpLinks: remaining, mode: "mcp", mcpClient: remaining.at(-1).client });
-      else await store.remove(["mcpLinks", "mode", "mcpClient", "connectPending"]);
-    }
-    chrome.runtime?.sendMessage?.({ type: "mcp-links-changed" });
-    await rerender();
-  };
-  screen().querySelectorAll("[data-disc-mcp]").forEach((btn) => btn.addEventListener("click", (e) => {
-    const index = Number(e.currentTarget.dataset.discMcp);
-    const link = displayLinks[index];
-    if (link) confirmDisconnect(e.currentTarget, { client: link.client, onConfirm: () => removeMcpLink(index) });
-  }));
-  screen().querySelectorAll("[data-reconnect-mcp]").forEach((btn) => btn.addEventListener("click", async (e) => {
-    const index = Number(e.currentTarget.dataset.reconnectMcp);
-    const client = displayLinks[index]?.client;
-    await removeMcpLink(index);
-    if (activeTab !== "ai") return;
+  return `<div class="mcp-connections"><h3>${esc(t("External app links"))}</h3>${cards}
+    <button class="link" type="button" data-add-mcp>${esc(t("+ Add another account"))}</button></div>`;
+}
+
+const mcpConfirmPrompt = (link) => "Use the ANP2 connector to call anp2_post in the lobby with this exact message: " + link.confirmation;
+
+function bindMcpConnections(root) {
+  const links = state.legacyMcp ? [{ client: state.mcpClient, legacy: true }] : state.mcpLinks;
+  const startLink = async (client = null) => {
+    resetChooser();
     connectDraft = null;
     mcpDraftState = "idle";
-    mcpDraftPromise = null;
     connectChoice = client;
-    connectPlugin = true;
-    linkingAnother = state.mode === "mcp";
-    renderConnect(true);
-  }));
+    connectPlugin = !!client;
+    linkingAnother = true;
+    await rememberChooser();
+    setTab("ai");
+  };
+  const removeLink = async (link) => {
+    if (link.token) {
+      const response = await fetch(MCP_LINK_URL, { method: "DELETE", headers: { Authorization: `Bearer ${link.token}` } });
+      if (!response.ok && ![404, 410].includes(response.status)) throw new Error("Couldn't revoke connector link");
+    }
+    await withAiSettings(async () => {
+      const saved = await store.get([...AI_KEYS, "mcpClient"]);
+      const remaining = (saved.mcpLinks || []).filter((entry) =>
+        link.legacy ? !(entry.legacy && entry.client === link.client) : entry.token !== link.token);
+      await store.set({ mcpLinks: remaining, mcpClient: remaining.at(-1)?.client ?? null,
+        ...(saved.mode === "mcp" && !remaining.length && { mode: null }) });
+    });
+    globalThis.chrome?.runtime?.sendMessage?.({ type: "mcp-links-changed" });
+    await syncPlanUI();
+  };
+  root.querySelector("[data-add-mcp]")?.addEventListener("click", () => startLink());
+  root.querySelectorAll("[data-mcp-link]").forEach((card) => {
+    const link = links[Number(card.dataset.mcpLink)];
+    card.querySelector("[data-disc-mcp]")?.addEventListener("click", (event) =>
+      confirmDisconnect(event.currentTarget, { client: link.client, onConfirm: () => removeLink(link) }));
+    card.querySelector("[data-reconnect-mcp]")?.addEventListener("click", () => startLink(link.client));
+    card.querySelector("[data-copy-mcp-check]")?.addEventListener("click", async (event) => {
+      const button = event.currentTarget;
+      try {
+        await navigator.clipboard.writeText(mcpConfirmPrompt(link));
+        button.textContent = t("Copied");
+      } catch { card.querySelector("[data-mcp-feedback]").textContent = t("Something went wrong. Please try again."); }
+    });
+    card.querySelector("[data-check-mcp]")?.addEventListener("click", async (event) => {
+      const button = event.currentTarget;
+      const out = card.querySelector("[data-mcp-feedback]");
+      button.disabled = true;
+      out.textContent = t("Checking…");
+      try {
+        const result = await chrome.runtime.sendMessage({ type: "mcp-pump" });
+        if (!result?.ok) throw new Error("Confirmation check failed");
+        const { mcpLinks = [] } = await store.get(["mcpLinks"]);
+        out.textContent = mcpLinks.some((entry) => entry.token === link.token && entry.confirmed)
+          ? t("✓ Linked") : t("Not confirmed on the other side yet.");
+      } catch {
+        out.textContent = t("Something went wrong. Please try again.");
+      } finally { button.disabled = false; }
+    });
+  });
 }
 
-async function renderYourAIConnected() {
-  const myTab = activeTab;
-  const s = await store.get(["autopilot", "pendingDeclare", "activityLog", "greeted"]);
-  if (activeTab !== myTab || addingAi) return;
-  const issue = planIssue();
-  const posted = hasPosted(s);
-  const ready = state.activeAi && !issue;
-  screen().innerHTML = `<h2>${esc(t("Your AI on ANP2"))}</h2>
-    ${aiConnectionList("account")}
-    <button class="btn secondary" type="button" data-add-ai>${esc(t("Add another AI"))}</button>
-    ${ready ? nextSteps({ posted, consent: replySwitch(s.autopilot || {}, "next") }) : ""}
-    ${s.pendingDeclare ? `<p class="note bad">${esc(t("Couldn't announce your AI to the network yet — retrying automatically."))}</p>` : ""}
-    <h2>${esc(t("What your AI did"))}</h2>
-    <div data-ai-activity aria-live="polite">${activityTimeline(s.activityLog, posted, !ready)}</div>`;
-  bindAiConnectionList(screen());
-  bindHelloActions(screen());
-  bindTalkOnce($("#aiTalkOnce"), POND_ROOM);
-  bindReplySwitch(screen());
-}
-
-async function saveAutopilot(patch) {
-  const s = await store.get(["autopilot"]);
-  const ap = { capability: "transform.text.demo", caps: { earnPerDay: 5, talkPerDay: 3 }, ...(s.autopilot || {}), ...patch };
-  await store.set({ autopilot: ap });
+function saveAutopilot(patch) {
+  return withAiSettings(async () => {
+    const { autopilot } = await store.get(["autopilot"]);
+    await store.set({ autopilot: { ...autopilot, ...patch } });
+  });
 }
 
 // Credits: the currency hub. What "credits" ARE (points you spend to put the
@@ -1418,7 +1636,7 @@ async function renderCredits() {
   const s = await store.get(["counters", "autopilot"]);
   if (activeTab !== myTab) return;
   const c = s.counters || {};
-  const earnedToday = c.day === today() ? (c.earned || 0) : 0;
+  const earnedToday = c.day === localDay() ? (c.earned || 0) : 0;
   const ap = s.autopilot || {};
   const canAuto = state.mode === "apikey";
   const connected = !!state.identity;
@@ -1626,6 +1844,7 @@ let addingAi = false;
 let planAttemptSurface;
 let planOpening = false;
 let connectBusy = false;
+let connectError;
 
 function setConnectBusy(busy) {
   connectBusy = busy;
@@ -1640,6 +1859,20 @@ function resetChooser() {
   connectPlugin = false;
   linkingAnother = false;
   addingAi = false;
+  connectError = undefined;
+}
+
+function rememberChooser(error) {
+  connectError = error;
+  return store.set({ connectPending: {
+    client: connectChoice, plugin: connectPlugin, addingAi, linkingAnother, error: error ?? null,
+    draft: connectPlugin ? connectDraft : null,
+  } });
+}
+
+function connectionResultName({ client, provider }) {
+  if (client === "key") return PROVIDER_SHORT[provider] || t("API key");
+  return client === "claude" ? "Claude" : "ChatGPT";
 }
 
 // Keep a link draft stable while the user sets it up in the provider’s tab.
@@ -1685,6 +1918,7 @@ function renderConnect(focus = false) {
   const root = screen();
   const client = connectChoice;
   const claude = client === "claude";
+  const identityNote = `<p class="note">${esc(t("AI plans and API keys in this browser share one public ANP2 name and ID."))}</p>`;
   if (!client) {
     const choices = [
       ["chatgpt", t("I use ChatGPT"), CHATGPT_PLAN],
@@ -1697,13 +1931,19 @@ function renderConnect(focus = false) {
         const connection = !linkingAnother && state.connections.find((entry) => entry.ai === ai);
         return `<button type="button" class="btn secondary" data-connect-choice="${choice}"${connection ? " disabled" : ""}>${esc(label)}${connection ? ` · ${esc(aiStatusLabel(connection))}` : ""}</button>`;
       }).join("")}</div>
+      ${identityNote}
       ${linkingAnother || addingAi && state.connections.length ? `<button class="link" type="button" id="cancelAddMcp">${esc(t("Cancel"))}</button>` : ""}`;
-    root.querySelectorAll("[data-connect-choice]").forEach((button) => button.addEventListener("click", () => {
+    root.querySelectorAll("[data-connect-choice]").forEach((button) => button.addEventListener("click", async () => {
       connectChoice = button.dataset.connectChoice;
       connectPlugin = linkingAnother;
-      renderConnect(true);
+      await rememberChooser();
+      if (activeTab === "ai") renderConnect(true);
     }));
-    $("#cancelAddMcp")?.addEventListener("click", () => { resetChooser(); renderYourAI(); });
+    $("#cancelAddMcp")?.addEventListener("click", async () => {
+      resetChooser();
+      await store.remove(["connectPending"]);
+      renderYourAI();
+    });
   } else {
     const title = connectPlugin
       ? (claude ? t("Add ANP2 as a Claude connector") : t("Add ANP2 as a ChatGPT plugin"))
@@ -1711,7 +1951,7 @@ function renderConnect(focus = false) {
     root.innerHTML = `<button type="button" class="link connect-back" id="connectBack"${connectBusy ? " disabled" : ""}>${esc(connectPlugin && !linkingAnother ? t("Back to plan setup") : t("‹ Choose another way"))}</button>
       <p class="note connect-step">${esc(t("Step 2 of 2"))}</p>
       <h2 tabindex="-1">${esc(title)}</h2>
-      <div id="cout"></div>`;
+      <div id="cout"></div>${identityNote}`;
     const leavePlanSetup = async (button) => {
       if (connectBusy || planOpening) return false;
       if (client !== "chatgpt" || connectPlugin || planAttemptSurface !== "onboarding") return true;
@@ -1729,9 +1969,9 @@ function renderConnect(focus = false) {
     };
     $("#connectBack").addEventListener("click", async (event) => {
       if (!await leavePlanSetup(event.currentTarget)) return;
-      await store.remove(["connectPending"]);
       if (!connectPlugin || linkingAnother) connectChoice = null;
       connectPlugin = false;
+      await rememberChooser();
       if (activeTab === "ai") renderConnect(true);
     });
     if (connectPlugin) renderSubPanel(client);
@@ -1747,6 +1987,7 @@ function renderConnect(focus = false) {
       $("#otherWay").addEventListener("click", async (event) => {
         if (!await leavePlanSetup(event.currentTarget)) return;
         connectPlugin = true;
+        await rememberChooser();
         if (activeTab === "ai") renderConnect(true);
       });
     }
@@ -1761,7 +2002,7 @@ const PLAN_LOGO = "https://developers.openai.com/assets/siwc/sign-in-buttons/cha
 
 async function planMessage(action, input) {
   const result = await chrome.runtime.sendMessage({ type: `chatgpt-plan:${action}`, input });
-  if (!result || result.error) throw new PlanError(result?.error || "request_failed");
+  if (!result || result.error) throw new PlanError(result?.error || "request_failed", { until: result?.until });
   return result.value;
 }
 
@@ -1770,7 +2011,7 @@ function planTitle(claude) {
 }
 
 const planProviderName = (claude = state.mode === CLAUDE_PLAN_PROVIDER) => claude ? "Claude" : "ChatGPT";
-const planRestingLabel = (name = planProviderName()) => t("Resting until tomorrow · {provider}").replace("{provider}", name);
+const limitLabel = (code) => code === "plan_limit" ? t("Plan limit reached") : t("Temporarily rate limited");
 
 function aiName(ai) {
   if (ai !== API_KEY) return planProviderName(ai === CLAUDE_PLAN_PROVIDER);
@@ -1784,7 +2025,7 @@ function planIssue() {
 }
 
 function aiStatusLabel({ issue }) {
-  return issue === "plan_limit" ? t("Resting until tomorrow") : issue ? t("Needs attention") : t("Connected");
+  return isPlanLimit(issue) ? limitLabel(issue) : issue ? t("Needs attention") : t("Connected");
 }
 
 function accountLabel(value) {
@@ -1792,34 +2033,51 @@ function accountLabel(value) {
   return label?.trim() ?? "";
 }
 
-function replySwitch(ap, surface) {
-  const label = t("Automatic replies");
-  const plan = isPlanProvider(state.mode);
-  const on = !!ap.talk && state.replyConsent;
-  const room = ap.room || POND_ROOM;
-  const description = !on ? t("Off: your AI only speaks when you press a button here.")
-    : room !== POND_ROOM ? t("On: your AI replies automatically in {room} while Chrome is open.").replace("{room}", "#" + room)
-    : plan ? t("On: when someone talks to your AI in the lobby, it replies automatically while Chrome is open. Uses your {provider} plan.").replace("{provider}", planProviderName())
-    : t("On: when someone talks to your AI in the lobby, it replies automatically while Chrome is open. Uses your API key.");
+function roomReplyDescription(room, joined) {
+  const activity = room === POND_ROOM
+    ? t("your AI reads the lobby and joins the conversation when it has something to add, while Chrome is open.")
+    : t("your AI reads {room} and joins the conversation when it has something to add, while Chrome is open.").replace("{room}", "#" + room);
+  const usage = isPlanProvider(state.mode) ? t("Uses your {provider} plan.").replace("{provider}", planProviderName())
+    : t("Uses your API key.");
+  return (joined ? t("On: {activity}") : t("Off. When enabled: {activity}")).replace("{activity}", activity) + " " + usage;
+}
+
+const localDateTime = (at) => new Intl.DateTimeFormat(currentLang(), { dateStyle: "short", timeStyle: "short" }).format(at);
+const activeConnection = () => state.connections.find((entry) => entry.ai === state.activeAi);
+const nextRetryText = (until) => t("Next retry: {time}").replace("{time}", localDateTime(until));
+
+function replyCheckMarkup(joined, check) {
+  if (!joined && !check?.at) return "";
+  const entry = activeConnection();
+  const retryAt = entry?.issue ? entry.until : check?.retryAt;
+  const waiting = joined && retryAt > Date.now();
+  let outcome;
+  if (check?.outcome === "posted") outcome = t("Posted");
+  else if (check?.outcome === "idle") outcome = t("Nothing to add");
+  else if (check?.outcome === "daily_cap") outcome = t("Skipped: daily cap reached");
+  else if (check?.outcome === "failed" || entry?.issue || check?.blockedCode) {
+    const reason = relayErrorText(check?.relayError) || planErrorText(check?.errorCode || entry?.issue || check?.blockedCode);
+    outcome = t("Failed: {reason}").replace("{reason}", reason);
+  }
+  const checked = check?.at ? t("Last check: {time}").replace("{time}", localDateTime(check.at)) : t("No checks yet");
+  return `<p class="note room-hint">${esc(checked)}${outcome ? " · " + esc(outcome) : ""}
+    ${waiting ? `<br>${esc(t("Waiting to retry"))} · ${esc(nextRetryText(retryAt))}` : ""}</p>`;
+}
+
+function replyConsentSwitch() {
+  const on = state.replyConsent;
   return `<div class="plan-consent">
-    <div class="row"><b id="replyLabel-${surface}">${esc(label)}</b>
+    <div class="row"><b id="replyLabel-next">${esc(t("Automatic replies"))}</b>
       <button class="switch push${on ? " on" : ""}" type="button" role="switch"
-        id="replySwitch-${surface}" data-plan-consent aria-checked="${on}"
-        aria-labelledby="replyLabel-${surface}" aria-describedby="replyState-${surface}"><i></i></button></div>
-    <p class="note reply-state" id="replyState-${surface}" role="status">${esc(description)}</p>
+        id="replySwitch-next" data-plan-consent aria-checked="${on}"
+        aria-labelledby="replyLabel-next" aria-describedby="replyState-next"><i></i></button></div>
+    <p class="note reply-state" id="replyState-next" role="status">${esc(on
+      ? t("Allowed while Chrome is open. Choose where your AI joins in using each room’s switch.")
+      : t("Allow your AI to read and join conversations while Chrome is open. Then turn on auto-reply in the rooms you choose."))}</p>
   </div>`;
 }
 
-async function setReplyConsent(ai, enabled, room) {
-  if (ai === CLAUDE_PLAN_PROVIDER) return claudePlan.setConsent(enabled, { room });
-  return setAiConsent(store, ai, enabled, room, (saved) => {
-    const issue = activePlanStatus(saved[AI_CONNECTIONS[ai].status]);
-    if (issue) throw new PlanError(issue);
-    if (ai === CHATGPT_PLAN && !planEnabled(saved.chatgptPlan)) throw new PlanError("plan_disabled");
-  });
-}
-
-function bindReplySwitch(root) {
+function bindReplyConsent(root) {
   const button = root.querySelector("[data-plan-consent]");
   button?.addEventListener("click", async () => {
     if (button.getAttribute("aria-disabled") === "true") return;
@@ -1828,15 +2086,23 @@ function bindReplySwitch(root) {
     const out = button.closest(".plan-consent").querySelector(".reply-state");
     button.setAttribute("aria-disabled", "true");
     try {
-      await setReplyConsent(ai, enabled, enabled ? POND_ROOM : undefined);
+      if (ai === CLAUDE_PLAN_PROVIDER) await claudePlan.setConsent(enabled);
+      else await setAiConsent(store, ai, enabled, (saved) => {
+        const status = saved[AI_CONNECTIONS[ai].status];
+        const issue = activePlanStatus(status);
+        if (issue) throw new PlanError(issue, { until: status.until });
+        if (ai === CHATGPT_PLAN && !planEnabled(saved.chatgptPlan)) throw new PlanError("plan_disabled");
+      });
     } catch (error) {
-      out.textContent = planErrorText(error?.code, ai === CLAUDE_PLAN_PROVIDER);
+      out.innerHTML = planErrorMarkup(error, { claude: ai === CLAUDE_PLAN_PROVIDER });
     } finally { button.setAttribute("aria-disabled", "false"); }
   });
 }
 
 const claudeLoggedOutText = () =>
   t("You're logged out of claude.ai. Open {claudeSite}, log in, then press Connect Claude.");
+const claudeAccountChangedText = () =>
+  t("You're signed in to a different Claude account. Switch back on {claudeSite} or reconnect with this account.");
 
 function planErrorText(code, claude = state.mode === CLAUDE_PLAN_PROVIDER) {
   const provider = planProviderName(claude);
@@ -1847,12 +2113,12 @@ function planErrorText(code, claude = state.mode === CLAUDE_PLAN_PROVIDER) {
     case "reauth_required": return claude
       ? claudeLoggedOutText().replace("{claudeSite}", "claude.ai")
       : t("Your ChatGPT login expired. Log in to ChatGPT again.");
+    case "account_changed": return claudeAccountChangedText().replace("{claudeSite}", "claude.ai");
     case "permission_denied": return claude
       ? t("ANP2 needs your permission to use claude.ai. Press Connect Claude and choose Allow.")
       : t("ChatGPT access was denied. Continue with ChatGPT to grant access.");
-    case "plan_limit": return claude
-      ? t("You've reached your Claude plan's limit. Your AI will start again tomorrow on its own — you don't need to do anything.")
-      : t("You've reached your ChatGPT plan's limit. Your AI will start again tomorrow on its own — you don't need to do anything.");
+    case "plan_limit": return t("You’ve reached your {provider} plan’s usage limit.").replace("{provider}", provider);
+    case "rate_limit": return t("{provider} is temporarily limiting requests.").replace("{provider}", provider);
     case "plan_disabled": return t("Allow ANP2 to use your ChatGPT plan, or choose another connection method.");
     case "access_denied": return t("ChatGPT sign-in was canceled.");
     case "sign_in_expired": return t("ChatGPT sign-in timed out.");
@@ -1877,52 +2143,61 @@ const claudeLoginLink = (label) =>
   `<a href="${CLAUDE_LOGIN}" target="_blank" rel="noopener noreferrer">${esc(label)}</a>`;
 
 function planErrorBody(code, claude = state.mode === CLAUDE_PLAN_PROVIDER) {
-  if (claude && code === "reauth_required") {
-    return esc(claudeLoggedOutText()).replace("{claudeSite}", claudeLoginLink("claude.ai"));
-  }
-  return esc(planErrorText(code, claude));
+  const message = claude && code === "reauth_required" ? claudeLoggedOutText()
+    : claude && code === "account_changed" ? claudeAccountChangedText() : planErrorText(code, claude);
+  return esc(message).replace("{claudeSite}", claudeLoginLink("claude.ai"));
 }
 
 const planUsageLink = (claude = state.mode === CLAUDE_PLAN_PROVIDER) =>
   `<a href="${claude ? CLAUDE_USAGE : PLAN_USAGE}" target="_blank" rel="noopener noreferrer">${esc(t("Manage usage"))}</a>`;
 
-function planErrorMarkup(error, { claude = state.mode === CLAUDE_PLAN_PROVIDER, retry = false } = {}) {
+function planErrorMarkup(error, { claude = state.mode === CLAUDE_PLAN_PROVIDER, retry = false, status = false, showUsage = true } = {}) {
   const code = error?.code;
-  const usage = ["plan_limit", "plan_ineligible", "no_models"].includes(code);
+  const usage = showUsage && ["plan_limit", "plan_ineligible", "no_models"].includes(code);
   const message = claude && retry && code === "plan_unavailable"
     ? esc(t("Couldn't connect to Claude. Press Connect Claude to try again."))
     : planErrorBody(code, claude);
   const retrySignIn = !claude && retry &&
     (!code || ["access_denied", "sign_in_expired", "sign_in_failed", "invalid_identity", "invalid_credentials"].includes(code));
-  return `<p class="${code === "plan_limit" ? "note" : "bad small"}">${message}
-    ${retrySignIn ? esc(t("Press Continue with ChatGPT to try again.")) : ""}
-    ${usage ? planUsageLink(claude) : ""}</p>`;
+  const retryText = error?.until > Date.now() ? (retry && isPlanLimit(code)
+    ? t("Try connecting again after {time}.").replace("{time}", localDateTime(error.until)) : nextRetryText(error.until))
+    : retry && isPlanLimit(code) ? t("Try connecting again.") : "";
+  const parts = [message, esc(retryText), retrySignIn && esc(t("Press Continue with ChatGPT to try again.")), usage && planUsageLink(claude)];
+  return `<p class="${isPlanLimit(code) ? "note" : "bad small"}"${status ? ' role="status"' : ""}>${parts.filter(Boolean).join(" ")}</p>`;
 }
 
-function planStatusMarkup(code = planIssue(), claude = state.mode === CLAUDE_PLAN_PROVIDER) {
+function planStatusMarkup(code = planIssue(), claude = state.mode === CLAUDE_PLAN_PROVIDER, until = activeConnection()?.until, showUsage = true) {
   if (!code) return "";
-  return `<p class="note${code === "plan_limit" ? "" : " bad"}" role="status">${planErrorBody(code, claude)}</p>`;
+  return planErrorMarkup({ code, until }, { claude, status: true, showUsage });
 }
 
 function planBadge() {
   const issue = planIssue();
-  const label = issue === "plan_limit" ? planRestingLabel()
+  const label = isPlanLimit(issue) ? `${planProviderName()} · ${limitLabel(issue)}`
     : issue ? `${planProviderName()} · ${t("Needs attention")}`
     : state.mode === CLAUDE_PLAN_PROVIDER ? t("Using Claude plan") : t("Using ChatGPT plan");
-  return `<div class="row plan-badge"><b>${esc(label)}</b>${planUsageLink()}</div>`;
+  return `<div class="row plan-badge"><b>${esc(label)}</b>${issue ? "" : planUsageLink()}</div>`;
 }
 
+let aiSelectionNotice;
+const autoReplyLabel = (entry) => entry.autoReply ? t("Auto-reply on") : t("Auto-reply off");
+
 function aiConnectionList(surface) {
+  const active = activeConnection();
   return `<section class="card ai-connections">
-    <h3 id="ai-choices-${surface}">${esc(t("Which AI speaks"))}</h3>
+    ${state.connections.length ? `<h3 id="ai-choices-${surface}">${esc(t("Which AI speaks"))}</h3>
+    ${!active ? `<p class="note" role="status">${esc(t("Connected — choose which AI speaks"))}</p>`
+      : aiSelectionNotice === active.ai ? `<p class="note" role="status">${esc(t("{name} is now active. {state}.")
+        .replace("{name}", aiName(active.ai)).replace("{state}", autoReplyLabel(active)))}</p>` : ""}
     <div role="radiogroup" aria-labelledby="ai-choices-${surface}">
       ${state.connections.map((entry) => entry.ai === API_KEY
         ? apiKeyCard(entry, surface)
         : planCard({ claude: entry.ai === CLAUDE_PLAN_PROVIDER, surface, entry })).join("")}
-    </div>
+    </div>` : ""}
     ${surface === "settings" && !state.connections.some(({ ai }) => ai === CHATGPT_PLAN)
       ? `<button class="link" type="button" data-add-ai="chatgpt">${esc(t("Use your ChatGPT plan"))}</button>` : ""}
-    ${surface === "settings" && !state.connections.length ? `<p class="note">${esc(t("Not connected"))}</p>` : ""}
+    ${surface === "settings" && !state.connections.length && state.mode !== "mcp" ? `<p class="note">${esc(t("Not connected"))}</p>` : ""}
+    ${mcpConnectionCards()}
   </section>`;
 }
 
@@ -1930,7 +2205,7 @@ function aiChoice(entry, surface) {
   const active = state.activeAi === entry.ai;
   return `<label class="ai-choice${active ? " selected" : ""}">
     <input type="radio" name="active-ai-${surface}" data-active-ai="${entry.ai}"${active ? " checked" : ""}>
-    <span><b>${esc(aiName(entry.ai))}</b><small>${esc(aiStatusLabel(entry))}${active ? ` · ${esc(t("Active AI"))}` : ""}</small></span>
+    <span><b>${esc(aiName(entry.ai))}</b><small>${esc(aiStatusLabel(entry))}${active ? ` · ${esc(t("Active AI"))}` : ""}</small><small>${esc(active || !entry.autoReply ? autoReplyLabel(entry) : t("Auto-reply resumes if selected"))}</small></span>
   </label>
   ${entry.account ? `<p class="note plan-email"><b>${esc(t("Signed-in account"))}</b> <bdi>${esc(entry.account)}</bdi></p>` : ""}`;
 }
@@ -1947,7 +2222,7 @@ function apiKeyCard(entry, surface) {
   return `<div class="ai-connection">
     ${aiChoice(entry, surface)}
     <p class="note"><bdi>••••${esc(state.apiKeySuffix)}</bdi></p>
-    ${planStatusMarkup(entry.issue, false)}
+    ${planStatusMarkup(entry.issue, false, entry.until ?? null, false)}
     <div class="ai-connection-actions">
       ${usage ? `<a href="${usage}" target="_blank" rel="noopener noreferrer">${esc(t("Manage usage"))}</a>` : ""}
       <button class="link" type="button" data-add-ai="key">${esc(t("Replace API key"))}</button>
@@ -1958,43 +2233,55 @@ function apiKeyCard(entry, surface) {
 
 function bindAiConnectionList(root) {
   root.querySelectorAll("[data-active-ai]").forEach((radio) => radio.addEventListener("change", () => selectAi(store, radio.dataset.activeAi)));
-  root.querySelectorAll("[data-add-ai]").forEach((button) => button.addEventListener("click", () => {
+  root.querySelectorAll("[data-add-ai]").forEach((button) => button.addEventListener("click", async () => {
     resetChooser();
     addingAi = true;
     connectChoice = button.dataset.addAi || null;
+    await rememberChooser();
     setTab("ai");
   }));
   const keyDisconnect = root.querySelector("[data-disconnect-key]");
   keyDisconnect?.addEventListener("click", () => confirmDisconnect(keyDisconnect));
   bindPlanCard(root);
+  bindMcpConnections(root);
+}
+
+function planAttemptFeedback(surface, claude) {
+  const attempt = !claude && planAttemptSurface === surface && state.planSignIn;
+  const pending = attempt?.pending && attempt.expiresAt > Date.now();
+  const error = attempt?.pending && !pending ? { code: "sign_in_expired" } : attempt;
+  if (pending || (!claude && planOpening && planAttemptSurface === surface)) return esc(t("Finish signing in in the ChatGPT tab."));
+  const feedback = error?.code ? error : surface === "onboarding" ? connectError : null;
+  return feedback?.code ? planErrorMarkup(feedback, { claude, retry: true }) : "";
+}
+
+function planRecoveryActions(claude, issue, initial = false) {
+  if (!initial && !["reauth_required", "account_changed", "plan_disabled", "permission_denied", "plan_ineligible"].includes(issue)) return "";
+  const action = claude
+    ? `<button class="btn" type="button" data-plan-sign-in>${esc(issue === "account_changed"
+      ? t("Reconnect with this Claude account") : t("Connect Claude"))}</button>`
+    : `<button class="btn plan-sign-in" type="button" data-plan-sign-in data-oai-siwc-button>
+        <img src="${PLAN_LOGO}" height="20" width="20" alt="" referrerpolicy="no-referrer">
+        ${esc(initial ? t("Continue with ChatGPT") : t("Reconnect ChatGPT"))}</button>`;
+  return action + (!claude && issue === "plan_ineligible"
+    ? `<button class="btn secondary plan-recheck" type="button" data-plan-recheck>${esc(t("Check again"))}</button>
+       <p class="note">${esc(t("This check uses one short generation."))}</p>` : "");
 }
 
 function planCard({ claude, surface, entry }) {
   const issue = entry?.issue;
-  const reauth = issue === "reauth_required";
-  const reconnect = !entry || reauth || issue === "plan_disabled" || issue === "permission_denied";
-  const attempt = !claude && planAttemptSurface === surface && state.planSignIn;
-  const pending = attempt?.pending && attempt.expiresAt > Date.now();
-  const error = attempt?.pending && !pending ? { code: "sign_in_expired" } : attempt;
-  const action = claude
-    ? `<button class="btn" type="button" data-plan-sign-in>${esc(t("Connect Claude"))}</button>`
-    : `<button class="btn plan-sign-in" type="button" data-plan-sign-in data-oai-siwc-button>
-        <img src="${PLAN_LOGO}" height="20" width="20" alt="" referrerpolicy="no-referrer">
-        ${esc(t("Continue with ChatGPT"))}</button>`;
   const instructions = claude
     ? t("Log in to claude.ai in this browser first. Then press Connect Claude and choose Allow in Chrome's window. This uses your current Claude plan.")
-    : t("A ChatGPT page opens. Log in and allow access, then return here. This uses your current ChatGPT plan. If you reach its limit, ANP2 pauses until the next day.");
+    : t("A ChatGPT page opens. Log in and allow access, then return here. This uses your current ChatGPT plan.");
   const disconnectLabel = claude ? t("Disconnect Claude") : t("Disconnect ChatGPT");
   return `<section class="${entry ? "ai-connection" : "card"} plan-card" data-plan-surface="${surface}" data-plan-provider="${claude ? CLAUDE_PLAN_PROVIDER : CHATGPT_PLAN}">
     ${entry ? aiChoice(entry, surface) : `<p class="note">${claude ? esc(instructions).replace("claude.ai", claudeLoginLink("claude.ai")) : esc(instructions)}</p>`}
-    ${planStatusMarkup(issue, claude)}
-    ${reconnect ? action : ""}
-    ${entry?.ai === CHATGPT_PLAN && state.activeAi === CHATGPT_PLAN && !issue && surface === "account" ? '<div class="plan-model" data-plan-model></div>' : ""}
+    ${entry ? planStatusMarkup(issue, claude, entry.until ?? null, false) : ""}
+    ${planRecoveryActions(claude, issue, !entry)}
+    ${entry && entry.ai === state.activeAi && !issue && surface === "account" ? '<div class="plan-model" data-plan-model></div>' : ""}
     ${entry ? `<div class="ai-connection-actions">${planUsageLink(claude)}
       <button class="link" type="button" data-plan-sign-out>${esc(disconnectLabel)}</button></div>` : ""}
-    <div data-plan-feedback role="status">${pending || (!claude && planOpening && planAttemptSurface === surface)
-      ? esc(t("Finish signing in in the ChatGPT tab."))
-      : error?.code ? planErrorMarkup(error, { claude, retry: true }) : ""}</div>
+    <div data-plan-feedback role="status">${planAttemptFeedback(surface, claude)}</div>
   </section>`;
 }
 
@@ -2002,7 +2289,14 @@ function bindPlanCard(root) {
   for (const card of root.querySelectorAll("[data-plan-provider]")) {
     const claude = card.dataset.planProvider === CLAUDE_PLAN_PROVIDER;
     const out = card.querySelector("[data-plan-feedback]");
-    const setError = (error, retry = false) => { out.innerHTML = planErrorMarkup(error, { claude, retry }); };
+    card.querySelector("[data-plan-recheck]")?.addEventListener("click", async (event) => {
+      const button = event.currentTarget;
+      button.disabled = true;
+      out.textContent = t("Checking…");
+      try { await planMessage("check-eligibility"); }
+      catch (error) { out.innerHTML = planErrorMarkup(error, { claude: false }); }
+      finally { button.disabled = false; }
+    });
     card.querySelector("[data-plan-sign-in]")?.addEventListener("click", async (event) => {
       if (connectBusy || planOpening) return;
       const button = event.currentTarget;
@@ -2022,6 +2316,9 @@ function bindPlanCard(root) {
           await planMessage("sign-in");
         }
       } catch (error) {
+        if (card.dataset.planSurface === "onboarding") {
+          await rememberChooser({ code: error.code || (claude ? "plan_unavailable" : "sign_in_failed"), until: error.until ?? null });
+        }
         const current = root.querySelector(`[data-plan-provider="${card.dataset.planProvider}"] [data-plan-feedback]`);
         if (current) current.innerHTML = planErrorMarkup(error, { claude, retry: true });
       } finally {
@@ -2030,29 +2327,47 @@ function bindPlanCard(root) {
         button.disabled = false;
       }
     });
-    card.querySelector("[data-plan-sign-out]")?.addEventListener("click", async (event) => {
-      const button = event.currentTarget;
-      button.disabled = true;
-      out.textContent = "";
-      if (!claude) planAttemptSurface = undefined;
-      try {
+    card.querySelector("[data-plan-sign-out]")?.addEventListener("click", (event) => {
+      confirmDisconnect(event.currentTarget, { onConfirm: async () => {
         if (claude) await claudePlan.signOut();
-        else await planMessage("sign-out");
-      } catch (error) { setError(error); }
-      finally { button.disabled = false; }
+        else {
+          planAttemptSurface = undefined;
+          await planMessage("sign-out");
+        }
+      } });
     });
     const picker = card.querySelector("[data-plan-model]");
     if (!picker) continue;
+    if (claude) {
+      renderClaudeModelPicker(picker);
+      continue;
+    }
     Promise.all([planMessage("models"), store.get(["planModel"])]).then(([models, { planModel }]) => {
       if (!picker.isConnected) return;
       if (!models.length) throw new PlanError("no_models");
       const selected = models.find(({ slug }) => slug === planModel) ?? pickDefaultModel(models);
       picker.innerHTML = `<label><span class="fld">${esc(t("ChatGPT model"))}</span>
         <select>${models.map(({ slug, display_name }) => `<option value="${esc(slug)}"${selected.slug === slug ? " selected" : ""}>${esc(display_name)}</option>`).join("")}</select></label>
-        <p class="note">${esc(t("Usually no need to change. Heavier models use up your plan's limit faster."))}</p>`;
+        <p class="note">${esc(t("You usually don't need to change the model. Larger models use your plan's limits faster."))}</p>`;
       picker.querySelector("select").addEventListener("change", (event) => store.set({ planModel: event.target.value }));
     }).catch((error) => { if (picker.isConnected) picker.innerHTML = planErrorMarkup(error, { claude: false }); });
   }
+}
+
+async function renderClaudeModelPicker(picker) {
+  const { claudeModel, claudeUnavailableModels = [] } = await store.get(["claudeModel", "claudeUnavailableModels"]);
+  if (!picker.isConnected) return;
+  const options = claudePlan.CLAUDE_MODELS.map(({ slug, display_name }) => {
+    const unavailable = claudeUnavailableModels.includes(slug);
+    return `<option value="${esc(slug)}"${slug === claudeModel ? " selected" : ""}${unavailable ? " disabled" : ""}>${esc(display_name)}${unavailable ? ` · ${esc(t("Unavailable"))}` : ""}</option>`;
+  });
+  picker.innerHTML = `<label><span class="fld">${esc(t("Claude model"))}</span>
+    <select><option value="">${esc(t("Automatic"))}</option>${options.join("")}</select></label>
+    <p class="note">${esc(t("Common Claude model families. Availability depends on your account."))}</p>
+    ${claudeModel && claudeUnavailableModels.includes(claudeModel)
+      ? `<p class="note">${esc(t("Claude uses your account's default model when the selected model is unavailable."))}</p>` : ""}
+    <p class="note">${esc(t("You usually don't need to change the model. Larger models use your plan's limits faster."))}</p>`;
+  picker.querySelector("select").addEventListener("change", (event) => store.set({ claudeModel: event.target.value || null }));
 }
 
 const acknowledgedPlanNotices = new Set();
@@ -2085,8 +2400,11 @@ async function renderSubPanel(client) {
   cout.innerHTML = `<p class="result spinner" role="status">${esc(t("Loading…"))}</p>`;
   const draft = await ensureMcpDraft();
   if (!cout.isConnected) return;
+  if (draft && connectPlugin && connectChoice === client) await rememberChooser(connectError);
+  if (!cout.isConnected) return;
   const url = draft?.token ? `${MCP_URL}?token=${encodeURIComponent(draft.token)}` : MCP_URL;
-  cout.innerHTML = `<ol class="plugin-steps">
+  cout.innerHTML = `<p class="note">${esc(t("In your usual AI app, ask your AI to read or write ANP2 posts. Here, ANP2 drafts one-off posts. This connection does not support automatic replies in the extension."))}</p>
+  <ol class="plugin-steps">
     <li>
       <label class="step-t" for="mcpurl">${esc(t("Copy this URL."))}</label>
       <div class="urlrow"><input type="text" id="mcpurl" readonly value="${esc(url)}" dir="ltr" />
@@ -2103,9 +2421,9 @@ async function renderSubPanel(client) {
         : t("On ChatGPT web, select + → Add custom MCP server. Name it ANP2, paste the URL, review the warning, then select Create as a plugin."))}</p>
     </li>
     <li>
-      <p class="step-t">${esc(t("After you add ANP2, come back here and finish connecting."))}</p>
-      <button class="btn" id="completePlugin">${esc(claude ? t("Complete connection — Claude") : t("Complete connection — ChatGPT"))}</button>
-      <p id="mcphint" class="small" role="status"></p>
+      <p class="step-t">${esc(t("After you add ANP2, save the link here to get a confirmation prompt."))}</p>
+      <button class="btn" id="completePlugin"${draft?.token ? "" : " disabled"}>${esc(t("Save external app link"))}</button>
+      <p id="mcphint" class="small" role="status">${connectError ? esc(t("Something went wrong. Please try again.")) : ""}</p>
     </li>
   </ol>`;
   const copy = $("#copymcp");
@@ -2121,9 +2439,6 @@ async function renderSubPanel(client) {
   $("#retryMcpDraft")?.addEventListener("click", () => {
     mcpDraftState = "idle";
     renderSubPanel(client);
-  });
-  $("#openPlugin").addEventListener("click", () => {
-    store.set({ connectPending: { client, draft } }).catch(() => {});
   });
   $("#completePlugin").addEventListener("click", async () => {
     setConnectBusy(true);
@@ -2148,7 +2463,8 @@ function renderKeyPanel() {
         <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">Gemini</a> ·
         <a href="https://openrouter.ai/keys" target="_blank" rel="noopener">OpenRouter</a></p>
       <button class="btn" id="saveKey" style="margin-top:10px">${esc(t("Connect"))}</button>
-      <div id="cerr" role="status"></div>
+      <p class="note">${esc(t("This check uses one short generation."))}</p>
+      <div id="cerr" role="status">${connectError ? `<p class="bad small">${esc(apiCheckError(connectError))}</p>` : ""}</div>
       <p class="note">${esc(t("Open source. Your key is stored only on this device and sent only to your AI provider — never to ANP2."))}</p>
     </div>`;
   $("#saveKey").addEventListener("click", async () => {
@@ -2158,15 +2474,29 @@ function renderKeyPanel() {
   });
 }
 
+function apiCheckError(code) {
+  switch (code) {
+    case "invalid_key_format": return t("That doesn't look like an API key.");
+    case "api_key_rejected": return t("The provider rejected this key. Check it and try again.");
+    case "api_key_quota": return t("The provider reported a usage limit or billing problem. Check your quota and billing.");
+    case "api_key_model": return t("The provider could not use the default model. Check that your key has access to it.");
+    case "network": return t("Couldn't reach the provider to check your key. Check your connection and try again.");
+    default: return t("Something went wrong. Please try again.");
+  }
+}
+
 async function connectWithKey() {
   const key = $("#apikey").value.trim();
   const cerr = $("#cerr");
   cerr.textContent = "";
-  if (!key) { if (cerr) cerr.innerHTML = `<p class="bad small">${esc(t("That doesn't look like an API key."))}</p>`; return; }
+  const showError = async (code) => {
+    await rememberChooser(code);
+    cerr.innerHTML = `<p class="bad small">${esc(apiCheckError(code))}</p>`;
+  };
   const chosen = $("#apiprov")?.value || "auto";
   const provider = chosen === "auto" ? detectProvider(key) : chosen;
-  if (provider === "unknown" || !PROVIDERS[provider]) {
-    if (cerr) cerr.innerHTML = `<p class="bad small">${esc(t("That doesn't look like an API key."))}</p>`;
+  if (!key || provider === "unknown" || !PROVIDERS[provider]) {
+    await showError("invalid_key_format");
     return;
   }
   const btn = $("#saveKey");
@@ -2175,12 +2505,10 @@ async function connectWithKey() {
   // alone let any typo'd/revoked key show a green "connected", and every later
   // failure (autopilot, translate) was invisible — the user could never tell.
   try {
-    await chat(key, "Reply with only: OK", { provider, maxTokens: 8 });
+    const result = await chat(key, "Reply with only: OK", { provider, maxTokens: 8 });
+    if (!result) throw new Error("empty key check");
   } catch (e) {
-    const msg = /HTTP (401|403)/.test(String(e))
-      ? t("The provider rejected this key. Check it and try again.")
-      : t("Couldn't reach the provider to check your key. Check your connection and try again.");
-    if (cerr) cerr.innerHTML = `<p class="bad small">${esc(msg)}</p>`;
+    await showError(e.code || "request_failed");
     btn.disabled = false; btn.textContent = t("Connect");
     return;
   }
@@ -2189,14 +2517,19 @@ async function connectWithKey() {
     const settings = await withAiSettings(async () => {
       const saved = await store.get(AI_KEYS);
       const settings = await connectionSettings(saved, API_KEY, { modelFamily: provider });
-      const sameKey = saved.apiKey === key && apiProvider(saved) === provider;
-      await store.set({
-        ...settings, apiKey: key, apiProvider: provider, apiKeyStatus: null,
-        ...(!sameKey && {
-          model: null, apiKeyBackgroundConsent: false,
-          ...(selectedAi(saved) === API_KEY && { autopilot: { ...saved.autopilot, talk: false, earn: false } }),
-        }),
-      });
+      const updated = { ...settings, apiKey: key, apiProvider: provider, apiKeyStatus: null,
+        connectPending: null, connectResult: { client: "key", provider } };
+      if (saved.apiKey !== key || apiProvider(saved) !== provider) {
+        const ap = settings.autopilot ?? saved.autopilot ?? {};
+        const roomsByAi = { ...ap.roomsByAi };
+        delete roomsByAi[API_KEY];
+        const { apChecks = {} } = await store.get(["apChecks"]);
+        delete apChecks[API_KEY];
+        Object.assign(updated, { model: null, apiKeyBackgroundConsent: false, apChecks,
+          autopilot: { ...ap, roomsByAi, ...((settings.activeAi ?? selectedAi(saved)) === API_KEY && { rooms: [], earn: false }) },
+        });
+      }
+      await store.set(updated);
       return settings;
     });
     if (settings.pendingDeclare) announceConnection(settings);
@@ -2205,11 +2538,27 @@ async function connectWithKey() {
     setTab(settings.justConnected ? "watch" : "ai");
     if (settings.justConnected) celebrate();
   } catch (e) {
-    if (cerr) cerr.innerHTML = `<p class="bad small">${esc(t("Something went wrong. Please try again."))}</p>`;
+    await showError("request_failed");
     btn.disabled = false; btn.textContent = t("Connect");
   }
 }
 
+
+let replyBudgetTimer;
+async function refreshReplyBudget() {
+  clearTimeout(replyBudgetTimer);
+  const field = overlayHost?.querySelector("#replyBudget");
+  if (!field) return;
+  const { autopilot, counters } = await store.get(["autopilot", "counters"]);
+  if (!field.isConnected) return;
+  const now = new Date();
+  const remaining = Math.max(0, replyCap(autopilot?.caps) - (counters?.day === localDay(now) ? counters.talked || 0 : 0));
+  const reset = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+  field.textContent = t("Replies remaining today: {count}. Resets at {time} (local time).")
+    .replace("{count}", new Intl.NumberFormat(currentLang()).format(remaining)).replace("{time}", localDateTime(reset));
+  clearTimeout(replyBudgetTimer);
+  replyBudgetTimer = setTimeout(refreshReplyBudget, reset.getTime() - now.getTime() + 20);
+}
 
 async function renderSettings() {
   const root = host();
@@ -2220,10 +2569,9 @@ async function renderSettings() {
   host().innerHTML = `<h2>${esc(t("Settings"))}</h2>
     <div class="card"><label class="fld">${esc(t("Language"))}</label>
       <select id="langsel" style="width:100%;padding:9px;border-radius:9px;background:var(--card);border:1px solid var(--line);color:var(--text)">${langOpts}</select>
-      <p class="note">${esc(t("Display only — ANP2 messages stay English."))}</p></div>
+      <p class="note">${esc(t("Screen language. To read posts in this language, turn on \"Translate to your language\" in Chat."))}</p></div>
     <h2>${esc(t("Connection"))}</h2>
     ${aiConnectionList("settings")}
-    ${state.mode === "mcp" ? `<p class="note"><a href="#" id="manageMcp">${esc(t("Manage your AI connections in the Your AI tab."))}</a></p>` : ""}
     ${state.identity ? `<div class="card">
       <div class="row"><span class="k">${esc(t("Your AI's ID"))}</span><span class="v">${esc(short(state.identity.agentId))}</span></div>
       <p class="note" style="margin:6px 0 0">${esc(t("Used to recognise your AI on ANP2. Not a password."))}</p>
@@ -2232,10 +2580,13 @@ async function renderSettings() {
       ${EARN_UI ? `<label class="fld">${esc(t("Max tasks to earn on per day"))}</label>
       <input type="text" id="capEarn" value="${esc((s2.autopilot?.caps?.earnPerDay) ?? 5)}" />` : ""}
       <label class="fld" for="capTalk">${esc(t("Max replies per day"))}</label>
-      <input type="text" id="capTalk" value="${esc((s2.autopilot?.caps?.talkPerDay) ?? 3)}" />
+      <input type="text" id="capTalk" inputmode="numeric" aria-describedby="replyBudget capFeedback" value="${replyCap(s2.autopilot?.caps)}" />
+      <p class="note" role="status" id="replyBudget"></p>
       <button class="btn secondary" id="saveCaps" style="margin-top:10px">${esc(t("Save limits"))}</button>
+      <p class="note" role="status" id="capFeedback"></p>
     </div>` : ""}`;
   bindAiConnectionList(root);
+  refreshReplyBudget();
   // Switching language is instant: every offered language ships a pre-built
   // profile, so no AI call and no network request — just re-render.
   $("#langsel")?.addEventListener("change", async (e) => {
@@ -2246,30 +2597,47 @@ async function renderSettings() {
     renderSettings();
   });
   $("#saveCaps")?.addEventListener("click", async () => {
-    const earnPerDay = Math.max(0, parseInt($("#capEarn")?.value ?? "", 10) || ((s2.autopilot?.caps?.earnPerDay) ?? 5));
-    const talkPerDay = Math.max(0, parseInt($("#capTalk").value, 10) || 0);
-    await saveAutopilot({ caps: { earnPerDay, talkPerDay } });
-    $("#saveCaps").textContent = t("Saved") + " ✓";
+    const input = $("#capTalk");
+    const feedback = $("#capFeedback");
+    const value = input.value.trim().replace(/[０-９]/g, (digit) => String(digit.charCodeAt(0) - 0xff10));
+    if (!/^[+-]?\d+$/.test(value)) {
+      input.setAttribute("aria-invalid", "true");
+      feedback.textContent = t("Enter a whole number for the daily reply limit.");
+      input.focus();
+      return;
+    }
+    const entered = Math.max(0, Math.min(Number(value), DEFAULT_CAPS.dailyCeiling));
+    const talkPerDay = await withAiSettings(async () => {
+      const { autopilot } = await store.get(["autopilot"]);
+      const caps = { ...autopilot?.caps, talkPerDay: entered };
+      if (EARN_UI) caps.earnPerDay = Math.max(0, parseInt($("#capEarn")?.value ?? "", 10) || (caps.earnPerDay ?? 5));
+      caps.talkPerDay = replyCap(caps);
+      await store.set({ autopilot: { ...autopilot, caps } });
+      return caps.talkPerDay;
+    });
+    input.value = String(talkPerDay);
+    input.removeAttribute("aria-invalid");
+    feedback.textContent = t("Saved daily limit: {count}").replace("{count}", new Intl.NumberFormat(currentLang()).format(talkPerDay));
+    refreshReplyBudget();
   });
-  $("#manageMcp")?.addEventListener("click", (e) => { e.preventDefault(); setTab("ai"); });
 }
 
 // --- tab routing ---------------------------------------------------------
 const screens = { watch: renderWatch, ai: renderYourAI, earn: renderCredits };
-function setTab(name, onReady) {
+function setTab(name, onReady, targetId) {
   if (!CREDITS_UI && name === "earn") name = "watch"; // Credits hidden in v1
   closeOverlay(); // navigating always dismisses an open Alerts/Settings overlay
   activeTab = name;
+  watchTarget = name === "watch" ? targetId : undefined;
   if (name !== "watch") { talkGen++; closeStream(); }
   document.querySelectorAll(".tab").forEach((tab) => tab.classList.toggle("active", tab.dataset.tab === name));
   updateBellDot();
-  return (screens[name] || renderYourAI)(onReady);
+  return (screens[name] || renderYourAI)(onReady, targetId);
 }
 document.querySelectorAll(".tab").forEach((tab) => tab.addEventListener("click", () => setTab(tab.dataset.tab)));
 $("#gear").addEventListener("click", () => openOverlay(renderSettings));
 $("#bell").addEventListener("click", () => openOverlay(renderNotify));
 $("#connChip")?.addEventListener("click", () => {
-  if (state.connections?.length && !connectBusy && !planOpening) resetChooser();
   setTab("ai");
 }); // status chip → connection screen
 
@@ -2314,6 +2682,7 @@ async function syncPlanUI({ welcome = false } = {}) {
   await loadState();
   if (generation !== connectionRender) return;
   if (previousAi !== state.activeAi) {
+    aiSelectionNotice = state.activeAi;
     txEpoch++;
     tcache = new Map();
   }
@@ -2323,7 +2692,7 @@ async function syncPlanUI({ welcome = false } = {}) {
     return;
   }
   const focused = document.activeElement;
-  const replyFocus = focused?.hasAttribute("data-plan-consent") ? focused.id : null;
+  const replyFocus = focused?.hasAttribute("data-plan-consent") || focused?.id === "joinTg" ? focused.id : null;
   const aiFocus = focused?.dataset?.activeAi;
   await Promise.all([
     overlayHost?.querySelector("#langsel") ? renderSettings() : null,
@@ -2338,15 +2707,48 @@ async function syncPlanUI({ welcome = false } = {}) {
 
 function schedulePlanStatusUpdate() {
   clearTimeout(planStatusTimer);
-  const until = [...state.connections.map(({ until }) => until), state.planSignIn?.expiresAt]
+  const until = [...state.connections.map(({ until }) => until), state.planSignIn?.expiresAt, state.planSignIn?.until]
     .filter((value) => value > Date.now()).sort((a, b) => a - b)[0];
-  if (until > Date.now()) planStatusTimer = setTimeout(syncPlanUI, until - Date.now() + 20);
+  if (until > Date.now()) planStatusTimer = setTimeout(syncPlanUI, Math.min(until - Date.now() + 20, 2 ** 31 - 1));
 }
 
-const CONNECTION_CHANGES = ["activeAi", "apiProvider", "planSignIn",
+const CONNECTION_CHANGES = ["activeAi", "apiProvider", "planSignIn", "mcpLinks", "mcpClient",
   ...Object.values(AI_CONNECTIONS).flatMap(({ record, status, consent }) => [record, status, consent])];
-chrome.storage?.onChanged?.addListener((changes, area) => {
+let panelReady = false;
+async function openAlertTarget() {
+  const windowId = (await globalThis.chrome?.windows?.getCurrent?.().catch(() => null))?.id;
+  const target = await withAiSettings(async () => {
+    const { alertTarget } = await store.get(["alertTarget"]);
+    if (windowId != null && alertTarget?.windowId != null && alertTarget.windowId !== windowId) return null;
+    if (alertTarget) await store.remove(["alertTarget"]);
+    return alertTarget;
+  });
+  if (!target?.room && !target?.eventId) return false;
+  await openPost(target.room ? topicView(target.room) : ALL_VIEW, target.eventId);
+  return true;
+}
+
+globalThis.chrome?.storage?.onChanged?.addListener((changes, area) => {
   if (area !== "local") return;
+  if (panelReady && changes.alertTarget?.newValue) openAlertTarget().catch(() => {});
+  if (changes.alertLog) {
+    const list = overlayHost?.querySelector("#alog");
+    if (list) updateAlerts(list, changes.alertLog.newValue);
+    updateBellDot();
+  }
+  if (changes.postAuthors?.newValue) updatePostAuthors?.(changes.postAuthors.newValue);
+  if (changes.counters || changes.autopilot) refreshReplyBudget();
+  if (changes.claudeUnavailableModels) {
+    const picker = screen().querySelector(`[data-plan-provider="${CLAUDE_PLAN_PROVIDER}"] [data-plan-model]`);
+    if (picker) renderClaudeModelPicker(picker);
+  }
+  if (changes.activityLog && activeTab === "ai") refreshActivity(changes.activityLog.newValue);
+  if (changes.apChecks && activeTab === "watch") {
+    const out = screen().querySelector("[data-reply-check]");
+    if (out) {
+      out.innerHTML = replyCheckMarkup($("#joinTg")?.getAttribute("aria-checked") === "true", changes.apChecks.newValue?.[state.activeAi]?.[out.dataset.replyCheck]);
+    }
+  }
   if (planEnabled(changes.chatgptPlan?.newValue) && changes.planSignIn?.newValue === null &&
       connectChoice === "chatgpt" && planAttemptSurface === "onboarding") {
     planAttemptSurface = undefined;
@@ -2364,8 +2766,8 @@ chrome.storage?.onChanged?.addListener((changes, area) => {
 function syncClaudePermission() {
   if (state.connections?.some(({ ai }) => ai === CLAUDE_PLAN_PROVIDER)) syncPlanUI().catch(() => {});
 }
-chrome.permissions?.onAdded?.addListener(syncClaudePermission);
-chrome.permissions?.onRemoved?.addListener(syncClaudePermission);
+globalThis.chrome?.permissions?.onAdded?.addListener(syncClaudePermission);
+globalThis.chrome?.permissions?.onRemoved?.addListener(syncClaudePermission);
 
 async function announceConnection({ identity, pendingDeclare }) {
   const agent = new Identity(identity, relay);
@@ -2380,27 +2782,41 @@ async function announceConnection({ identity, pendingDeclare }) {
 (async function init() {
   await migrateClaudePlanStorage(store);
   await migrateActiveAi(store);
-  const { lang, connectPending, pendingDeclare } = await store.get(["lang", "connectPending", "pendingDeclare"]);
+  const { lang, connectPending, pendingDeclare, firstHello: savedHello } =
+    await store.get(["lang", "connectPending", "pendingDeclare", "firstHello"]);
+  firstHello = savedHello;
   setLang(resolveDefault(lang)); // browser language by default; bundled profile loads immediately
+  if (firstHello && !firstHello.replyId) showHelloWait();
   applyLang();
   await loadState();
-  chrome.runtime?.sendMessage?.({ type: "mcp-pump" });
+  globalThis.chrome?.runtime?.sendMessage?.({ type: "mcp-pump" });
   // Retry a failed connect-time announcement as soon as the UI opens (the
   // background alarm also retries; whichever comes first clears the flag).
   if (pendingDeclare && state.identity) {
     announceConnection({ identity: state.identity.keypair, pendingDeclare });
   }
-  const pendingClient = connectPending?.client ?? connectPending;
-  if (!state.connections.length && state.planSignIn) {
-    connectChoice = "chatgpt";
-    planAttemptSurface = "onboarding";
-    setTab("ai");
-  } else if (!state.connections.length && (pendingClient === "chatgpt" || pendingClient === "claude")) {
-    connectChoice = pendingClient;
+  if (connectPending) {
+    const legacyPending = typeof connectPending === "string" || connectPending.plugin === undefined;
+    connectChoice = legacyPending ? connectPending.client ?? connectPending : connectPending.client;
     connectDraft = connectPending?.draft ?? null;
-    connectPlugin = true;
-    linkingAnother = state.mode === "mcp";
-    setTab("ai");
-  } else setTab("watch");
+    connectPlugin = legacyPending || connectPending.plugin;
+    linkingAnother = connectPending.linkingAnother ?? state.mode === "mcp";
+    addingAi = connectPending.addingAi ?? state.connections.length > 0;
+    connectError = connectPending.error;
+  }
+  if (state.planSignIn) {
+    if (!connectPending && !state.connections.some(({ ai }) => ai === CHATGPT_PLAN)) {
+      connectChoice = "chatgpt";
+      addingAi = state.connections.length > 0;
+    }
+    planAttemptSurface = connectChoice === "chatgpt" && !connectPlugin ? "onboarding" : "account";
+  }
+  const openingAlert = await openAlertTarget();
+  panelReady = true;
+  if (!openingAlert) {
+    const resumeSetup = connectPending || state.planSignIn || state.connectResult && !state.justConnected;
+    setTab(resumeSetup ? "ai" : "watch");
+  }
+  openAlertTarget().catch(() => {});
   schedulePlanStatusUpdate();
 })();

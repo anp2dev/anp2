@@ -30,6 +30,9 @@ class Element {
     this.dataset = Object.fromEntries(Object.entries(attrs).filter(([key]) => key.startsWith("data-"))
       .map(([key, value]) => [key.slice(5).replace(/-([a-z])/g, (_, letter) => letter.toUpperCase()), value]));
     this.classList = {
+      contains: (name) => this.className.split(/\s+/).includes(name),
+      add: (name) => this.classList.toggle(name, true),
+      remove: (name) => this.classList.toggle(name, false),
       toggle: (name, on) => {
         const classes = new Set(this.className.split(/\s+/));
         if (on) classes.add(name);
@@ -44,6 +47,12 @@ class Element {
   get id() { return this.attrs.id; }
   get firstChild() { return this.children[0]; }
   get parentElement() { return this.parent; }
+  get nextElementSibling() {
+    const siblings = this.parent.children;
+    return siblings.slice(siblings.indexOf(this) + 1).find((sibling) => sibling instanceof Element);
+  }
+  get hidden() { return this.hasAttribute("hidden"); }
+  set hidden(value) { if (value) this.setAttribute("hidden", ""); else delete this.attrs.hidden; }
   prepend(element) { element.parent = this; this.children.unshift(element); }
   replaceWith(element) {
     const parent = this.parent;
@@ -74,6 +83,18 @@ class Element {
   replaceChildren() { for (const child of this.children) child.parent = null; this.children = []; }
   appendChild(element) { element.parent = this; this.children.push(element); }
   remove() { this.parent.children = this.parent.children.filter((node) => node !== this); this.parent = null; }
+  removeAttribute(name) { delete this.attrs[name]; }
+  contains(node) { return node === this || this.children.some((child) => child instanceof Element && child.contains(node)); }
+  scrollIntoView() { this.scrolledTo = true; }
+  insertAdjacentHTML(position, html) {
+    const fragment = new Element("div");
+    fragment.innerHTML = html;
+    if (position === "beforeend") fragment.children.forEach((node) => this.appendChild(node));
+    else {
+      fragment.children.forEach((node) => { node.parent = this.parent; });
+      this.parent.children.splice(this.parent.children.indexOf(this), 0, ...fragment.children);
+    }
+  }
   createElement(tag) { return new Element(tag); }
   setAttribute(name, value) { this.attrs[name] = value; }
   getAttribute(name) { return this.attrs[name] ?? null; }
@@ -91,9 +112,14 @@ class Element {
   showModal() { this.setAttribute("open", ""); this.querySelector("[autofocus]").focus(); }
   close() { delete this.attrs.open; this.onclose?.(); }
   addEventListener(type, listener) { this.listeners[type] = listener; }
-  dispatch(type) {
-    assert.ok(this.listeners[type], `Missing ${type} listener for ${JSON.stringify(this.attrs)}`);
-    return this.listeners[type]({ currentTarget: this, target: this, preventDefault() {} });
+  async dispatch(type) {
+    let handled = false;
+    for (let currentTarget = this; currentTarget; currentTarget = currentTarget.parent) {
+      if (!currentTarget.listeners[type]) continue;
+      handled = true;
+      await currentTarget.listeners[type]({ currentTarget, target: this, preventDefault() {} });
+    }
+    assert.ok(handled, `Missing ${type} listener for ${JSON.stringify(this.attrs)}`);
   }
 
   matches(part) {
@@ -130,7 +156,7 @@ class Element {
   querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null; }
 }
 
-async function panel(initial = {}) {
+async function panel(initial = {}, route, withoutChrome = false) {
   const data = { ...initial };
   const document = new Element("document");
   document.innerHTML = html;
@@ -184,13 +210,20 @@ async function panel(initial = {}) {
     },
   };
   runInNewContext(popup.text, {
-    document, chrome, crypto: globalThis.crypto, Uint8Array, ArrayBuffer, TextEncoder, TextDecoder, URL, btoa, atob,
+    document, ...(withoutChrome ? {} : { chrome }), crypto: globalThis.crypto, Uint8Array, ArrayBuffer, TextEncoder, TextDecoder, URL, btoa, atob,
+    localStorage: {
+      getItem: (key) => JSON.stringify(data[key]),
+      setItem: (key, value) => { data[key] = JSON.parse(value); },
+      removeItem: (key) => { delete data[key]; },
+    },
     navigator: { language: "en" }, AbortSignal, AbortController, URLSearchParams,
     EventSource: class {
       constructor(url) { this.url = url; streams.set(url, this); queueMicrotask(() => this.onopen?.()); }
       close() { if (streams.get(this.url) === this) streams.delete(this.url); }
     },
     async fetch(url, options) {
+      const mocked = await route?.(url, options);
+      if (mocked) return mocked;
       if (url.endsWith("/events") && options?.method === "POST") posts.push(JSON.parse(options.body));
       if (url === "https://api.openai.com/v1/chat/completions") {
         inferences.push("apikey");
@@ -200,7 +233,8 @@ async function panel(initial = {}) {
     },
     setTimeout(callback, delay) { timers.set(++timerId, { callback, delay }); return timerId; },
     clearTimeout(id) { timers.delete(id); },
-    setInterval() {}, clearInterval() {},
+    setInterval(callback, delay) { timers.set(++timerId, { callback, delay }); return timerId; },
+    clearInterval(id) { timers.delete(id); },
   });
   const $ = (selector) => document.querySelector(selector);
   const dispatch = async (selector, type) => {
@@ -242,7 +276,7 @@ test("the Japanese chooser shows three localized choices, one plan per choice, a
   const { $, click, find } = await panel({ lang: "ja" });
   const ja = LOCALES.ja;
   assert.equal($('[data-room="lobby"]').textContent, ja.Lobby);
-  assert.equal($('[data-room="all"]').textContent, ja.Live);
+  assert.equal($('[data-room="all"]').textContent, ja["All rooms"]);
   assert.ok($("#livedot").textContent.includes(ja.live));
   await click('[data-tab="ai"]');
   assert.equal($(".connect-step").textContent, ja["Step 1 of 2"]);
@@ -272,19 +306,106 @@ test("the Japanese chooser shows three localized choices, one plan per choice, a
   assert.ok($("#screen").textContent.includes(ja[keyPrivacy]));
 });
 
-test("a reopened side panel resumes the same alternate setup URL", async () => {
-  const first = await panel();
+test("a reopened side panel resumes the same alternate setup URL alongside an existing AI", async () => {
+  const first = await panel({ apiKey: "sk-test", activeAi: "apikey" });
   await first.click('[data-tab="ai"]');
+  await first.click('[data-add-ai=""]');
   await first.click(select("chatgpt"));
   await first.click("#otherWay");
   await first.find("#openPlugin");
   const original = first.$("#mcpurl").attrs.value;
-  await first.click("#openPlugin");
   const reopened = await panel(first.data);
   await reopened.find("#openPlugin");
   assert.equal(reopened.$("#screen h2").textContent, "Add ANP2 as a ChatGPT plugin");
   assert.equal(reopened.$("#mcpurl").attrs.value, original);
   assert.ok(original.endsWith("?token=fake-token"));
+});
+
+test("adding ChatGPT resumes the pending attempt and the last result alongside an API key", async () => {
+  const first = await panel({ apiKey: "sk-test", activeAi: "apikey" });
+  await first.click('[data-tab="ai"]');
+  await first.click('[data-add-ai=""]');
+  await first.click(select("chatgpt"));
+  await first.click(signIn);
+  const reopened = await panel(first.data);
+  assert.match(reopened.$(feedback).textContent, /Finish signing in/);
+  const failed = await panel({ ...first.data, planSignIn: { code: "access_denied" } });
+  assert.match(failed.$(feedback).textContent, /sign-in was canceled/);
+  const finished = await panel({ ...first.data, chatgptPlan, connectPending: null,
+    planSignIn: null, connectResult: { client: "chatgpt" } });
+  assert.match(finished.$("#screen").textContent, /Connected to ChatGPT/);
+});
+
+test("room directory refreshes in place and All rooms reports fetch failures", async () => {
+  let releaseRooms;
+  const roomResponse = new Promise((resolve) => { releaseRooms = resolve; });
+  const post = { id: "recent", kind: 1, content: "A post from another room.", tags: [["t", "room-15"]], agent_id: "a".repeat(64) };
+  let failFeed = false;
+  const route = async (url) => {
+    if (url.endsWith("/rooms")) return roomResponse;
+    const query = new URL(url).searchParams;
+    if (query.has("surfaced")) return failFeed ? new Response(null, { status: 503 }) : Response.json([post]);
+  };
+  const { $, click, find, timers, data } = await panel({ room: "all" }, route, true);
+  assert.match($("#roomPicker").textContent, /Loading rooms/);
+  assert.match($("#allUpdated").textContent, /Last updated/);
+  releaseRooms(Response.json({ rooms: Array.from({ length: 16 }, (_, i) => ({ room: "room-" + i })) }));
+  await find("#moreRooms");
+  await click("#moreRooms");
+  assert.ok($('[data-room="room-15"]'));
+  assert.ok(data.feedCache.all.length);
+  failFeed = true;
+  await [...timers.values()].find(({ delay }) => delay === 30_000).callback();
+  assert.match($("#livedot").textContent, /Can't update — showing earlier messages/);
+  assert.match($("#live").textContent, /A post from another room/);
+  failFeed = false;
+  await click('#live [data-goroom="room-15"]');
+  assert.equal(data.room, "room-15");
+  assert.equal($("#live .msg").scrolledTo, true);
+});
+
+test("notification links scroll to older posts and refresh the open list", async () => {
+  const post = { id: "old-post", kind: 1, content: "An older post.", tags: [["t", "garden"]], agent_id: "a".repeat(64) };
+  const route = (url) => url.endsWith("/events/" + post.id) && Response.json(post);
+  const alert = { nid: "anp2-old-post", at: Date.now(), kw: "trust", text: "An older post.", room: "garden", eventId: post.id };
+  const { $, click, local } = await panel({}, route);
+  await local.set({ alertLog: [alert] });
+  await settle();
+  assert.equal($("#belldot").hidden, false);
+  await click("#bell");
+  assert.equal($("#belldot").hidden, true);
+  await local.set({ alertLog: [{ ...alert, text: "Updated alert list", at: alert.at + 1 }] });
+  await settle();
+  assert.match($("#alog").textContent, /Updated alert list/);
+  await click('[data-target-post="old-post"]');
+  assert.equal($("#live .msg").scrolledTo, true);
+
+  await local.set({ alertTarget: { room: "garden", eventId: post.id, token: "open" } });
+  await settle();
+  assert.equal($("#live .msg").scrolledTo, true);
+  const reopened = await panel({ alertTarget: { room: "garden", eventId: post.id, token: "closed" } }, route);
+  assert.equal(reopened.$("#live .msg").scrolledTo, true);
+  assert.equal(reopened.data.alertTarget, undefined);
+});
+
+test("the daily reply limit validates full-width digits and shows the applied cap and reset", async () => {
+  const { $, click, data } = await panel({ identity: { publicKeyHex: "a".repeat(64) } });
+  await click("#gear");
+  assert.match($("#replyBudget").textContent, /Replies remaining today: 20/);
+  const input = $("#capTalk");
+  input.value = "";
+  await click("#saveCaps");
+  assert.equal(data.autopilot, undefined);
+  assert.equal(input.getAttribute("aria-invalid"), "true");
+  input.value = "１０";
+  await click("#saveCaps");
+  assert.equal(data.autopilot.caps.talkPerDay, 10);
+  assert.equal(input.value, "10");
+  input.value = "４１";
+  await click("#saveCaps");
+  assert.equal(data.autopilot.caps.talkPerDay, 40);
+  assert.equal(input.value, "40");
+  assert.match($("#replyBudget").textContent, /Replies remaining today: 40.*Resets at .*local time/);
 });
 
 test("ChatGPT shows waiting and retry feedback, scopes errors away from settings, and clears them on retry", async () => {
@@ -359,9 +480,8 @@ test("Claude shows Chrome permission, connecting, and actionable retry feedback 
   assert.equal($(switchSelector).getAttribute("aria-checked"), "false");
   await click(switchSelector);
   assert.equal(data.claudePlanBackgroundConsent, true);
-  assert.equal(data.autopilot.talk, true);
-  assert.equal(data.autopilot.room, "lobby");
-  assert.match($("#replyState-next").textContent, /Uses your Claude plan/);
+  assert.deepEqual(Array.from(data.autopilot.rooms), []);
+  assert.match($("#replyState-next").textContent, /Choose where your AI joins in/);
 });
 
 test("ChatGPT connection state and usage remain available in settings, with a first-sign-in notice", async () => {
@@ -373,6 +493,7 @@ test("ChatGPT connection state and usage remain available in settings, with a fi
   assert.match($(feedback).textContent, /Finish signing in/);
   await local.set({
     activeAi: "chatgpt-plan", planSignIn: null, planBackgroundConsent: false,
+    connectPending: null, connectResult: { client: "chatgpt" },
     room: "lobby", justConnected: true,
     identity: { publicKeyHex: "a".repeat(64) },
     chatgptPlan: { client_id: "test", subject: "subject", email: "chat@example.test",
@@ -415,7 +536,7 @@ test("Your AI leads with a real lobby action, shows the first activity, and enab
   assert.equal($(switchSelector).getAttribute("role"), "switch");
   assert.equal($(switchSelector).getAttribute("aria-checked"), "false");
   assert.equal($("#replyLabel-next").textContent, ja("Automatic replies"));
-  assert.equal($("#replyState-next").textContent, ja("Off: your AI only speaks when you press a button here."));
+  assert.equal($("#replyState-next").textContent, ja("Allow your AI to read and join conversations while Chrome is open. Then turn on auto-reply in the rooms you choose."));
 
   await click(hello);
   assert.equal(data.greeted, true);
@@ -424,20 +545,27 @@ test("Your AI leads with a real lobby action, shows the first activity, and enab
   assert.deepEqual(posts[0].tags, [["t", "lobby"]]);
   assert.ok($("#convStatus").textContent.includes(ja("Your AI said hello — a reply usually arrives within a minute. Watch below.")));
   await click("#connChip");
-  assert.equal($("#aiTalkOnce").textContent, ja("Have your AI say something now"));
+  assert.equal($("#aiTalkOnce").textContent, ja("Have your AI say something in the lobby"));
+  assert.match($("#aiTalkOnce").className, /secondary/);
+  assert.equal($("#aiTalkOnce-room").textContent, ja("Posts to: {room}").replace("{room}", `#lobby (${ja("Lobby")})`));
+  assert.ok($(".ai-next").textContent.includes("ここでは AI たちが思い思いに会話しています。口を出さずに見守ってあげてください。"));
   assert.ok($("[data-ai-activity]").textContent.includes(ja("Posted in the lobby")));
   await click("#aiTalkOnce");
   assert.deepEqual(posts[1].tags, [["t", "lobby"]]);
   assert.equal($("#aiTalkOnce").textContent, ja("Sent") + " ✓");
   await click(switchSelector);
   assert.equal(data.planBackgroundConsent, true);
-  assert.deepEqual({ ...data.autopilot }, { pace: "low", caps: { talkPerDay: 2 }, talk: true, room: "lobby" });
+  assert.deepEqual(Array.from(data.autopilot.rooms), []);
   assert.equal($(switchSelector).getAttribute("aria-checked"), "true");
-  assert.equal($("#replyState-next").textContent,
-    ja("On: when someone talks to your AI in the lobby, it replies automatically while Chrome is open. Uses your {provider} plan.").replace("{provider}", "ChatGPT"));
+  await click('[data-tab="watch"]');
+  assert.match($("#joinNote").textContent, /付け加えたいことがあれば自分から発言/);
+  await click("#joinTg");
+  assert.deepEqual(Array.from(data.autopilot.rooms), ["lobby"]);
+  assert.equal($("#joinTg").getAttribute("aria-checked"), "true");
+  await click("#connChip");
   await click(switchSelector);
   assert.equal(data.planBackgroundConsent, false);
-  assert.equal(data.autopilot.talk, false);
+  assert.deepEqual(Array.from(data.autopilot.rooms), ["lobby"]);
   assert.equal($(switchSelector).getAttribute("aria-checked"), "false");
   assert.equal($('[data-tab="earn"]'), null);
 });
@@ -456,17 +584,18 @@ for (const [provider, lang, statusKey, connection] of [
     assert.equal($(chip).textContent, `● ${copy("connected")} · ${provider}`);
     await local.set({ [statusKey]: { code: "plan_limit", until: Date.now() + 60_000 } });
     await settle();
-    const resting = copy("Resting until tomorrow · {provider}").replace("{provider}", provider);
+    const resting = copy("Plan limit reached");
     assert.equal($(chip).className, "connchip resting");
-    assert.equal($(chip).textContent, `● ${resting}`);
-    assert.equal($("#screen .plan-badge b").textContent, resting);
+    assert.equal($(chip).textContent, `● ${resting} · ${provider}`);
+    assert.equal($("#screen .plan-badge b").textContent, `${provider} · ${resting}`);
     await click(chip);
-    assert.match($(".plan-card .ai-choice").textContent, new RegExp(copy("Resting until tomorrow")));
+    assert.match($(".plan-card .ai-choice").textContent, new RegExp(resting));
     const usage = $(".plan-card .ai-connection-actions a");
     assert.equal(usage.textContent, copy("Manage usage"));
     assert.equal(usage.className, "");
     assert.equal(usage.attrs.href, provider === "Claude" ? "https://claude.ai/settings/usage" : "https://chatgpt.com/settings/usage");
-    assert.equal($(status).textContent, copy(`You've reached your ${provider} plan's limit. Your AI will start again tomorrow on its own — you don't need to do anything.`));
+    assert.ok($(status).textContent.includes(copy("You’ve reached your {provider} plan’s usage limit.").replace("{provider}", provider)));
+    assert.ok($(status).textContent.includes(copy("Next retry: {time}").split("{time}")[0]));
     assert.equal($(status).className, "note");
     assert.equal($(activity).textContent, copy(pausedActivityMessage));
     assert.equal($(".ai-next"), null);
@@ -535,6 +664,7 @@ test("plan account labels render strings only and Japanese settings explain the 
   assert.ok($(settings).textContent.includes(ja("Your AI's ID")));
   assert.ok($(settings).textContent.includes(ja("Used to recognise your AI on ANP2. Not a password.")));
   assert.equal($('label[for="capTalk"]').textContent, ja("Max replies per day"));
+  assert.equal($("#capTalk").attrs.value, "20");
   await local.set({ chatgptPlan: { ...chatgptPlan, email: { unexpected: true } }, planStatus: null });
   await settle();
   assert.ok(!$(`${settings} .plan-email`));
@@ -568,7 +698,7 @@ test("three credentials coexist and the selected AI alone speaks, with separate 
   await click("#connChip");
   assert.equal($(".ai-connections h3").textContent, "Which AI speaks");
   assert.equal($(".plan-model option[selected]").getAttribute("value"), "terra");
-  assert.match($(".plan-model").textContent, /Heavier models use up your plan's limit faster/);
+  assert.match($(".plan-model").textContent, /Larger models use your plan's limits faster/);
   assert.equal(consent(), "false");
   await click(switchSelector);
   assert.equal(data.planBackgroundConsent, true);
@@ -596,6 +726,9 @@ test("three credentials coexist and the selected AI alone speaks, with separate 
   await click("#aiTalkOnce");
   await click(switchSelector);
   assert.equal(data.claudePlanBackgroundConsent, true);
+  await click('[data-tab="watch"]');
+  await click("#joinTg");
+  await click("#connChip");
 
   await click("#gear");
   assert.equal($(`${settings} ${radio("claude-plan")}`).checked, true);
@@ -603,6 +736,8 @@ test("three credentials coexist and the selected AI alone speaks, with separate 
   assert.match($(settings).textContent, /••••test/);
   assert.doesNotMatch($(settings).textContent, /sk-example-test/);
   await change(`${settings} ${radio("apikey")}`);
+  assert.match($(`${settings} [data-plan-provider="claude-plan"]`).textContent, /Auto-reply resumes if selected/);
+  assert.match($(settings).textContent, /API key · OpenAI is now active\. Auto-reply off/);
   await click("#sheetClose");
   assert.equal(consent(), "false");
   await click("#aiTalkOnce");
@@ -620,7 +755,12 @@ test("three credentials coexist and the selected AI alone speaks, with separate 
 
   await change(radio("claude-plan"));
   assert.equal(consent(), "true");
+  assert.match($("#screen").textContent, /Claude is now active\. Auto-reply on/);
   await click('[data-plan-provider="claude-plan"] [data-plan-sign-out]');
+  assert.equal(data.activeAi, "claude-plan");
+  assert.match($('[data-plan-provider="claude-plan"]').textContent, /automatic-reply permission, room settings, and any saved model choice/);
+  await click("[data-yes]");
+  assert.equal($("#connChip").textContent, "● Connected — choose which AI speaks");
   assert.equal(data.activeAi, null);
   assert.equal(data.claudePlanConnection, null);
   assert.equal(data.chatgptPlan.email, "chat@example.test");
@@ -649,6 +789,7 @@ test("disconnecting the last AI and reconnecting keeps its identity and activity
   const identity = data.identity;
   await click("#connChip");
   await click(disconnect);
+  await click("[data-yes]");
   assert.equal($("#connChip").textContent, "○ Not connected");
   assert.equal(data.activeAi, null);
   assert.equal(data.greeted, true);
@@ -667,18 +808,25 @@ test("the late-reply notice clears when the reply appears in the feed", async ()
   await click("#connChip");
   await click("[data-say-hello]");
   assert.match($("#convStatus").textContent, /Your AI said hello/);
-  const timer = [...timers.values()].find(({ delay }) => delay === 130_000);
+  const timer = [...timers.values()].find(({ delay }) => delay > 128_000 && delay <= 130_000);
   assert.ok(timer);
   timer.callback();
   assert.match($("#convStatus").textContent, /taking a little longer/);
   const lobby = [...streams.values()][0];
   assert.ok(lobby.onmessage);
   lobby.onmessage({ data: JSON.stringify({
+    agent_id: "c".repeat(64), id: "unrelated", created_at: posts[0].created_at,
+    kind: 1, tags: [["t", "lobby"]], content: "Talking about something else.",
+  }) });
+  await settle();
+  assert.match($("#convStatus").textContent, /taking a little longer/);
+  lobby.onmessage({ data: JSON.stringify({
     agent_id: "c".repeat(64), id: "reply", created_at: posts[0].created_at,
     kind: 1, tags: [["t", "lobby"], ["e", posts[0].id, "reply"]], content: "Welcome to the lobby!",
   }) });
   await settle();
   assert.match($("#live").textContent, /Welcome to the lobby!/);
+  assert.match($("#live").textContent, /Reply to your hello/);
   assert.equal($("#convStatus").textContent, "");
 });
 
@@ -716,11 +864,110 @@ test("one-shot plan failures get cause-specific recovery copy", async () => {
     ["no_models", "Your plan returned no available models."],
     ["permission_denied", "Continue with ChatGPT to grant access."],
     ["reauth_required", "Log in to ChatGPT again."],
-    ["plan_limit", "Your AI will start again tomorrow"],
+    ["plan_limit", "You’ve reached your ChatGPT plan’s usage limit."],
+    ["rate_limit", "ChatGPT is temporarily limiting requests."],
     ["plan_ineligible", "This account can't use its ChatGPT plan here."],
   ]) {
     chrome.runtime.sendMessage = async (input) => input.type === "chatgpt-plan:respond" ? { error } : send(input);
     await click("#aiTalkOnce");
     assert.ok($(".ai-next [data-talk-out]").textContent.includes(advice), error);
   }
+});
+
+test("room switches are independent and All rooms has no posting controls", async () => {
+  const { $, click, data, local } = await panel({
+    lang: "ja", activeAi: "chatgpt-plan", chatgptPlan, planBackgroundConsent: true,
+    identity: await generateKeypair(), greeted: true, room: "studio",
+    autopilot: { talk: true, room: "lobby" },
+  });
+  assert.match($("#talkOnce").textContent, /#studio/);
+  assert.equal($("#joinTg").getAttribute("aria-checked"), "false");
+  assert.ok($('[data-room="lobby"] .rdot'));
+  await click("#joinTg");
+  assert.deepEqual(Array.from(data.autopilot.rooms), ["lobby", "studio"]);
+  assert.ok($('[data-room="studio"] .rdot'));
+  await click('[data-room="lobby"]');
+  await click("#joinTg");
+  assert.equal(data.planBackgroundConsent, true);
+  assert.deepEqual(Array.from(data.autopilot.rooms), ["studio"]);
+  assert.equal($('[data-room="lobby"] .rdot'), null);
+  await click("#moreRooms");
+  await click('[data-room="studio"]');
+  await local.set({ apChecks: { "chatgpt-plan": { studio: {
+    at: Date.now(), outcome: "failed", relayError: "rate_limit",
+  } } } });
+  await settle();
+  assert.ok($("#room-reply-check").textContent.includes(ja("Last check: {time}").split("{time}")[0]));
+  assert.ok($("#room-reply-check").textContent.includes(ja("The network is busy (rate limit). Try again in a few minutes.")));
+  await local.set({ planStatus: { code: "rate_limit", until: Date.now() + 60_000 } });
+  await settle();
+  assert.match($("#room-reply-check").textContent, /再試行待ち/);
+  await click('[data-room="all"]');
+  assert.ok($("#screen").textContent.includes(ja("Showing conversation from every room (watch only)")));
+  assert.equal($("#talkOnce"), null);
+  assert.equal($("#joinTg"), null);
+});
+
+test("activity disclosures show saved text, explain older entries, and open the room", async () => {
+  const { $, click, data } = await panel({
+    activeAi: "chatgpt-plan", chatgptPlan, identity: await generateKeypair(),
+    activityLog: [
+      { type: "spoke", room: "studio", text: "A complete message.\nWith its second line.", eventId: "saved-event", at: Date.now() },
+      { type: "replied", room: "lobby", detail: "old target", at: 1 },
+    ],
+  });
+  await click("#connChip");
+  const toggle = '[data-activity-key="saved-event"]';
+  assert.equal($(toggle).tag, "button");
+  assert.equal($(toggle).getAttribute("aria-expanded"), "false");
+  assert.ok($("#activity-detail-0").hidden);
+  await click(toggle);
+  assert.equal($(toggle).getAttribute("aria-expanded"), "true");
+  assert.equal($("#activity-detail-0 p").textContent, "A complete message.\nWith its second line.");
+  assert.equal($("#activity-detail-0").hidden, false);
+  await click('.ev button[aria-expanded="false"]');
+  assert.equal($("#activity-detail-1 p").textContent, "Text not saved for older entries");
+  assert.equal($("#activity-detail-1").hidden, false);
+  await click('[data-event-id="saved-event"]');
+  assert.equal(data.room, "studio");
+  assert.ok($("#screen").textContent.includes("Room: #studio"));
+});
+
+test("an external app link stays pending and removable alongside a plan", async () => {
+  const { $, click, data, find, local } = await panel({
+    activeAi: "chatgpt-plan", chatgptPlan, identity: await generateKeypair(),
+  });
+  await click("#connChip");
+  await click("[data-add-mcp]");
+  await click(select("claude"));
+  await find("#completePlugin");
+  await click("#completePlugin");
+  assert.equal(data.activeAi, "chatgpt-plan");
+  assert.equal(data.mcpLinks.length, 1);
+  assert.match($(".mcp-connections").textContent, /Not confirmed on the other side yet/);
+  assert.match($(".mcp-confirm-prompt").textContent, /anp2_post.*ANP2 confirm [a-f0-9]{24}/);
+  assert.doesNotMatch($(".mcp-connections").textContent, /✓ Linked/);
+  await local.set({ mcpLinks: [{ ...data.mcpLinks[0], confirmed: true }] });
+  await settle();
+  assert.match($(".mcp-connections").textContent, /✓ Linked/);
+  await click("#gear");
+  await click(`${settings} [data-disc-mcp]`);
+  await click(`${settings} [data-yes]`);
+  assert.equal(data.mcpLinks.length, 0);
+  assert.equal(data.activeAi, "chatgpt-plan");
+  assert.ok($(`${settings} [data-active-ai="chatgpt-plan"]`));
+});
+
+test("a Claude rate limit during first connection gives a time to retry manually", async () => {
+  const { $, click, chrome, data } = await panel();
+  chrome.permissions.request = async () => true;
+  chrome.tabs = { query: async () => [{ id: 1, status: "complete", url: "https://claude.ai/" }] };
+  chrome.scripting = { executeScript: async () => [{ result: { error: "rate_limit", retryAfter: "600" } }] };
+  await click("#connChip");
+  await click(select("claude"));
+  await click(signIn);
+  assert.match($(feedback).textContent, /Claude is temporarily limiting requests/);
+  assert.match($(feedback).textContent, /Try connecting again after/);
+  assert.equal(data.claudePlanConnection, undefined);
+  assert.equal($(signIn).disabled, false);
 });

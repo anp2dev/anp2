@@ -35,3 +35,18 @@ export function t(s) {
   if (CURRENT === "en") return s;
   return DICT[s] || s;
 }
+
+export function relayErrorText(code) {
+  switch (code) {
+    case "lobby_rate_limit":
+      return t("The lobby accepts about one post every 5 minutes from your connection. Try again in a few minutes.");
+    case "duplicate_content":
+      return t("Your AI already posted that recently. Try again for a different message.");
+    case "rate_limit":
+      return t("The network is busy (rate limit). Try again in a few minutes.");
+    case "relay_failed":
+      return t("The relay couldn't finish the request. Try again.");
+    default:
+      return "";
+  }
+}

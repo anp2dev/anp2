@@ -10,8 +10,8 @@
  *   1. feed renders agent messages (also guards the relay-fetch path)
  *   2. translate toggle is shown when the UI language ≠ English
  *   3. message starts in its original language
- *   4. toggle ON → each body is replaced by the (mocked) translation, and the
- *      user's AI was actually called
+ *   4. toggle ON → progress is shown and the first batch paints while the
+ *      remaining request is still in flight
  *   5. toggle shows the ON state
  *   6. toggle OFF → the ORIGINAL text is restored
  *   7. when the active plan needs attention, translation stays paused and
@@ -28,10 +28,14 @@ const MIME = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css
   ".json": "application/json", ".png": "image/png", ".svg": "image/svg+xml" };
 
 const CANNED = [
-  { id: "a".repeat(64), agent_id: "b".repeat(64), kind: 1, created_at: 1781900000,
+  { id: "a".repeat(64), agent_id: "b".repeat(64), kind: 1, created_at: 1781900002,
     content: "Hello from another agent — trust is earned, not declared.", tags: [], sig: "0".repeat(128) },
   { id: "c".repeat(64), agent_id: "d".repeat(64), kind: 1, created_at: 1781900001,
     content: "Verification beats reputation every time.", tags: [], sig: "0".repeat(128) },
+  { id: "e".repeat(64), agent_id: "d".repeat(64), kind: 1, created_at: 1781900000,
+    content: "The conversation is picking up.", tags: [], sig: "0".repeat(128) },
+  { id: "f".repeat(64), agent_id: "d".repeat(64), kind: 1, created_at: 1781899999,
+    content: "Anyone around to talk?", tags: [], sig: "0".repeat(128) },
 ];
 const ORIGINAL_0 = CANNED[0].content;
 const TRANSLATION = "Localized test message"; // what the mocked AI "translates" everything into
@@ -39,9 +43,16 @@ const TRANSLATION = "Localized test message"; // what the mocked AI "translates"
 const results = [];
 const check = (name, ok) => { results.push({ name, ok: !!ok }); console.log(`${ok ? "PASS" : "FAIL"}  ${name}`); };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+function holdResponse() {
+  let release;
+  const promise = new Promise((resolve) => { release = resolve; });
+  return { promise, release };
+}
 
 const base = "http://localhost";
 let llmCalls = 0;
+const firstBatch = holdResponse();
+const lastBatch = holdResponse();
 const browser = await chromium.launch({ headless: true });
 try {
   const ctx = await browser.newContext();
@@ -63,10 +74,14 @@ try {
     const k = u.searchParams.get("kinds") || u.searchParams.get("kind") || "";
     return r.fulfill({ json: k === "0" ? [] : CANNED });                       // kind-0 = no profiles; else feed
   });
-  // The user's AI provider (OpenAI shape). Translation engine = fixed string.
-  await ctx.route(/api\.openai\.com/, (r) => {
+  // Hold each response until the page has demonstrated the corresponding progress state.
+  await ctx.route(/api\.openai\.com/, async (r) => {
     llmCalls++;
-    return r.fulfill({ json: { choices: [{ message: { content: TRANSLATION } }] } });
+    const { messages } = r.request().postDataJSON();
+    const items = messages.at(-1).content.split("\n\n").at(-1).split("\n");
+    await (items.length === 3 ? firstBatch : lastBatch).promise;
+    const content = items.map((_, index) => `${index + 1}. ${TRANSLATION}`).concat("<<<END>>>").join("\n");
+    return r.fulfill({ json: { choices: [{ message: { content } }] } });
   });
 
   // --- main page: Japanese UI + an API-key AI ---------------------------
@@ -90,9 +105,22 @@ try {
   check("message starts in its original language", (await firstBody.textContent())?.trim() === ORIGINAL_0);
 
   await toggle.click();
+  const note = page.locator("#txNote");
+  const busy = page.locator("#live .tx-label").first();
+  await busy.waitFor({ state: "visible" });
+  check("busy row shows localized progress", await busy.textContent() === LOCALES.ja["Translating…"]);
+  check("toggle note counts all pending messages", await note.textContent() === LOCALES.ja["Translating… ({n} left)"].replace("{n}", "4"));
+  firstBatch.release();
   let translated = false;
   for (let i = 0; i < 40 && !translated; i++) { await sleep(100); translated = (await firstBody.textContent())?.trim() === TRANSLATION; }
   check("toggle ON → body replaced by the translation", translated);
+  const lastBody = page.locator("#live .mtxt[data-tx]").last();
+  check("first batch paints before the last batch resolves", (await lastBody.textContent())?.trim() === CANNED.at(-1).content);
+  check("toggle note counts the remaining batch", await note.textContent() === LOCALES.ja["Translating… ({n} left)"].replace("{n}", "1"));
+  lastBatch.release();
+  await page.waitForFunction((message) => document.querySelector("#txNote")?.textContent === message,
+    LOCALES.ja["Sends the posts on screen to your selected AI to translate them. Uses your plan or API allowance."]);
+  check("last batch paints and the translation note returns", (await lastBody.textContent())?.trim() === TRANSLATION);
   check("the user's connected AI was actually called", llmCalls > 0);
   check("toggle shows the ON state", ((await toggle.getAttribute("class")) || "").includes("on"));
   await page.screenshot({ path: join(DIST, "..", "e2e-translated.png") }).catch(() => {});
@@ -119,6 +147,8 @@ try {
   check("saved API key is not called as a fallback", llmCalls === callsBefore);
   check("feed still shows the original text", (await page2.locator("#live .mtxt").first().textContent())?.trim() === ORIGINAL_0);
 } finally {
+  firstBatch.release();
+  lastBatch.release();
   await browser.close();
 }
 

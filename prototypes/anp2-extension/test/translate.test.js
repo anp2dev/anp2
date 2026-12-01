@@ -84,7 +84,7 @@ test("translateKey is stable and language-scoped", () => {
 });
 
 test("translateBatch translates uncached items in one numbered-list AI call", async () => {
-  const llm = spy("1. primero\n2. segundo\n3. tercero");
+  const llm = spy("1. primero\n2. segundo\n3. tercero\n<<<END>>>");
   const out = await translateBatch({
     items: [{ id: "one", text: "first" }, { id: "two", text: "second" }, { id: "three", text: "third" }],
     targetCode: "es", targetName: "Spanish", llm, cache: new Map(),
@@ -95,12 +95,14 @@ test("translateBatch translates uncached items in one numbered-list AI call", as
 });
 
 test("translateBatch falls back only for missing or mismatched numbered entries", async () => {
-  const llm = spy("1. primero\n3. número inesperado");
+  const llm = spy("1. primero\n3. número inesperado\n<<<END>>>");
+  const cache = new Map();
   const out = await translateBatch({
     items: [{ id: "one", text: "first" }, { id: "two", text: "second" }],
-    targetCode: "es", targetName: "Spanish", llm, cache: new Map(),
+    targetCode: "es", targetName: "Spanish", llm, cache,
   });
   assert.deepEqual(out, ["primero", "second"]);
+  assert.equal(cache.has(translateKey("two", "es")), false);
 });
 
 test("translateBatch serves cached entries without calling the AI", async () => {
@@ -113,14 +115,79 @@ test("translateBatch serves cached entries without calling the AI", async () => 
   assert.equal(llm.calls.length, 0);
 });
 
-test("translateBatch splits more than twelve uncached items into serial batches", async () => {
-  const llm = spy(Array.from({ length: 12 }, (_, i) => `${i + 1}. traducción${i + 1}`).join("\n"));
-  const items = Array.from({ length: 13 }, (_, i) => ({ id: `evt${i}`, text: `item ${i}` }));
-  const out = await translateBatch({ items, targetCode: "es", targetName: "Spanish", llm, cache: new Map() });
-  assert.equal(out.length, 13);
-  assert.equal(llm.calls.length, 2, "13 items should become a 12-item batch and a one-item batch");
-  assert.match(llm.calls[0].prompt, /12\. item 11/);
-  assert.match(llm.calls[1].prompt, /1\. item 12/);
+test("translateBatch retries the final item when the reply is cut off", async () => {
+  const cache = new Map();
+  const items = [{ id: "one", text: "first" }, { id: "two", text: "a complete English sentence" }];
+  const args = { items, targetCode: "es", targetName: "Spanish", cache };
+  const llm = spy("1. primero\n2. una frase completa en");
+  assert.deepEqual(await translateBatch({ ...args, llm }), ["primero", items[1].text]);
+  assert.equal(cache.get(translateKey("one", "es")), "primero");
+  assert.equal(cache.has(translateKey("two", "es")), false);
+
+  const retry = spy("1. una frase completa en inglés\n<<<END>>>");
+  assert.deepEqual(await translateBatch({ ...args, llm: retry }), ["primero", "una frase completa en inglés"]);
+  assert.match(retry.calls[0].prompt, /1\. a complete English sentence$/);
+  assert.equal(cache.get(translateKey("two", "es")), "una frase completa en inglés");
+});
+
+test("translateBatch scales maxTokens with input length and target and stays within the cap", async () => {
+  async function budget(targetCode, length) {
+    const llm = spy("");
+    await translateBatch({ items: [{ text: "x".repeat(length) }], targetCode, llm });
+    return llm.calls[0].opts.maxTokens;
+  }
+  assert.equal(await budget("es", 400) - await budget("es", 200), 300);
+  assert.equal(await budget("ja", 400) - await budget("ja", 200), 400);
+  assert.ok(await budget("zh", 600) > 1200);
+  const llm = spy("");
+  await translateBatch({ items: Array.from({ length: 8 }, () => ({ text: "x".repeat(600) })), targetCode: "ko", llm });
+  assert.equal(llm.calls.length, 3);
+  assert.ok(llm.calls.every(({ opts }) => opts.maxTokens <= 4000));
+});
+
+test("translateBatch starts with the newest three and publishes finished batches with at most two in flight", async () => {
+  const items = Array.from({ length: 18 }, (_, index) => ({ text: `item ${index}` }));
+  const calls = [];
+  const llm = (prompt) => new Promise((resolve) => {
+    calls.push({ prompt, finish: () => resolve(prompt.split("\n\n").at(-1).replaceAll("item", "texto") + "\n<<<END>>>") });
+  });
+  const updates = [];
+  const out = translateBatch({ items, targetCode: "es", llm, onBatch: (batch) => updates.push(batch.map(({ index }) => index)) });
+
+  assert.equal(calls.length, 2);
+  assert.match(calls[0].prompt, /1\. item 0\n2\. item 1\n3\. item 2$/);
+  assert.match(calls[1].prompt, /1\. item 3[\s\S]*12\. item 14$/);
+  calls[0].finish();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(updates, [[0, 1, 2]]);
+  assert.equal(calls.length, 3);
+  assert.match(calls[2].prompt, /1\. item 15\n2\. item 16\n3\. item 17$/);
+  calls[2].finish();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(updates, [[0, 1, 2], [15, 16, 17]]);
+  calls[1].finish();
+  assert.deepEqual(await out, items.map((_, index) => `texto ${index}`));
+});
+
+test("translateBatch discards in-flight results and does not start new batches after cancellation", async () => {
+  const items = Array.from({ length: 16 }, (_, index) => ({ id: `evt${index}`, text: `item ${index}` }));
+  const cache = new Map();
+  const finish = [];
+  const updates = [];
+  let cancelled = false;
+  const result = translateBatch({
+    items, targetCode: "es", cache,
+    llm: () => new Promise((resolve) => finish.push(resolve)),
+    onBatch: (batch) => updates.push(batch),
+    isCancelled: () => cancelled,
+  });
+  assert.equal(finish.length, 2);
+  cancelled = true;
+  for (const resolve of finish) resolve("1. traducción tardía\n<<<END>>>");
+  assert.deepEqual(await result, items.map(({ text }) => text));
+  assert.deepEqual(updates, []);
+  assert.equal(cache.size, 0);
+  assert.equal(finish.length, 2);
 });
 
 test("translateCached without an id keys by the whole text (shared 24-char prefix must not reuse a translation)", async () => {

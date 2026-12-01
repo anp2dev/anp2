@@ -49,6 +49,13 @@ export function aiConsent(saved, ai = selectedAi(saved)) {
     saved.activeAi === undefined && selectedAi(saved) === API_KEY && saved.autopilot?.talk === true);
 }
 
+export function replyRooms(saved, ai = selectedAi(saved)) {
+  if (!ai) return [];
+  const ap = saved.autopilot;
+  if (ai !== selectedAi(saved)) return ap?.roomsByAi?.[ai] ?? [];
+  return Array.isArray(ap?.rooms) ? ap.rooms : ap?.talk ? [ap.room || "lobby"] : [];
+}
+
 function legacyAiSettings(saved, activeAi = selectedAi(saved)) {
   const provider = apiProvider(saved);
   return {
@@ -61,16 +68,28 @@ function legacyAiSettings(saved, activeAi = selectedAi(saved)) {
 export function migrateActiveAi(store) {
   return withAiSettings(async () => {
     const saved = await store.get(AI_KEYS);
-    if (saved.activeAi !== undefined) return;
     const activeAi = selectedAi(saved);
-    if (activeAi) await store.set(legacyAiSettings(saved, activeAi));
+    const updates = saved.activeAi === undefined && activeAi ? legacyAiSettings(saved, activeAi) : {};
+    if (saved.autopilot && !Array.isArray(saved.autopilot.rooms)) {
+      const { room, talk, ...ap } = saved.autopilot;
+      const roomsByAi = { ...ap.roomsByAi };
+      for (const ai of connectedAis(saved)) {
+        if (ai !== activeAi && room && aiConsent(saved, ai) && !roomsByAi[ai]) roomsByAi[ai] = [room];
+      }
+      updates.autopilot = { ...ap, rooms: talk ? [room || "lobby"] : [], roomsByAi };
+    }
+    if (Object.keys(updates).length) await store.set(updates);
   });
 }
 
 function selectionSettings(saved, activeAi) {
+  const previous = selectedAi(saved);
+  const { room, talk, ...ap } = saved.autopilot || {};
+  const roomsByAi = { ...ap.roomsByAi };
+  if (previous) roomsByAi[previous] = replyRooms(saved, previous);
   return {
     activeAi,
-    autopilot: { ...saved.autopilot, talk: aiConsent(saved, activeAi), earn: false },
+    autopilot: { ...ap, rooms: replyRooms(saved, activeAi), roomsByAi, earn: false },
   };
 }
 
@@ -115,21 +134,39 @@ export function selectAi(store, ai) {
 export async function forgetAi(store, ai, extra = {}) {
   const saved = await store.get(AI_KEYS);
   const { record, status, consent } = AI_CONNECTIONS[ai];
+  const active = selectedAi(saved) === ai;
+  const selection = active ? selectionSettings(saved, null) : {};
+  const autopilot = { ...(selection.autopilot ?? saved.autopilot) };
+  const roomsByAi = { ...autopilot.roomsByAi };
+  delete roomsByAi[ai];
+  const { apChecks = {} } = await store.get(["apChecks"]);
+  delete apChecks[ai];
   await store.set({
     [record]: null, [status]: null, [consent]: false,
-    ...(selectedAi(saved) === ai && { ...selectionSettings(saved, null), translate: false, justConnected: false }),
+    ...(active && { ...selection, translate: false, justConnected: false }),
+    autopilot: { ...autopilot, roomsByAi }, apChecks,
     ...extra,
   });
 }
 
-export function setAiConsent(store, ai, enabled, room, check = () => {}) {
+export function setAiConsent(store, ai, enabled, check = () => {}) {
   return withAiSettings(async () => {
     const saved = await store.get(AI_KEYS);
     if (selectedAi(saved) !== ai || !connectedAis(saved).includes(ai)) return;
     if (enabled) await check(saved);
+    if (enabled !== aiConsent(saved, ai)) await store.set({ [AI_CONNECTIONS[ai].consent]: enabled, ...(enabled && { apLastRunAt: 0 }) });
+  });
+}
+
+export function setReplyRoom(store, ai, room, enabled) {
+  return withAiSettings(async () => {
+    const saved = await store.get(AI_KEYS);
+    if (selectedAi(saved) !== ai || !connectedAis(saved).includes(ai) || (enabled && !aiConsent(saved, ai))) return;
+    const { talk, room: legacyRoom, ...ap } = saved.autopilot || {};
+    const rooms = replyRooms(saved, ai);
     await store.set({
-      [AI_CONNECTIONS[ai].consent]: enabled,
-      autopilot: { ...saved.autopilot, talk: enabled, ...(room && { room }) },
+      autopilot: { ...ap, rooms: enabled ? [...new Set([...rooms, room])] : rooms.filter((entry) => entry !== room) },
+      ...(enabled && { apLastRunAt: 0 }),
     });
   });
 }

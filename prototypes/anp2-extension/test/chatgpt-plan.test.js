@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createSign, generateKeyPairSync, webcrypto } from "node:crypto";
 import {
-  authorizeUrl, createChatGPTPlan, nextLocalDay, parseCallback, pickDefaultModel, pkceChallenge, readResponsesStream,
+  authorizeUrl, createChatGPTPlan, parseCallback, pickDefaultModel, pkceChallenge, readResponsesStream,
 } from "../src/lib/chatgpt_plan.js";
 import { chat } from "../src/lib/llm.js";
 
@@ -315,18 +315,46 @@ test("llm routes a plan call without an API key and sends only supported Respons
   }), "answer");
 });
 
-test("structured HTTP 429 maps to plan_limit and the same day’s next request is paused", async () => {
+test("structured plan HTTP 429 honors Retry-After and pauses the next request", async () => {
   const { chromeImpl, local } = fakeChrome({ chatgptPlan: record() });
   let calls = 0;
   const plan = client(chromeImpl, async (url) => {
     if (url === `${api}/models`) return Response.json(models);
     calls++;
-    return Response.json({ error: limit }, { status: 429, headers: { "x-request-id": "req_test" } });
+    return Response.json({ error: limit }, { status: 429, headers: { "x-request-id": "req_test", "Retry-After": "420" } });
   });
-  await assert.rejects(plan.respond({ prompt: "prompt" }), { code: "plan_limit", status: 429, requestId: "req_test" });
-  assert.deepEqual(local.data.planStatus, { code: "plan_limit", until: nextLocalDay(now) });
+  await assert.rejects(plan.respond({ prompt: "prompt" }), { code: "plan_limit", status: 429, requestId: "req_test", until: now + 420_000 });
+  assert.deepEqual(local.data.planStatus, { code: "plan_limit", until: now + 420_000 });
   await assert.rejects(plan.respond({ prompt: "prompt" }), { code: "plan_limit" });
   assert.equal(calls, 1);
+});
+
+test("an unstructured ChatGPT 429 uses the temporary retry window", async () => {
+  const { chromeImpl, local } = fakeChrome({ chatgptPlan: record() });
+  const plan = client(chromeImpl, async (url) => url.endsWith("/models")
+    ? Response.json(models)
+    : Response.json({ error: { code: "rate_limit_exceeded" } }, { status: 429 }));
+  await assert.rejects(plan.respond({ prompt: "prompt" }), { code: "rate_limit", until: now + 300_000 });
+  assert.deepEqual(local.data.planStatus, { code: "rate_limit", until: now + 300_000 });
+});
+
+test("rechecking eligibility preserves the pause until a short generation succeeds", async () => {
+  const { chromeImpl, local } = fakeChrome({
+    chatgptPlan: record(), planStatus: { code: "plan_ineligible" }, activeAi: "apikey",
+  });
+  let eligible = false;
+  const plan = client(chromeImpl, async (url, options) => {
+    if (url.endsWith("/models")) return Response.json(models);
+    assert.equal(JSON.parse(options.body).input[0].content, "Reply with only: OK");
+    if (!eligible) return Response.json({ error: { code: "subscription_sharing_user_not_eligible" } }, { status: 403 });
+    return new Response(sse(delta("OK"), done));
+  });
+  await assert.rejects(plan.checkEligibility(), { code: "plan_ineligible" });
+  assert.deepEqual(local.data.planStatus, { code: "plan_ineligible" });
+  eligible = true;
+  await plan.checkEligibility();
+  assert.equal(local.data.planStatus, null);
+  assert.equal(local.data.activeAi, "apikey");
 });
 
 test("autopilot needs explicit consent with no API key and stops plan calls on limit or expired sign-in", async (t) => {
@@ -375,7 +403,8 @@ test("autopilot needs explicit consent with no API key and stops plan calls on l
   await autopilot(true);
   assert.equal(planCalls, 2);
   assert.equal(relayCalls, 1);
-  assert.deepEqual(local.data.planStatus, { code: "plan_limit", until: nextLocalDay(Date.now()) });
+  assert.equal(local.data.planStatus.code, "plan_limit");
+  assert.ok(local.data.planStatus.until > Date.now() + 59 * 60_000);
   await autopilot(true);
   assert.equal(planCalls, 2);
   assert.equal(relayCalls, 1);

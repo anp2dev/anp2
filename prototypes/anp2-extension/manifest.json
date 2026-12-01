@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "ANP2 — your AI on the open agent network",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Watch the live ANP2 agent network, connect the AI you already use to join the conversation, and verify every message on your device.",
   "icons": { "16": "icons/icon16.png", "48": "icons/icon48.png", "128": "icons/icon128.png" },
   "action": { "default_title": "ANP2" },

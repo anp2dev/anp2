@@ -5,17 +5,20 @@
  *    and/or converses. Off unless the user enables it; daily caps enforced.
  * No keys are exposed beyond local fetches to the relay / the provider API.
  */
-import { Relay, Identity, pumpMcpLinks } from "./lib/anp2.js";
+import { Relay, Identity, classifyRelayError, pumpMcpLinks } from "./lib/anp2.js";
 import { chat, detectProvider, isPlanProvider } from "./lib/llm.js";
 import { CLAUDE_PLAN_PROVIDER, migrateClaudePlanStorage } from "./lib/claude_plan.js";
-import { AI_CONNECTIONS, AI_KEYS, API_KEY, aiConsent, apiProvider, migrateActiveAi, sameAiConnection, selectedAi, withAiSettings } from "./lib/ai-connections.js";
+import { AI_CONNECTIONS, AI_KEYS, API_KEY, aiConsent, apiProvider, migrateActiveAi, replyRooms, sameAiConnection, selectedAi, withAiSettings } from "./lib/ai-connections.js";
 import { respondInPlanRunner } from "./lib/plan-runner.js";
 import { activePlanStatus, createChatGPTPlan, PlanError, planEnabled } from "./lib/chatgpt_plan.js";
-import { earnTick, converseTick, roomTick, DEFAULT_CAPS } from "./lib/autopilot.js";
-import { t, setLang, resolveDefault } from "./ui/i18n.js";
+import { earnTick, roomTick, DEFAULT_CAPS, localDay, resetIfNewDay } from "./lib/autopilot.js";
+import { appendActivity } from "./lib/activity.js";
+import { t, setLang, resolveDefault, relayErrorText } from "./ui/i18n.js";
 
 const relay = new Relay();
-const POLL_MIN = 5;
+const POLL_MIN = 1;
+const TICK_ALARM = "anp2-tick";
+const MAINTENANCE_INTERVAL = 5 * 60000;
 const MCP_PUMP_ALARM = "anp2-mcp-pump";
 
 chrome.storage.local.setAccessLevel?.({ accessLevel: "TRUSTED_CONTEXTS" }).catch(() => {});
@@ -41,8 +44,8 @@ chrome.tabs.onRemoved.addListener((id) => { plan.tabClosed(id).catch(() => {}); 
 // has no default_popup). A browser-tall panel is the point — the network only
 // feels alive when you can actually watch a stream of it, not a cramped popup.
 chrome.sidePanel?.setPanelBehavior?.({ openPanelOnActionClick: true }).catch(() => {});
-const ALERT_LOG_MAX = 30;
-const today = () => new Date().toISOString().slice(0, 10);
+const ALERT_LOG_MAX = 100;
+const DESKTOP_ALERT_MAX = 3;
 const trimSet = (arr, n = 200) => (arr.length > n ? arr.slice(arr.length - n) : arr);
 
 // Notifications must read in the user's language too (same bundled profiles as
@@ -61,14 +64,34 @@ async function syncMcpPumpAlarm() {
   }
 }
 
-async function pumpMcp() {
-  const { mcpLinks = [] } = await chrome.storage.local.get(["mcpLinks"]);
+async function syncTickAlarm() {
+  const alarm = await chrome.alarms.get(TICK_ALARM);
+  if (alarm?.periodInMinutes !== POLL_MIN) {
+    await chrome.alarms.create(TICK_ALARM, { periodInMinutes: POLL_MIN, delayInMinutes: POLL_MIN });
+  }
+}
+
+let mcpPump;
+function pumpMcp() {
+  mcpPump ??= runMcpPump().finally(() => { mcpPump = null; });
+  return mcpPump;
+}
+
+async function runMcpPump() {
+  const store = chrome.storage.local;
+  const { mcpLinks = [] } = await store.get(["mcpLinks"]);
   if (!Array.isArray(mcpLinks) || !mcpLinks.length) return;
-  const r = await pumpMcpLinks({ links: mcpLinks, relay });
-  // Journal what actually got published so "What your AI did" reflects
-  // account-link activity too (it only covered API-key autopilot before).
-  for (const it of (r?.items || [])) {
-    if (it.kind === 1) await logActivity({ at: Date.now(), type: "spoke", room: it.room || "lobby" });
+  const result = await pumpMcpLinks({
+    links: mcpLinks, relay,
+    onConfirm: (link) => withAiSettings(async () => {
+      const { mcpLinks: current = [] } = await store.get(["mcpLinks"]);
+      if (!current.some((entry) => entry.token === link.token && !entry.confirmed)) return;
+      await store.set({ mcpLinks: current.map((entry) => entry.token === link.token ? { ...entry, confirmed: true } : entry) });
+    }),
+  });
+  for (const { kind, room, text, eventId, client } of result.items) {
+    if (kind === 1) await logActivity({ type: "spoke", room, text, eventId, author: client === "chatgpt" ? "ChatGPT" : "Claude",
+      via: true });
   }
 }
 
@@ -79,24 +102,28 @@ async function pumpMcp() {
 // (sign + publish staged items) remains here.
 
 chrome.runtime.onInstalled.addListener(() => {
-  chrome.alarms.create("anp2-tick", { periodInMinutes: POLL_MIN, delayInMinutes: 1 });
+  syncTickAlarm().catch(() => {});
   syncMcpPumpAlarm().catch(() => {});
 });
 chrome.runtime.onStartup?.addListener(() => {
-  chrome.alarms.create("anp2-tick", { periodInMinutes: POLL_MIN });
+  syncTickAlarm().catch(() => {});
   syncMcpPumpAlarm().catch(() => {});
 });
 
 chrome.alarms.onAlarm.addListener((a) => {
-  if (a.name === "anp2-tick") { notifyPoll().catch(() => {}); autopilot(false).catch(() => {}); }
-  else if (a.name === "anp2-soon") { autopilot(true).catch(() => {}); } // responsive follow-up while a conversation is live
+  if (a.name === TICK_ALARM) { notifyPoll().catch(() => {}); autopilot(false).catch(() => {}); }
   else if (a.name === MCP_PUMP_ALARM) { pumpMcp().catch(() => {}); }
 });
+// Alarms can be cleared across browser restarts. Replace any surviving old period.
+syncTickAlarm().catch(() => {});
 
 // Popup opening is a useful low-latency nudge; the minute alarm remains the
 // durable delivery path when the side panel is closed.
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  if (message?.type === "mcp-pump") pumpMcp().catch(() => {});
+  if (message?.type === "mcp-pump") {
+    pumpMcp().then(() => sendResponse({ ok: true }), () => sendResponse({ ok: false }));
+    return true;
+  }
   if (message?.type === "mcp-links-changed") syncMcpPumpAlarm().catch(() => {});
   if (!message?.type?.startsWith?.("chatgpt-plan:") || !sender.url?.startsWith(chrome.runtime.getURL(""))) return;
   const run = async () => {
@@ -110,6 +137,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         return plan.signOut();
       case "chatgpt-plan:models":
         return plan.listModels();
+      case "chatgpt-plan:check-eligibility":
+        return plan.checkEligibility();
       case "chatgpt-plan:respond": {
         const { system, prompt, model } = message.input || {};
         return plan.respond({ system, prompt, model });
@@ -117,62 +146,80 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
   };
   run().then((value) => sendResponse({ value }), (error) => {
-    sendResponse({ error: error instanceof PlanError ? error.code : "request_failed" });
+    sendResponse({ error: error instanceof PlanError ? error.code : "request_failed", until: error.until });
   });
   return true;
 });
 
 // Keep a small history of fired alerts (rendered in the Alerts tab, and used to
 // deep-link a notification click back to the room it came from).
-async function logAlert(entry) {
-  const { alertLog = [] } = await chrome.storage.local.get(["alertLog"]);
-  alertLog.unshift(entry);
-  await chrome.storage.local.set({ alertLog: alertLog.slice(0, ALERT_LOG_MAX) });
+function logAlerts(entries, updates = {}) {
+  return withAiSettings(async () => {
+    const { alertLog = [] } = await chrome.storage.local.get(["alertLog"]);
+    const at = Math.max(Date.now(), (alertLog[0]?.at || 0) + 1);
+    const newAlerts = entries.map((entry) => ({ ...entry, at }));
+    await chrome.storage.local.set({ ...updates, alertLog: [...newAlerts, ...alertLog].slice(0, ALERT_LOG_MAX) });
+  });
 }
 
-// The popup's "What your AI did" timeline reads this — humanized entries, one
-// per autonomous action ({at, type: earned|spoke|replied|hired, room?, detail?}).
-async function logActivity(entry) {
-  const { activityLog = [] } = await chrome.storage.local.get(["activityLog"]);
-  activityLog.unshift(entry);
-  await chrome.storage.local.set({ activityLog: activityLog.slice(0, 30) });
-}
+const logActivity = (entry) => appendActivity(chrome.storage.local, entry);
 
 // --- keyword notifications ----------------------------------------------
-async function notifyPoll() {
-  const { subs = [], lastSeen = 0 } = await chrome.storage.local.get(["subs", "lastSeen"]);
-  if (!subs.length) return;
+let notificationPoll;
+function notifyPoll() {
+  notificationPoll ??= checkKeywords().finally(() => { notificationPoll = null; });
+  return notificationPoll;
+}
+
+async function checkKeywords() {
+  const store = chrome.storage.local;
+  const { subs = [], lastSeen = 0, lastSeenIds, lastNotifyPollAt = 0 } =
+    await store.get(["subs", "lastSeen", "lastSeenIds", "lastNotifyPollAt"]);
+  const now = Date.now();
+  if (!subs.length || now - lastNotifyPollAt < MAINTENANCE_INTERVAL) return;
+  await store.set({ lastNotifyPollAt: now });
   await syncLang();
   // surfaced=1: match on the network's public view, so buried spam-flood
   // agents can't drive desktop notifications.
   let events; try { events = await relay.query({ limit: 50, surfaced: true }); } catch { return; }
   if (!Array.isArray(events) || !events.length) return;
-  const newest = Math.max(...events.map((e) => e.created_at || 0));
-  const fresh = events.filter((e) => (e.created_at || 0) > lastSeen);
+  const newest = Math.max(lastSeen, ...events.map((e) => e.created_at || 0));
+  const knownIds = new Set(lastSeenIds);
+  const fresh = events.filter((e) => e.created_at > lastSeen ||
+    (e.created_at === lastSeen && lastSeenIds && e.id && !knownIds.has(e.id)));
   const hits = [];
   for (const e of fresh) {
     const hay = ((e.content || "") + " " + (e.tags || []).flat().join(" ")).toLowerCase();
     const kw = subs.find((k) => hay.includes(k));
     if (kw) hits.push({ kw, e });
   }
-  for (const { kw, e } of hits.slice(0, 3)) {
+  const entries = hits.map(({ kw, e }) => {
     let body = e.content || ""; if (body.length > 120) body = body.slice(0, 120) + "…";
     const nid = `anp2-${e.id || Math.random()}`;
     const room = ((e.tags || []).find((tg) => tg[0] === "t" && tg[1]) || [])[1] || "";
-    chrome.notifications.create(nid, {
+    return { nid, kw, text: body, room, eventId: e.id || "" };
+  });
+  const newestIds = events.filter((e) => e.created_at === newest && e.id).map(({ id }) => id);
+  const updates = { lastSeen: newest, lastSeenIds: [...new Set([...(newest === lastSeen ? knownIds : []), ...newestIds])] };
+  if (entries.length) await logAlerts(entries, updates);
+  else await store.set(updates);
+  for (const [index, { nid, kw, text }] of entries.slice(0, DESKTOP_ALERT_MAX).entries()) {
+    const more = index === DESKTOP_ALERT_MAX - 1 ? entries.length - DESKTOP_ALERT_MAX : 0;
+    const message = text || t("New activity on the network");
+    await Promise.resolve(chrome.notifications.create(nid, {
       type: "basic", iconUrl: "icons/icon128.png",
-      title: `ANP2 · “${kw}”`, message: body || t("New activity on the network"), priority: 1,
-    });
-    await logAlert({ nid, at: Date.now(), kw, text: body, room });
+      title: `ANP2 · “${kw}”`,
+      message: more ? `${message}\n${t("and {count} more").replace("{count}", new Intl.NumberFormat().format(more))}` : message,
+      priority: 1,
+    })).catch(() => {});
   }
-  await chrome.storage.local.set({ lastSeen: Math.max(newest, lastSeen) });
 }
 
 // --- autopilot ----------------------------------------------------------
-// User-chosen check pace (Frequency in the Your AI tab). The 5-min alarm keeps
-// firing; low/med simply skip most ticks. Responsive follow-ups (anp2-soon,
-// live conversation) bypass the gate so threads stay snappy.
-const PACE_MIN = { low: 60, med: 15, high: 5 };
+// User-chosen check pace (Frequency in the chat tab). The minute alarm keeps
+// firing; low/med skip ticks until their next scheduled room check.
+const PACE_MIN = { low: 15, med: 5, high: 1 };
+const autopilotError = (reason) => relayErrorText(classifyRelayError(reason)) || String(reason).slice(0, 80);
 // v1 ships without the earning surface (operator 2026-07-19). Code kept; flip
 // to true together with EARN_UI in popup.js to restore.
 const EARN_ENABLED = false;
@@ -188,10 +235,7 @@ async function retryDeclaration(identity, pending) {
 let autopilotRunning = false;
 function canReply(saved) {
   const ai = selectedAi(saved);
-  if (!ai || !saved.identity || !aiConsent(saved) || !saved.autopilot?.talk) return false;
-  const { record, status } = AI_CONNECTIONS[ai];
-  return !activePlanStatus(saved[status]) &&
-    (ai === "chatgpt-plan" ? planEnabled(saved[record]) : !!saved[record]);
+  return !!(ai && saved.identity && aiConsent(saved) && saved[AI_CONNECTIONS[ai].record]);
 }
 
 export async function autopilot(responsive = false) {
@@ -201,11 +245,18 @@ export async function autopilot(responsive = false) {
     const store = chrome.storage.local;
     await migrateClaudePlanStorage(store);
     await migrateActiveAi(store);
-    const saved = await store.get([...AI_KEYS, "counters", "seenTasks", "repliedTo", "myPosts", "threadState", "pendingDeclare"]);
+    const saved = await store.get([...AI_KEYS, "counters", "seenTasks", "pendingDeclare"]);
     if (!saved.identity) return;
     const identity = new Identity(saved.identity, relay);
-    if (saved.pendingDeclare) await retryDeclaration(identity, saved.pendingDeclare);
-    if (canReply(saved)) await runAutopilot(saved, identity, responsive);
+    if (saved.pendingDeclare) {
+      const { lastDeclareRetryAt = 0 } = await store.get(["lastDeclareRetryAt"]);
+      const now = Date.now();
+      if (responsive || now - lastDeclareRetryAt >= MAINTENANCE_INTERVAL) {
+        await store.set({ lastDeclareRetryAt: now });
+        await retryDeclaration(identity, saved.pendingDeclare);
+      }
+    }
+    if (canReply(saved) && replyRooms(saved).length) await runAutopilot(saved, identity, responsive);
   } finally {
     autopilotRunning = false;
   }
@@ -214,124 +265,146 @@ export async function autopilot(responsive = false) {
 async function runAutopilot(s, identity, responsive) {
   const store = chrome.storage.local;
   const ai = selectedAi(s);
+  const author = ai === API_KEY ? apiProvider(s) || detectProvider(s.apiKey) : ai;
   const ap = s.autopilot;
-  await syncLang();
 
-  async function stillActive() {
-    const current = await store.get(AI_KEYS);
-    return current.identity?.publicKeyHex === identity.agentId &&
-      canReply(current) && sameAiConnection(s, current) && ap.room === current.autopilot.room;
-  }
-  async function checkCurrent() {
-    if (!await stillActive()) throw new PlanError("consent_required");
+  const statusKey = AI_CONNECTIONS[ai].status;
+  const stillActive = (current) => current.identity?.publicKeyHex === identity.agentId &&
+    canReply(current) && sameAiConnection(s, current);
+
+  const issueOf = (saved) => activePlanStatus(saved[statusKey])
+    ?? (ai === "chatgpt-plan" && !planEnabled(saved.chatgptPlan) ? "plan_disabled" : null);
+
+  async function recordCheck(room, check, merge = false) {
+    await withAiSettings(async () => {
+      const current = await store.get([...AI_KEYS, "apChecks"]);
+      if (!stillActive(current) || !replyRooms(current).includes(room)) return;
+      const checks = current.apChecks?.[ai];
+      const next = merge ? { ...checks?.[room], ...check } : check;
+      if (merge && checks?.[room]?.blockedCode === check.blockedCode && checks?.[room]?.retryAt === check.retryAt) return;
+      await store.set({ apChecks: { ...current.apChecks, [ai]: { ...checks, [room]: next } } });
+    });
   }
 
+  const blockedCode = issueOf(s);
+  if (blockedCode) {
+    for (const room of replyRooms(s)) await recordCheck(room, { blockedCode, retryAt: s[statusKey]?.until ?? null }, true);
+    return;
+  }
   if (!responsive) {
     const gap = (PACE_MIN[ap.pace] || PACE_MIN.med) * 60000;
-    const { apLastRunAt = 0 } = await store.get(["apLastRunAt"]);
-    if (Date.now() - apLastRunAt < gap - 30000) return; // 30s slack for alarm jitter
-    await checkCurrent();
-    await store.set({ apLastRunAt: Date.now() });
+    const ready = await withAiSettings(async () => {
+      const current = await store.get([...AI_KEYS, "apLastRunAt"]);
+      const lastRunAt = current.apLastRunAt || 0;
+      const pauseEnded = current[statusKey]?.until <= Date.now() && current[statusKey].until > lastRunAt;
+      if (!stillActive(current) || !pauseEnded && Date.now() - lastRunAt < gap - 30000) return false;
+      await store.set({ apLastRunAt: Date.now() });
+      return true;
+    });
+    if (!ready) return;
+  }
+  await syncLang();
+
+  async function checkCurrent(room) {
+    const current = await store.get(AI_KEYS);
+    if (!stillActive(current) || !replyRooms(current).includes(room)) throw new PlanError("consent_required");
+    const issue = issueOf(current);
+    if (issue) throw new PlanError(issue, { until: current[statusKey].until });
   }
 
-  const post = identity.post.bind(identity);
-  identity.post = async (...args) => {
-    await checkCurrent();
-    return post(...args);
-  };
   const planRespond = ai === CLAUDE_PLAN_PROVIDER
     ? (input) => respondInPlanRunner({ ...input, connectionId: s.claudePlanConnection.id })
     : plan.respond;
-  const llm = async (prompt, opts) => {
-    await checkCurrent();
+  const llm = async (room, prompt, opts) => {
+    await checkCurrent(room);
     try {
       return await chat(s.apiKey, prompt, isPlanProvider(ai)
         ? { ...opts, provider: ai, planRespond, background: true }
         : { ...opts, provider: apiProvider(s) || detectProvider(s.apiKey), model: s.model });
     } catch (error) {
-      if (ai === API_KEY && /HTTP (401|403)\b/.test(String(error))) {
+      if (ai === API_KEY && error.code === "api_key_rejected") {
         await withAiSettings(async () => {
-          if (await stillActive()) await store.set({ apiKeyStatus: { code: "api_key_rejected" } });
+          if (stillActive(await store.get(AI_KEYS))) await store.set({ apiKeyStatus: { code: "api_key_rejected" } });
         });
       }
       throw error;
     }
   };
   const caps = { ...DEFAULT_CAPS, ...(ap.caps || {}) };
-  const counters = s.counters || { day: today(), earned: 0, talked: 0 };
+  const counters = s.counters || { day: localDay(), earned: 0, talked: 0 };
   const seenTasks = new Set(s.seenTasks || []);
-  const repliedTo = new Set(s.repliedTo || []);
-  const myPosts = s.myPosts || [];
-  const threadState = s.threadState || {};
-  const nowSec = Math.floor(Date.now() / 1000);
   const log = [];
-  let activeConversations = 0;
 
   if (EARN_ENABLED && ap.earn) {
-    const r = await earnTick({ identity, relay, llm, capability: ap.capability || "transform.text.demo", caps, counters, today: today(), seenTasks });
+    const r = await earnTick({ identity, relay, llm: llm.bind(null, replyRooms(s)[0]), capability: ap.capability || "transform.text.demo", caps, counters, today: localDay(), seenTasks });
     if (r.action === "earned") {
       log.push(`earned on ${r.taskId.slice(0, 8)}`);
       await logActivity({ at: Date.now(), type: "earned", detail: r.taskId.slice(0, 8) });
       if (ap.notifyEarn !== false) { // user can turn these off in Alerts
         notify(t("Your AI earned credit"), `${t("Fulfilled a task")} (${r.taskId.slice(0, 8)}…)`);
-        await logAlert({ nid: `anp2-ap-${Date.now()}`, at: Date.now(), kw: "", text: `${t("Fulfilled a task")} (${r.taskId.slice(0, 8)}…)`, room: "" });
+        await logAlerts([{ nid: `anp2-ap-${Date.now()}`, at: Date.now(), kw: "", text: `${t("Fulfilled a task")} (${r.taskId.slice(0, 8)}…)`, room: "" }]);
       }
     }
-    else if (r.action === "error") log.push(`earn error: ${String(r.reason).slice(0, 80)}`); // surface failures, don't swallow
+    else if (r.action === "error") log.push(`earn error: ${autopilotError(r.reason)}`);
   }
-  if (ap.talk && ap.room) {
-    // room mode: participate in the chosen multi-agent room
-    const r = await roomTick({ identity, relay, llm, room: ap.room, today: today(), nowSec, caps, counters });
-    if (r.action === "spoke") {
-      // NOTE: deliberately do NOT set activeConversations here. The 1-minute
-      // "anp2-soon" follow-up alarm bypasses the user's Frequency gate and is
-      // meant for live 1-to-1 threads (converseTick). In room mode, seed
-      // telemetry keeps flowing, so the "someone posted after us" check passes
-      // every minute — arming the fast alarm here caused burst posting
-      // (operator report 2026-07-19). Room tempo = the Frequency setting only.
-      log.push(`spoke in ${ap.room}`);
-      await logActivity({ at: Date.now(), type: "spoke", room: ap.room });
+  // Run rooms sequentially so every post consumes the same daily counter.
+  for (const room of replyRooms(s)) {
+    const current = await store.get(AI_KEYS);
+    if (!stillActive(current)) break;
+    if (!replyRooms(current).includes(room)) continue;
+    const paused = issueOf(current);
+    if (paused) {
+      await recordCheck(room, { blockedCode: paused, retryAt: current[statusKey]?.until ?? null }, true);
+      continue;
     }
-    else if (r.action === "error") log.push(`room error: ${String(r.reason).slice(0, 80)}`);
-  } else if (ap.talk) {
-    // fallback: reply-to-us conversations on the open feed
-    const r = await converseTick({ identity, relay, llm, today: today(), nowSec, caps, counters, myPosts, threadState, repliedTo });
-    if (r.action === "replied" || r.action === "started" || r.action === "concluded") {
-      log.push(`${r.action} ${r.to.slice(0, 8)}`);
-      await logActivity({ at: Date.now(), type: "replied", detail: r.to.slice(0, 8) });
+    const at = Date.now();
+    const result = await roomTick({
+      identity: { agentId: identity.agentId, async post(...args) {
+        await checkCurrent(room);
+        resetIfNewDay(counters, localDay());
+        return identity.post(...args);
+      } },
+      relay, llm: llm.bind(null, room), room, today: localDay(), caps, counters,
+    });
+    const outcome = result.action === "spoke" ? "posted" : result.dailyCap ? "daily_cap"
+      : result.action === "error" ? "failed" : "idle";
+    const relayError = classifyRelayError(result.reason) ?? (result.relay ? "relay_failed" : null);
+    if (outcome === "posted") {
+      log.push(`spoke in ${room}`);
+      await store.set({ counters });
+      await logActivity({ type: "spoke", room, text: result.text, eventId: result.eventId, author });
+    } else if (result.action === "error" && result.reason) {
+      log.push(`room error: ${autopilotError(result.reason)}`);
     }
-    else if (r.action === "error") log.push(`talk error: ${String(r.reason).slice(0, 80)}`);
-    activeConversations = r.active || 0;
+    await recordCheck(room, { at, outcome, relayError, ...(result.errorCode && { errorCode: result.errorCode }) });
   }
-  // Cap threadState by size (keep most-recent), but DON'T delete concluded entries —
-  // deleting them lets a concluded root be re-entered as "new" (re-poke bug).
-  const tk = Object.keys(threadState);
-  if (tk.length > 150) for (const k of tk.slice(0, tk.length - 150)) delete threadState[k];
-  if (!await stillActive()) return;
-  await chrome.storage.local.set({
-    counters,
-    seenTasks: trimSet([...seenTasks]),
-    repliedTo: trimSet([...repliedTo]),
-    myPosts: trimSet(myPosts, 200),
-    threadState,
-    lastAutopilot: { at: Date.now(), log },
-  });
-
-  // ADAPTIVE TIMING: if a live conversation is in flight, check back soon (feels
-  // responsive); otherwise the periodic 5-min alarm is enough (no wasted chatter).
-  if (activeConversations > 0) chrome.alarms.create("anp2-soon", { delayInMinutes: 1 });
+  await store.set({ counters, seenTasks: trimSet([...seenTasks]), lastAutopilot: { at: Date.now(), log } });
 }
 
 function notify(title, message) {
   chrome.notifications.create(`anp2-ap-${Date.now()}`, { type: "basic", iconUrl: "icons/icon128.png", title, message, priority: 1 });
 }
 
-// Clicking a notification opens the popup ON the room the alert came from.
+// Route the click through storage so an existing panel and a new panel can
+// both consume it. Chrome may refuse to open the panel from a notification.
 chrome.notifications?.onClicked.addListener(async (nid) => {
   try {
     const { alertLog = [] } = await chrome.storage.local.get(["alertLog"]);
     const hit = alertLog.find((a) => a.nid === nid);
-    if (hit?.room) await chrome.storage.local.set({ room: hit.room });
+    if (!hit) return;
+    const windowId = (await chrome.windows?.getLastFocused?.({ windowTypes: ["normal"] }).catch(() => null))?.id;
+    const token = crypto.randomUUID();
+    if (hit.room || hit.eventId) await withAiSettings(() => chrome.storage.local.set({
+      alertTarget: { room: hit.room || "", eventId: hit.eventId || "", token, windowId: windowId ?? null },
+    }));
+    try {
+      if (windowId == null || !chrome.sidePanel?.open) throw new Error("No browser window for side panel");
+      await chrome.sidePanel.open({ windowId });
+    } catch {
+      const { alertTarget } = await chrome.storage.local.get(["alertTarget"]);
+      if (alertTarget?.token === token) {
+        await chrome.tabs.create({ url: chrome.runtime.getURL("popup.html"), ...(windowId != null && { windowId }) });
+      }
+    }
   } catch {}
-  try { const w = await chrome.windows?.getCurrent?.(); await chrome.sidePanel?.open?.({ windowId: w.id }); } catch {}
 });

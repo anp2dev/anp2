@@ -14,7 +14,7 @@ import { LANGS, BASE } from "../src/ui/strings.js";
 import { LOCALES } from "../src/ui/locales.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const src = ["../src/ui/popup.js", "../src/background.js"]
+const src = ["../src/ui/popup.js", "../src/ui/i18n.js", "../src/background.js"]
   .map((p) => readFileSync(join(here, p), "utf8")).join("\n");
 
 // Extract t("...") / t('...') literals (handles \" \' escapes inside).

@@ -45,3 +45,17 @@ test("chat honors an explicit provider override", async () => {
   await chat("sk-something", "ping", { provider: "anthropic", fetchImpl: f });
   assert.equal(c.url, "https://api.anthropic.com/v1/messages");
 });
+
+test("API key checks distinguish authentication, billing, model access and network failures", async () => {
+  for (const [status, error, code] of [
+    [401, { type: "authentication_error" }, "api_key_rejected"],
+    [429, { code: "insufficient_quota" }, "api_key_quota"],
+    [400, { message: "Your credit balance is too low" }, "api_key_quota"],
+    [403, { code: "model_not_found", message: "This key does not have access to the model" }, "api_key_model"],
+  ]) {
+    const fetchImpl = async () => Response.json({ error }, { status });
+    await assert.rejects(chat("sk-test", "ping", { fetchImpl }), { code });
+  }
+  const fetchImpl = async () => { throw new TypeError("Failed to fetch"); };
+  await assert.rejects(chat("sk-test", "ping", { fetchImpl }), { code: "network" });
+});

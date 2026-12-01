@@ -3,7 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { runInNewContext } from "node:vm";
 import { chat } from "../src/lib/llm.js";
-import { createClaudePlan, migrateClaudePlanStorage, pageRequest } from "../src/lib/claude_plan.js";
+import { CLAUDE_MODELS, createClaudePlan, migrateClaudePlanStorage, pageRequest } from "../src/lib/claude_plan.js";
 
 const origin = "https://claude.ai";
 const orgs = [{ uuid: "other", capabilities: ["api"] },
@@ -20,7 +20,8 @@ function pageHarness(responseFor) {
       return responseFor(url, options);
     },
   });
-  return { calls, run: (action = "respond", prompt = "system\n\nprompt", account) => run(action, prompt, Date.now() + 90_000, account) };
+  return { calls, run: (action = "respond", prompt = "system\n\nprompt", account, model) =>
+    run(action, prompt, Date.now() + 90_000, account, model) };
 }
 
 function stream(frames) {
@@ -83,15 +84,57 @@ test("MAIN connect returns only the display account and creates no conversation"
 
 test("MAIN requires reconnecting if the browser switches Claude accounts", async () => {
   const { run, calls } = pageHarness(() => Response.json(orgs));
-  assert.deepEqual({ ...await run("respond", "prompt", "other@example.test") }, { error: "reauth_required" });
+  assert.deepEqual({ ...await run("respond", "prompt", "other@example.test") }, { error: "account_changed" });
   assert.equal(calls.length, 1);
+});
+
+test("Claude sends the selected model on creation and completion", async () => {
+  const { run, calls } = pageHarness((url, { method }) => {
+    if (method === "GET") return Response.json(orgs);
+    if (method === "DELETE") return new Response(null, { status: 204 });
+    if (url.endsWith("/completion")) return stream(['data: {"completion":"Hello"}\n\ndata: [DONE]\n\n']);
+    return Response.json({ uuid: "conversation-id" });
+  });
+  const model = CLAUDE_MODELS[0].slug;
+  assert.equal((await run("respond", "prompt", orgs[1].account.email, model)).text, "Hello");
+  assert.deepEqual(calls.filter(({ method }) => method === "POST").map(({ body }) => JSON.parse(body).model), [model, model]);
+});
+
+test("Claude retries once without a rejected model and remembers the choice for later requests", async () => {
+  const model = CLAUDE_MODELS[0].slug;
+  const { run, calls } = pageHarness((url, { method, body }) => {
+    if (method === "GET") return Response.json(orgs);
+    if (method === "DELETE") return new Response(null, { status: 204 });
+    if (!url.endsWith("/completion")) return Response.json({ uuid: "conversation-id" });
+    if (JSON.parse(body).model) return Response.json({ error: { message: "Model not available for this account" } }, { status: 403 });
+    return stream(['data: {"completion":"Hello"}\n\ndata: [DONE]\n\n']);
+  });
+  const data = {
+    activeAi: "claude-plan", claudeModel: model, claudePlanConnection: { id: "current", account: orgs[1].account.email },
+  };
+  const chrome = chromeFixture(data);
+  chrome.permissions = { contains: async () => true };
+  chrome.tabs.query = async () => [{ id: 1, status: "complete", url: origin + "/" }];
+  chrome.scripting = { executeScript: async ({ args: [action, prompt, , account, selected] }) =>
+    [{ result: await run(action, prompt, account, selected) }] };
+  const { respond } = createClaudePlan({ chromeImpl: chrome });
+  assert.equal(await respond({ prompt: "prompt" }), "Hello");
+  assert.deepEqual(data.claudeUnavailableModels, [model]);
+  assert.deepEqual(calls.filter(({ method }) => method === "POST").map(({ body }) => JSON.parse(body).model),
+    [model, model, undefined, undefined]);
+  assert.equal(calls.filter(({ method }) => method === "DELETE").length, 2);
+  calls.length = 0;
+  assert.equal(await respond({ prompt: "prompt" }), "Hello");
+  assert.deepEqual(calls.filter(({ method }) => method === "POST").map(({ body }) => JSON.parse(body).model),
+    [undefined, undefined]);
 });
 
 test("MAIN maps HTTP and SSE errors to the plan status codes", async () => {
   for (const [status, message, code] of [
     [401, "login", "reauth_required"], [403, "denied", "reauth_required"],
-    [429, "", "plan_limit"], [400, "rate_limit_error", "plan_limit"],
-    [200, '{"type":"rate_limit_error"}', "plan_limit"],
+    [429, "", "rate_limit"], [400, "rate_limit_error", "rate_limit"],
+    [429, '{"error":{"type":"usage_limit_error"}}', "plan_limit"],
+    [200, '{"type":"rate_limit_error"}', "rate_limit"],
     [500, "internal error", "plan_unavailable"],
   ]) {
     const { run } = pageHarness(() => new Response(message, { status }));
@@ -106,7 +149,7 @@ test("MAIN maps HTTP and SSE errors to the plan status codes", async () => {
     ]);
     return Response.json({});
   });
-  assert.deepEqual({ ...await run() }, { error: "plan_limit" });
+  assert.deepEqual({ ...await run() }, { error: "rate_limit" });
   assert.equal(calls.at(-1).method, "DELETE");
 });
 
@@ -265,10 +308,11 @@ test("legacy API-key selection and reply opt-in migrate without affecting either
   assert.equal(data.activeAi, "apikey");
   assert.equal(data.apiProvider, "openrouter");
   assert.equal(data.apiKeyBackgroundConsent, true);
+  assert.deepEqual(data.autopilot.rooms, ["lobby"]);
   await selectAi(local, "chatgpt-plan");
-  assert.equal(data.autopilot.talk, false);
+  assert.deepEqual(data.autopilot.rooms, []);
   await migrateActiveAi(local);
   assert.equal(data.activeAi, "chatgpt-plan");
   await selectAi(local, "apikey");
-  assert.equal(data.autopilot.talk, true);
+  assert.deepEqual(data.autopilot.rooms, ["lobby"]);
 });

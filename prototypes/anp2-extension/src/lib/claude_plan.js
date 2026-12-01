@@ -1,39 +1,48 @@
-import { nextLocalDay } from "./chatgpt_plan.js";
+import { planRetryTime } from "./plan-retry.js";
 import {
   AI_KEYS, CLAUDE_PLAN, aiConsent, connectionSettings, forgetAi, selectedAi, setAiConsent, withAiSettings,
 } from "./ai-connections.js";
 
 export const CLAUDE_PLAN_PROVIDER = CLAUDE_PLAN;
+// The public Claude documentation lists model families, but has no catalog API
+// for a claude.ai account. Offer these family choices and record explicit rejections.
+export const CLAUDE_MODELS = [
+  { slug: "claude-haiku-5-5", display_name: "Claude Haiku" },
+  { slug: "claude-sonnet-5-5", display_name: "Claude Sonnet" },
+  { slug: "claude-opus-5-5", display_name: "Claude Opus" },
+];
 const ORIGIN = "https://claude.ai";
 const HOST = { origins: [ORIGIN + "/*"] };
 export const hasHostPermission = (chromeImpl = globalThis.chrome) => chromeImpl.permissions.contains(HOST);
 const TIMEOUT_MS = 90_000;
-const failure = (code = "plan_unavailable") => Object.assign(new Error(code), { code });
-const codeOf = (error) => ["reauth_required", "plan_limit", "consent_required", "permission_denied"].includes(error?.code)
+const failure = (code = "plan_unavailable", details) => Object.assign(new Error(code), { code, ...details });
+const codeOf = (error) => ["reauth_required", "account_changed", "plan_limit", "rate_limit", "consent_required", "permission_denied"].includes(error?.code)
   ? error.code : "plan_unavailable";
 
 // Chrome serializes this function for MAIN. Its adapter and parser must be
-// self-contained. Only account display fields, reply text, or a code leave MAIN.
-export async function pageRequest(action, prompt, deadline, expectedAccount) {
+// self-contained. Only account identifiers, reply text, and status metadata leave MAIN.
+export async function pageRequest(action, prompt, deadline, expectedAccount, model, expectedAccountId) {
   if (location.origin !== "https://claude.ai") return { error: "reauth_required" };
   if (Date.now() >= deadline) return { error: "plan_unavailable" };
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), Math.max(0, deadline - Date.now() - 2_000));
-  let conversation;
+  let unavailableModel;
   const mapError = (status, body = "") => {
+    if (model && (status < 400 || [400, 403, 404, 422].includes(status)) &&
+      /(?:invalid|unknown|unsupported|unavailable|not allowed|not found)\s+(?:the\s+)?model|\bmodel\b.{0,120}(?:invalid|unknown|unsupported|unavailable|disabled|not allowed|not found|not available|not supported|access|permission)|(?:access|permission).{0,80}\bmodel\b/i.test(body.replaceAll("_", " "))) return "model_unavailable";
     if (status === 401 || status === 403) return "reauth_required";
-    if (status === 429 || /rate[\s_-]*limit|usage[\s_-]*limit|too many requests/i.test(body)) return "plan_limit";
+    if (/usage[\s_-]*limit|plan[\s_-]*limit|message[\s_-]*limit/i.test(body)) return "plan_limit";
+    if (status === 429 || /rate[\s_-]*limit|too many requests/i.test(body)) return "rate_limit";
     return "plan_unavailable";
   };
-  const reject = (code = "plan_unavailable") => { throw { code }; };
+  const reject = (code = "plan_unavailable", retryAfter) => { throw { code, retryAfter }; };
   const request = async (path, { method = "GET", body, accept, signal = controller.signal } = {}) => {
     const response = await fetch(new URL(path, "https://claude.ai").href, {
       method, signal, mode: "same-origin", credentials: "same-origin", redirect: "error", cache: "no-store",
       headers: { ...(body && { "Content-Type": "application/json" }), ...(accept && { Accept: accept }) },
       body: body && JSON.stringify(body),
     });
-    if (response.status === 401 || response.status === 403 || response.status === 429) reject(mapError(response.status));
-    if (!response.ok) reject(mapError(response.status, await response.text()));
+    if (!response.ok) reject(mapError(response.status, await response.text()), response.headers?.get("retry-after"));
     return response;
   };
   const readJson = async (response) => {
@@ -42,8 +51,9 @@ export async function pageRequest(action, prompt, deadline, expectedAccount) {
     let data;
     try { data = JSON.parse(body); }
     catch { reject(mapError(response.status, body)); }
-    if (data?.error || data?.type === "error" || mapError(response.status, data?.type) === "plan_limit") {
-      reject(mapError(response.status, body));
+    const code = mapError(response.status, data?.type);
+    if (data?.error || data?.type === "error" || code === "plan_limit" || code === "rate_limit") {
+      reject(mapError(response.status, body), response.headers?.get("retry-after"));
     }
     return data;
   };
@@ -63,27 +73,30 @@ export async function pageRequest(action, prompt, deadline, expectedAccount) {
       const label = [account.email, account.email_address, account.full_name, account.display_name, account.name]
         .find((value) => typeof value === "string" && value.trim());
       return { path: "/api/organizations/" + encodeURIComponent(org.uuid) + "/chat_conversations",
-        label: label?.trim().slice(0, 254) ?? "" };
+        label: label?.trim().slice(0, 254) ?? "",
+        accountId: typeof account.uuid === "string" ? account.uuid.slice(0, 128)
+          : label ? "" : "org:" + org.uuid.slice(0, 128) };
     },
-    async create(path, uuid) {
-      const response = await request(path, { method: "POST", body: { uuid, name: "" } });
+    async create(path, uuid, selected) {
+      const response = await request(path, { method: "POST", body: { uuid, name: "", ...(selected && { model: selected }) } });
       await readJson(response);
     },
-    async complete(path) {
+    async complete(path, selected) {
       const response = await request(path + "/completion", {
-        method: "POST", accept: "text/event-stream", body: { prompt, timezone: "UTC", attachments: [], files: [] },
+        method: "POST", accept: "text/event-stream",
+        body: { prompt, timezone: "UTC", attachments: [], files: [], ...(selected && { model: selected }) },
       });
       if (!response.headers.get("content-type")?.includes("text/event-stream")) {
-        reject(mapError(response.status, await response.text()));
+        reject(mapError(response.status, await response.text()), response.headers?.get("retry-after"));
       }
-      return readStream(response.body);
+      return readStream(response.body, response.headers?.get("retry-after"));
     },
     remove(path, signal) {
       return request(path, { method: "DELETE", signal });
     },
   };
 
-  async function readStream(stream) {
+  async function readStream(stream, retryAfter) {
     const reader = stream.getReader();
     const decoder = new TextDecoder();
     let buffer = "", text = "";
@@ -96,10 +109,10 @@ export async function pageRequest(action, prompt, deadline, expectedAccount) {
       }
       const value = data.join("\n");
       if (event === "message_stop" || value.trim() === "[DONE]") return true;
-      if (event === "error") reject(mapError(200, value));
+      if (event === "error") reject(mapError(200, value), retryAfter);
       if (!value) return false;
       const packet = JSON.parse(value);
-      if (packet?.error || packet?.type === "error") reject(mapError(200, value));
+      if (packet?.error || packet?.type === "error") reject(mapError(200, value), retryAfter);
       if (packet?.type === "message_stop") return true;
       if (typeof packet?.completion === "string") text += packet.completion;
       // Legacy completion streams end with a non-null stop_reason and no message_stop event.
@@ -128,25 +141,40 @@ export async function pageRequest(action, prompt, deadline, expectedAccount) {
     }
   }
 
+  async function generate(org, selected) {
+    const uuid = crypto.randomUUID();
+    const path = org.path + "/" + uuid;
+    try {
+      await adapter.create(org.path, uuid, selected);
+      const text = await adapter.complete(path, selected);
+      if (!text) reject();
+      return text;
+    } finally {
+      const budget = Math.max(1, Math.min(2_000, deadline - Date.now()));
+      await adapter.remove(path, AbortSignal.timeout(budget)).catch(() => {});
+    }
+  }
+
   try {
     const org = await adapter.organization();
-    if (action === "connect") return { account: org.label };
-    if (expectedAccount && org.label !== expectedAccount) reject("reauth_required");
-    const uuid = crypto.randomUUID();
-    conversation = org.path + "/" + uuid;
-    await adapter.create(org.path, uuid);
-    const text = await adapter.complete(conversation);
-    if (!text) reject();
-    return { text };
+    if (action === "connect") return { account: org.label, ...(org.accountId && { accountId: org.accountId }) };
+    if (expectedAccountId && org.accountId ? expectedAccountId !== org.accountId
+      : expectedAccount && org.label && org.label !== expectedAccount) reject("account_changed");
+    try {
+      return { text: await generate(org, model) };
+    } catch (error) {
+      if (!model || error?.code !== "model_unavailable") throw error;
+      unavailableModel = model;
+      model = undefined;
+      return { text: await generate(org), unavailableModel };
+    }
   } catch (error) {
     const code = error?.code;
-    return { error: code === "reauth_required" || code === "plan_limit" ? code : "plan_unavailable" };
+    return { error: ["reauth_required", "account_changed", "plan_limit", "rate_limit"].includes(code) ? code : "plan_unavailable",
+      ...(unavailableModel && { unavailableModel }),
+      ...(error?.retryAfter && { retryAfter: error.retryAfter }) };
   } finally {
     clearTimeout(timer);
-    if (conversation) {
-      const budget = Math.max(1, Math.min(2_000, deadline - Date.now()));
-      await adapter.remove(conversation, AbortSignal.timeout(budget)).catch(() => {});
-    }
   }
 }
 
@@ -183,7 +211,7 @@ function waitForTab(chromeImpl, id, signal) {
 }
 
 async function runInPage(chromeImpl, action, { prompt = "", checkCurrent = () => {},
-  deadline = Date.now() + TIMEOUT_MS, expectedAccount = "" } = {}) {
+  deadline = Date.now() + TIMEOUT_MS, expectedAccount = "", expectedAccountId = "", model } = {}) {
   const signal = AbortSignal.timeout(Math.max(0, deadline - Date.now()));
   let abort;
   const timeout = new Promise((_, reject) => {
@@ -204,14 +232,15 @@ async function runInPage(chromeImpl, action, { prompt = "", checkCurrent = () =>
     await checkCurrent();
     signal.throwIfAborted();
     const [injection] = await chromeImpl.scripting.executeScript({
-      target: { tabId: tab.id }, world: "MAIN", func: pageRequest, args: [action, prompt, deadline, expectedAccount],
+      target: { tabId: tab.id }, world: "MAIN", func: pageRequest,
+      args: [action, prompt, deadline, expectedAccount, model ?? null, expectedAccountId],
     });
     const result = injection?.result;
-    if (!result || result.error) throw failure(codeOf(result && { code: result.error }));
+    if (!result || result.error) throw failure(codeOf(result && { code: result.error }), result);
     return result;
   };
   try { return await Promise.race([run(), timeout]); }
-  catch (error) { throw failure(codeOf(error)); }
+  catch (error) { throw failure(codeOf(error), { retryAfter: error?.retryAfter, unavailableModel: error?.unavailableModel }); }
   finally { signal.removeEventListener("abort", abort); }
 }
 
@@ -248,33 +277,41 @@ export function createClaudePlan({ chromeImpl = globalThis.chrome, now = Date.no
     // Start this from the Connect click, before any asynchronous work.
     if (!await chromeImpl.permissions.request(HOST)) throw failure("permission_denied");
     onConnecting?.();
-    const { account } = await runInPage(chromeImpl, "connect");
+    const { account, accountId } = await runInPage(chromeImpl, "connect").catch((error) => {
+      error.until = planRetryTime(error.code, error, now());
+      throw error;
+    });
     return withAiSettings(async () => {
       const saved = await getConnection();
       const settings = await connectionSettings(saved, CLAUDE_PLAN, { keypair: generateKeypair });
+      const previous = saved.claudePlanConnection;
+      const sameAccount = accountId && previous?.accountId ? accountId === previous.accountId : !!account && previous?.account === account;
+      const { connectPending } = await store.get(["connectPending"]);
       await store.set({
         ...settings,
-        claudePlanConnection: { id: crypto.randomUUID(), account },
-        claudePlanBackgroundConsent: saved.claudePlanConnection?.account === account && aiConsent(saved, CLAUDE_PLAN),
+        claudePlanConnection: { id: crypto.randomUUID(), account, ...(accountId && { accountId }) },
+        claudePlanBackgroundConsent: sameAccount && aiConsent(saved, CLAUDE_PLAN),
         claudePlanStatus: null,
+        ...(!sameAccount && { claudeModel: null, claudeUnavailableModels: [] }),
+        ...(connectPending?.client === "claude" && !connectPending.plugin && { connectPending: null, connectResult: { client: "claude" } }),
       });
       return settings.pendingDeclare ? { identity: settings.identity, pendingDeclare: settings.pendingDeclare } : null;
     });
   }
 
   function signOut() {
-    return withAiSettings(() => forgetAi(store, CLAUDE_PLAN));
+    return withAiSettings(() => forgetAi(store, CLAUDE_PLAN, { claudeModel: null, claudeUnavailableModels: [] }));
   }
 
-  function setConsent(enabled, replies) {
-    return setAiConsent(store, CLAUDE_PLAN, enabled, replies?.room, async (saved) => {
+  function setConsent(enabled) {
+    return setAiConsent(store, CLAUDE_PLAN, enabled, async (saved) => {
       const status = activeStatus(saved.claudePlanStatus, now());
-      if (status) throw failure(status);
+      if (status) throw failure(status, { until: saved.claudePlanStatus?.until });
       if (!await hasHostPermission(chromeImpl)) throw failure("permission_denied");
     });
   }
 
-  async function respond({ system, prompt, background = false, connectionId, deadline }) {
+  async function respond({ system, prompt, background = false, fast = false, connectionId, deadline }) {
     const checkCurrent = async () => {
       const s = await getConnection();
       if (background && (selectedAi(s) !== CLAUDE_PLAN || !aiConsent(s))) throw failure("consent_required");
@@ -282,31 +319,45 @@ export function createClaudePlan({ chromeImpl = globalThis.chrome, now = Date.no
         throw failure("reauth_required");
       }
       const status = activeStatus(s.claudePlanStatus, now());
-      if (status) throw failure(status);
+      if (status) throw failure(status, { until: s.claudePlanStatus?.until });
       return s.claudePlanConnection;
     };
     const connection = await checkCurrent();
     connectionId = connection.id;
+    const { claudeModel, claudeUnavailableModels = [] } = await store.get(["claudeModel", "claudeUnavailableModels"]);
+    const selected = CLAUDE_MODELS.find(({ slug }) => slug === claudeModel);
+    const model = selected ? (claudeUnavailableModels.includes(selected.slug) ? undefined : selected.slug)
+      : (fast || background) ? CLAUDE_MODELS.slice(0, 2).find(({ slug }) => !claudeUnavailableModels.includes(slug))?.slug : undefined;
+    const rememberUnavailable = (slug) => {
+      if (model && slug === model) return withAiSettings(async () => {
+        const s = await getConnection();
+        if (s.claudePlanConnection?.id !== connectionId) return;
+        const { claudeUnavailableModels: unavailable = [] } = await store.get(["claudeUnavailableModels"]);
+        if (!unavailable.includes(slug)) await store.set({ claudeUnavailableModels: [...unavailable, slug] });
+      });
+    };
     try {
       const result = await runInPage(chromeImpl, "respond", {
-        prompt: [system, prompt].filter(Boolean).join("\n\n"), checkCurrent, deadline, expectedAccount: connection.account,
+        prompt: [system, prompt].filter(Boolean).join("\n\n"), checkCurrent, deadline,
+        expectedAccount: connection.account, expectedAccountId: connection.accountId, model,
       });
+      await rememberUnavailable(result.unavailableModel);
       await checkCurrent();
       if (typeof result.text !== "string" || !result.text.trim()) throw failure();
       return result.text;
     } catch (error) {
+      await rememberUnavailable(error.unavailableModel);
       const code = codeOf(error);
+      const until = planRetryTime(code, error, now()) ?? (code === "plan_unavailable" ? now() + 5 * 60_000 : null);
       if (code !== "consent_required") await withAiSettings(async () => {
         const s = await getConnection();
         if (selectedAi(s) !== CLAUDE_PLAN || s.claudePlanConnection?.id !== connectionId || activeStatus(s.claudePlanStatus, now())) return;
-        const until = code === "plan_limit" ? nextLocalDay(now())
-          : code === "plan_unavailable" ? now() + 5 * 60_000 : null;
         await store.set({
           claudePlanStatus: { code, until },
-          ...(code === "reauth_required" && { claudePlanBackgroundConsent: false }),
+          ...(["reauth_required", "account_changed"].includes(code) && { claudePlanBackgroundConsent: false }),
         });
       });
-      throw failure(code);
+      throw failure(code, { until });
     }
   }
 

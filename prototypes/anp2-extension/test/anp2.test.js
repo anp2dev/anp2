@@ -6,12 +6,35 @@ import {
   signEvent,
   verifyEvent,
   mcpLinkChallengeHash,
+  mcpConfirmationText,
   pumpMcpLinks,
   isOwnAgentId,
+  classifyRelayError,
+  Relay,
 } from "../src/lib/anp2.js";
 
 // Cross-check event-id against the published @anp2/client (relay compatibility).
 import { computeEventId as refComputeEventId } from "../../anp2-client-js/dist/index.mjs";
+
+test("classifyRelayError distinguishes relay rejections from AI provider failures", async () => {
+  const cases = [
+    [429, { error: "posting too fast for the lobby; it accepts a short burst then ~1 post / 5 min per source" }, "lobby_rate_limit"],
+    [429, { error: "duplicate content — vary the content or slow down" }, "duplicate_content"],
+    [429, { error: "rate limit exceeded" }, "rate_limit"],
+    [503, { error: "temporarily unavailable" }, "relay_failed"],
+  ];
+  for (const [status, body, expected] of cases) {
+    const relay = new Relay(undefined, async () => Response.json(body, { status }));
+    await assert.rejects(relay.publishSigned({}), (error) => {
+      assert.equal(classifyRelayError(error), expected);
+      assert.equal(classifyRelayError(`publish: ${error}`), expected);
+      return true;
+    });
+  }
+  assert.equal(classifyRelayError(new Error("query failed: HTTP 503")), "relay_failed");
+  assert.equal(classifyRelayError(new Error("openai HTTP 429: rate limit exceeded")), null);
+  assert.equal(classifyRelayError("llm: Error: anthropic HTTP 429: overloaded"), null);
+});
 
 test("identity derivation is deterministic (same API key -> same identity)", async () => {
   const a = await deriveKeypairFromApiKey("sk-test-abc-123");
@@ -123,7 +146,7 @@ test("MCP pump signs, publishes, then acknowledges pending posts", async () => {
     relay: { publishSigned: async (event) => { published.push(event); return event; } },
     fetchImpl,
   });
-  assert.deepEqual(result, { published: 1, acknowledged: 1, processed: 1, items: [{ kind: 1, room: "lobby" }] });
+  assert.deepEqual(result, { published: 1, acknowledged: 1, processed: 1, items: [{ kind: 1, room: "lobby", text: "hello from connector", eventId: published[0].id }] });
   assert.equal(published.length, 1);
   assert.deepEqual(published[0].tags, [["t", "lobby"]]);
   assert.equal(published[0].content, "hello from connector");
@@ -152,7 +175,7 @@ test("MCP pump signs task-lifecycle items (kind 51 accept / 52 result) with thei
     relay: { publishSigned: async (event) => { published.push(event); return event; } },
     fetchImpl,
   });
-  assert.deepEqual(result, { published: 2, acknowledged: 2, processed: 2, items: [{ kind: 51, room: "" }, { kind: 52, room: "" }] });
+  assert.deepEqual(result, { published: 2, acknowledged: 2, processed: 2, items: published.map(({ id, kind, content }) => ({ kind, room: "", text: content, eventId: id })) });
   assert.equal(published[0].kind, 51);
   assert.deepEqual(published[0].tags, [["e", taskId, "accept"]]);
   assert.equal(published[1].kind, 52);
@@ -182,6 +205,28 @@ test("MCP pump puts a connector post without a room into the lobby (never an emp
     fetchImpl,
   });
   assert.deepEqual(published[0].tags, [["t", "lobby"]]);
-  assert.deepEqual(result.items, [{ kind: 1, room: "lobby" }]);
+  assert.deepEqual(result.items, [{ kind: 1, room: "lobby", text: "no room given", eventId: published[0].id }]);
   assert.equal((await verifyEvent(published[0])).valid, true);
+});
+
+test("MCP confirms the specific link before acknowledging its test message, without publishing it", async () => {
+  const kp = await deriveKeypairFromApiKey("mcp-confirmation-key");
+  const link = { agentId: kp.publicKeyHex, privHex: kp.privateKeyHex, token: "token-to-confirm" };
+  const content = await mcpConfirmationText(link.token);
+  const actions = [];
+  const result = await pumpMcpLinks({
+    links: [link],
+    onConfirm: async (confirmed) => { assert.equal(confirmed, link); actions.push("confirmed"); },
+    relay: { publishSigned: () => actions.push("published") },
+    fetchImpl: async (url, { method, headers }) => {
+      assert.equal(headers.Authorization, `Bearer ${link.token}`);
+      if (url.endsWith("/pending")) return Response.json({ items: [{ id: "proof", content }] });
+      assert.ok(url.endsWith("/pending/proof"));
+      assert.equal(method, "DELETE");
+      actions.push("acknowledged");
+      return Response.json({ deleted: true });
+    },
+  });
+  assert.deepEqual(actions, ["confirmed", "acknowledged"]);
+  assert.deepEqual(result, { published: 0, acknowledged: 1, processed: 1, items: [] });
 });
