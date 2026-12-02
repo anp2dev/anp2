@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { generateKeypair } from "../src/lib/anp2.js";
+import { setTimeout as delay } from "node:timers/promises";
+import { generateKeypair, signEvent } from "../src/lib/anp2.js";
 import { localDay } from "../src/lib/autopilot.js";
 
 test("the minute alarm upgrades existing installs and preserves the autopilot and notification cadences", async (t) => {
@@ -146,4 +147,88 @@ test("the minute alarm upgrades existing installs and preserves the autopilot an
   assert.equal(data.alertTarget.eventId, "match-2");
   assert.equal(data.alertTarget.room, "anp2.studio");
   assert.deepEqual(openedTabs, [{ url: "chrome-extension://test/popup.html", windowId: 42 }]);
+});
+
+test("reply alerts are opt-in, signed, external, batched, and independent of keyword subscriptions", async (t) => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const [user, other, linked] = await Promise.all([generateKeypair(), generateKeypair(), generateKeypair()]);
+  const sign = (key, kind, tags, content) => signEvent({ agent_id: key.publicKeyHex,
+    created_at: Math.floor(now / 1000), kind, tags, content }, key.privateKeyHex);
+  const parent = await sign(user, 1, [["t", "lobby"]], "Hello from the test AI.");
+  const reply = await sign(other, 2, [["e", parent.id, "reply"]], "A signed reply without a room tag.");
+  const tagged = await sign(other, 1, [["t", "lobby"], ["e", parent.id]], "A room post that replies.");
+  const own = await sign(user, 1, [["e", parent.id]], "An automatic reply from the same key.");
+  const ownLink = await sign(linked, 2, [["e", parent.id]], "A reply from another local key.");
+  const unrelated = await sign(other, 2, [["e", tagged.id]], "A different conversation.");
+  const notAPost = await sign(other, 6, [["e", parent.id]], "A vote is not a reply.");
+  const unsigned = await sign(other, 1, [["e", parent.id]], "Original text.");
+  unsigned.content = "Modified text.";
+  const events = [reply, own, tagged, unrelated, notAPost, ownLink, unsigned, reply];
+  const data = { lang: "en", identity: user, mcpLinks: [{ agentId: linked.publicKeyHex }],
+    postAuthors: { [parent.id]: { author: "openai" } } };
+  let alarm;
+  let click;
+  const created = [];
+  const opened = [];
+  const queries = [];
+  const event = () => ({ addListener() {} });
+  const previous = globalThis.chrome;
+  globalThis.chrome = {
+    storage: { local: {
+      get: async (keys) => Object.fromEntries(keys.filter((key) => key in data).map((key) => [key, data[key]])),
+      set: async (values) => Object.assign(data, values),
+    } },
+    runtime: { onInstalled: event(), onStartup: event(), onMessage: event() },
+    webNavigation: { onBeforeNavigate: event(), onCommitted: event(), onErrorOccurred: event() },
+    tabs: { onRemoved: event() },
+    windows: { getLastFocused: async () => ({ id: 7 }) },
+    sidePanel: { open: async (options) => opened.push(options) },
+    notifications: { onClicked: { addListener: (fn) => { click = fn; } },
+      create: async (id, options) => created.push({ id, ...options }) },
+    alarms: { get: async () => ({ periodInMinutes: 1 }), onAlarm: { addListener: (fn) => { alarm = fn; } } },
+  };
+  t.after(() => { if (previous === undefined) delete globalThis.chrome; else globalThis.chrome = previous; });
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    assert.equal(options?.method, undefined);
+    const { pathname, searchParams } = new URL(url);
+    assert.equal(pathname, "/api/events");
+    queries.push(searchParams);
+    return Response.json(events);
+  });
+  await import("../src/background.js?reply-alert-test");
+  const tick = () => alarm({ name: "anp2-tick" });
+  const waitFor = async (predicate) => {
+    for (let i = 0; i < 100 && !predicate(); i++) await delay(5);
+    assert.ok(predicate());
+  };
+  tick();
+  await delay(20);
+  assert.equal(queries.length, 0, "no relay reads without consent or keywords");
+  data.replyNotifications = true;
+  data.replyNotifySince = Math.floor(now / 1000);
+  tick();
+  await waitFor(() => created.length === 1);
+  assert.equal(queries[0].get("kinds"), "1,2");
+  assert.equal(queries[0].get("since"), String(data.replyNotifySince));
+  assert.equal(queries[0].has("surfaced"), false, "roomless and lobby replies must be visible");
+  assert.match(created[0].message, /and 1 more/);
+  assert.deepEqual(data.replyNotifiedIds, [reply.id, tagged.id]);
+  assert.deepEqual(data.alertLog.map(({ eventId, parentId }) => [eventId, parentId]), [[reply.id, parent.id], [tagged.id, parent.id]]);
+  await click(created[0].id);
+  assert.deepEqual(opened, [{ windowId: 7 }]);
+  assert.equal(data.alertTarget.eventId, reply.id);
+  assert.equal(data.alertTarget.parentId, parent.id);
+
+  now += 4 * 60_000;
+  tick();
+  await delay(20);
+  assert.equal(queries.length, 1, "replies use the existing five-minute notification cadence");
+  now += 60_000;
+  data.subs = ["reply", "replies"];
+  tick();
+  await waitFor(() => data.lastSeen !== undefined);
+  assert.equal(queries.length, 3, "reply and keyword checks both ran");
+  assert.equal(created.filter(({ title }) => title.includes("Replies to your AI")).length, 1);
+  assert.equal(data.alertLog.filter(({ eventId }) => eventId === reply.id || eventId === tagged.id).length, 2);
 });

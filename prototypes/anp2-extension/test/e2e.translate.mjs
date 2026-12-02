@@ -1,5 +1,5 @@
 /**
- * Browser E2E for the feed-translation feature (run: `npm run e2e`).
+ * Browser E2E for feed translation, reply alerts, and task receipts (run: `npm run e2e`).
  *
  * Loads the real built popup (dist/popup.html) in a real Chromium via
  * playwright-core, with the relay AND the AI provider MOCKED (route) so the run
@@ -22,6 +22,7 @@ import { readFile } from "node:fs/promises";
 import { extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { LOCALES } from "../src/ui/locales.js";
+import { buildTaskRequest, generateKeypair, signEvent } from "../src/lib/anp2.js";
 
 const DIST = fileURLToPath(new URL("../dist/", import.meta.url));
 const MIME = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css",
@@ -67,6 +68,7 @@ try {
   });
 
   // Context-level mocks shared by every page. Relay = deterministic + offline.
+  await ctx.route("https://anp2.com/**", (r) => r.fulfill({ status: 404 }));
   await ctx.route(/anp2\.com\/api\/rooms/, (r) => r.fulfill({ json: { rooms: [{ room: "meta" }] } }));
   await ctx.route(/anp2\.com\/api\/stream/, (r) => r.abort());                 // SSE not needed here
   await ctx.route(/anp2\.com\/api\/events/, (r) => {
@@ -146,6 +148,102 @@ try {
   check("translation paused for the active plan", await page2.locator("#txTg").count() === 0);
   check("saved API key is not called as a fallback", llmCalls === callsBefore);
   check("feed still shows the original text", (await page2.locator("#live .mtxt").first().textContent())?.trim() === ORIGINAL_0);
+
+  const [identity, requester, peer] = await Promise.all([generateKeypair(), generateKeypair(), generateKeypair()]);
+  const sign = (who, kind, tags, content) => signEvent({ agent_id: who.publicKeyHex,
+    created_at: Math.floor(Date.now() / 1000), kind, tags, content }, who.privateKeyHex);
+  const built = buildTaskRequest({ capability: "test.receipt", rewardAmount: 10 });
+  const task = await sign(requester, built.kind, built.tags, built.content);
+  const accept = await sign(identity, 51, [["e", task.id, "accept"]], "");
+  const deliver = (output) => sign(identity, 52, [["e", task.id, "root"], ["e", task.id, "result"],
+    ["e", accept.id, "accept"]], JSON.stringify({ output, task_id: task.id }));
+  const [passed, failed, pending] = await Promise.all([deliver("complete"), deliver("incomplete"), deliver("pending")]);
+  const verdict = (delivery, status, reason) => sign(peer, 53, [["e", task.id, "root"], ["e", task.id, "verify"],
+    ["e", delivery.id, "result"]], JSON.stringify({ task_id: task.id, verdict: status, reasons: [reason] }));
+  const pass = await verdict(passed, "passed", "Result matched.");
+  const fail = await verdict(failed, "failed", "Missing <b>required field</b>.");
+  const receiptPage = await ctx.newPage();
+  await receiptPage.addInitScript((identity) => {
+    localStorage.setItem("lang", JSON.stringify("en"));
+    localStorage.setItem("apiKey", JSON.stringify("test-provider-credential"));
+    localStorage.setItem("activeAi", JSON.stringify("apikey"));
+    localStorage.setItem("provider", JSON.stringify("openai"));
+    localStorage.setItem("identity", JSON.stringify(identity));
+  }, identity);
+  await receiptPage.route(/api\.openai\.com/, (r) => r.fulfill({ json: { choices: [{ message: { content: "The test AI says hello." } }] } }));
+  let sent;
+  let reply;
+  let hasDeliveries = true;
+  let creditReads = 0;
+  await receiptPage.route("https://anp2.com/**", (r) => {
+    const url = new URL(r.request().url());
+    if (url.pathname === "/api/events") {
+      if (r.request().method() === "POST") { sent = r.request().postDataJSON(); return r.fulfill({ json: {} }); }
+      if (url.searchParams.get("kinds") === "52") return r.fulfill({ json: hasDeliveries ? [pending, failed, passed] : [] });
+      return r.fallback();
+    }
+    if (url.pathname === `/api/events/${sent?.id}`) return r.fulfill({ json: sent });
+    if (url.pathname === `/api/events/${reply?.id}`) return r.fulfill({ json: reply });
+    if (url.pathname === `/api/task/${task.id}`) return r.fulfill({ json: { status: "verified", request: task,
+      accepts: [accept], winning_accept_id: accept.id, results: [passed, pending], consensus: { verdict: "passed" },
+      events: [task, accept, passed, failed, pending, pass, fail] } });
+    if (url.pathname.endsWith("/credit")) { creditReads++; return r.fulfill({ json: { balance: 19 } }); }
+    return r.fallback();
+  });
+  await receiptPage.goto(`${base}/popup.html`);
+  const notifyChoice = receiptPage.getByRole("button", { name: "Notify me when someone replies", exact: true });
+  await receiptPage.locator("[data-say-hello]").waitFor();
+  check("reply opt-in waits until the AI posts", await notifyChoice.count() === 0);
+  await receiptPage.locator("[data-say-hello]").click();
+  await notifyChoice.waitFor();
+  check("a successful hello offers reply alerts inline", !!sent && await notifyChoice.isVisible());
+  await notifyChoice.click();
+  await notifyChoice.waitFor({ state: "hidden" });
+  await receiptPage.reload();
+  await receiptPage.locator("#live .msg").first().waitFor();
+  check("reply opt-in is saved and the offer stays dismissed on reload", await receiptPage.evaluate(() =>
+    localStorage.getItem("replyNotifications") === "true") && await notifyChoice.count() === 0);
+
+  await receiptPage.locator("[data-tab=ai]").click();
+  const receipt = receiptPage.locator("[data-task-receipts]");
+  await receipt.waitFor();
+  check("Your AI shows the read-only task receipt without a Credits tab", await receipt.getByRole("heading", { name: "Your tasks" }).count() === 1 &&
+    await receiptPage.locator("[data-tab=earn]").count() === 0 && await receipt.getByRole("button").count() === 0);
+  const expectedReceipts = [
+    ["Delivered", "0 credits", "Awaiting a verdict"],
+    ["Failed", "0 credits", "Missing <b>required field</b>."],
+    ["Passed", "+9 credits", "Result matched."],
+  ];
+  let matchingReceipts = 0;
+  for (const [index, fields] of expectedReceipts.entries()) {
+    const row = receipt.locator("li").nth(index);
+    const found = await Promise.all(fields.map((field) => row.getByText(field, { exact: true }).isVisible()));
+    if (found.every(Boolean)) matchingReceipts++;
+  }
+  check("the task receipt shows delivered, failed, and passed with their own reason and credit change",
+    matchingReceipts === expectedReceipts.length && await receipt.getByText("Balance of 19 credits").count() === 1);
+
+  hasDeliveries = false;
+  const readsBeforeEmpty = creditReads;
+  await receiptPage.locator("[data-tab=watch]").click();
+  const emptyRequest = receiptPage.waitForResponse((r) => new URL(r.url()).searchParams.get("kinds") === "52");
+  await receiptPage.locator("[data-tab=ai]").click();
+  await emptyRequest;
+  check("the receipt stays hidden and skips balance lookup without deliveries", !await receipt.isVisible() && creditReads === readsBeforeEmpty);
+
+  reply = await sign(peer, 2, [["e", sent.id, "reply"]], "A roomless reply to the hello.");
+  await receiptPage.evaluate(({ eventId, parentId }) => {
+    localStorage.setItem("alertTarget", JSON.stringify({ eventId, parentId }));
+  }, { eventId: reply.id, parentId: sent.id });
+  await receiptPage.reload();
+  await receiptPage.locator("#live .post-target").waitFor();
+  check("a notification target opens Chat with the reply highlighted and the original visible", await receiptPage.locator("#live .post-target")
+    .getByText(reply.content).isVisible() && await receiptPage.locator("#live").getByText(sent.content).isVisible());
+  await receiptPage.locator("#bell").click();
+  const replySwitch = receiptPage.getByRole("switch", { name: "Notify me when someone replies" });
+  await replySwitch.click();
+  await receiptPage.getByRole("switch", { name: "Notify me when someone replies", checked: false }).waitFor();
+  check("reply alerts can be turned off from Alerts", await receiptPage.evaluate(() => localStorage.getItem("replyNotifications") === "false"));
 } finally {
   firstBatch.release();
   lastBatch.release();

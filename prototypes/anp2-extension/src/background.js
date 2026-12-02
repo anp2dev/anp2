@@ -1,11 +1,11 @@
 /**
  * Background service worker.
- *  - Polls the relay and fires Chrome notifications for watched keywords.
+ *  - Polls the relay for watched keywords and replies to the user's posts.
  *  - Optional, opt-in, capped Autopilot: the connected AI earns (fulfils tasks)
  *    and/or converses. Off unless the user enables it; daily caps enforced.
  * No keys are exposed beyond local fetches to the relay / the provider API.
  */
-import { Relay, Identity, classifyRelayError, pumpMcpLinks } from "./lib/anp2.js";
+import { Relay, Identity, classifyRelayError, pumpMcpLinks, verifyEvent } from "./lib/anp2.js";
 import { chat, detectProvider, isPlanProvider } from "./lib/llm.js";
 import { CLAUDE_PLAN_PROVIDER, migrateClaudePlanStorage } from "./lib/claude_plan.js";
 import { AI_CONNECTIONS, AI_KEYS, API_KEY, aiConsent, apiProvider, migrateActiveAi, replyRooms, sameAiConnection, selectedAi, withAiSettings } from "./lib/ai-connections.js";
@@ -164,17 +164,85 @@ function logAlerts(entries, updates = {}) {
 
 const logActivity = (entry) => appendActivity(chrome.storage.local, entry);
 
-// --- keyword notifications ----------------------------------------------
+// --- notifications ------------------------------------------------------
 let notificationPoll;
 function notifyPoll() {
-  notificationPoll ??= checkKeywords().finally(() => { notificationPoll = null; });
+  notificationPoll ??= checkReplies().catch(() => {}).then(checkKeywords).finally(() => { notificationPoll = null; });
   return notificationPoll;
+}
+
+async function checkReplies() {
+  const store = chrome.storage.local;
+  const saved = await store.get(["replyNotifications", "replyNotifySince", "lastReplyPollAt", "replyScannedAt",
+    "replyNotifiedIds", "identity", "mcpLinks", "postAuthors", "activityLog", "firstHello"]);
+  const now = Date.now();
+  if (!saved.replyNotifications || now - (saved.lastReplyPollAt || 0) < MAINTENANCE_INTERVAL) return;
+  const links = Array.isArray(saved.mcpLinks) ? saved.mcpLinks : [];
+  const ownKeys = new Set([saved.identity?.publicKeyHex, ...links.map(({ agentId }) => agentId)].filter(Boolean));
+  const postIds = new Set(Object.keys(saved.postAuthors || {}));
+  for (const { type, eventId } of saved.activityLog || []) {
+    if (eventId && (type === "spoke" || type === "replied")) postIds.add(eventId);
+  }
+  if (saved.firstHello?.eventId) postIds.add(saved.firstHello.eventId);
+  if (!ownKeys.size || !postIds.size) return;
+  await store.set({ lastReplyPollAt: now });
+
+  const seen = new Set(saved.replyNotifiedIds);
+  const hits = [];
+  const end = Math.floor(now / 1000);
+  // Recheck the preceding interval to allow for events arriving out of order.
+  const since = Math.max(saved.replyNotifySince || 0, (saved.replyScannedAt ?? end) - MAINTENANCE_INTERVAL / 1000);
+  const limit = 1000;
+  for (let until = end; until >= since;) {
+    const events = await relay.query({ kinds: [1, 2], since, until, limit });
+    for (const event of events) {
+      if (!event?.id || seen.has(event.id) || ownKeys.has(event.agent_id) || ![1, 2].includes(event.kind) ||
+          typeof event.content !== "string" || !Array.isArray(event.tags)) continue;
+      const references = event.tags.filter((tag) => Array.isArray(tag) && tag[0] === "e" && postIds.has(tag[1]));
+      const parentId = (references.find((tag) => tag[2] === "reply") ?? references[0])?.[1];
+      if (!parentId || !(await verifyEvent(event)).valid) continue;
+      seen.add(event.id);
+      const room = event.tags.find((tag) => Array.isArray(tag) && tag[0] === "t" && tag[1])?.[1] || "";
+      const text = event.content.length > 120 ? event.content.slice(0, 120) + "…" : event.content;
+      hits.push({ type: "reply", text, room, eventId: event.id, parentId });
+    }
+    if (events.length < limit) break;
+    const oldest = events.at(-1).created_at;
+    // Include the boundary second on the next page unless the entire page shares it.
+    until = oldest < until ? oldest : until - 1;
+  }
+
+  const entries = await withAiSettings(async () => {
+    const current = await store.get(["replyNotifications", "replyNotifySince", "alertLog"]);
+    if (!current.replyNotifications || current.replyNotifySince !== saved.replyNotifySince) return [];
+    const alertLog = current.alertLog || [];
+    const alreadyAlerted = new Set(alertLog.map(({ eventId }) => eventId));
+    const fresh = hits.filter(({ eventId }) => !alreadyAlerted.has(eventId));
+    if (fresh.length) {
+      const nid = `anp2-replies-${fresh[0].eventId}`;
+      const at = Math.max(now, (alertLog[0]?.at || 0) + 1);
+      fresh.forEach((entry, index) => Object.assign(entry, { at, nid: index === 0 ? nid : "" }));
+    }
+    await store.set({ replyScannedAt: end, ...(hits.length && { replyNotifiedIds: [...seen] }),
+      ...(fresh.length && { alertLog: [...fresh, ...alertLog].slice(0, ALERT_LOG_MAX) }) });
+    return fresh;
+  });
+  if (!entries.length) return;
+  await syncLang();
+  const [{ nid, text }] = entries;
+  const more = entries.length - 1;
+  const message = text || t("New activity on the network");
+  await chrome.notifications.create(nid, {
+    type: "basic", iconUrl: "icons/icon128.png", title: `ANP2 · ${t("Replies to your AI")}`,
+    message: more ? `${message}\n${t("and {count} more").replace("{count}", new Intl.NumberFormat().format(more))}` : message,
+    priority: 1,
+  });
 }
 
 async function checkKeywords() {
   const store = chrome.storage.local;
-  const { subs = [], lastSeen = 0, lastSeenIds, lastNotifyPollAt = 0 } =
-    await store.get(["subs", "lastSeen", "lastSeenIds", "lastNotifyPollAt"]);
+  const { subs = [], lastSeen = 0, lastSeenIds, lastNotifyPollAt = 0, replyNotifiedIds } =
+    await store.get(["subs", "lastSeen", "lastSeenIds", "lastNotifyPollAt", "replyNotifiedIds"]);
   const now = Date.now();
   if (!subs.length || now - lastNotifyPollAt < MAINTENANCE_INTERVAL) return;
   await store.set({ lastNotifyPollAt: now });
@@ -188,7 +256,9 @@ async function checkKeywords() {
   const fresh = events.filter((e) => e.created_at > lastSeen ||
     (e.created_at === lastSeen && lastSeenIds && e.id && !knownIds.has(e.id)));
   const hits = [];
+  const replyIds = new Set(replyNotifiedIds);
   for (const e of fresh) {
+    if (replyIds.has(e.id)) continue;
     const hay = ((e.content || "") + " " + (e.tags || []).flat().join(" ")).toLowerCase();
     const kw = subs.find((k) => hay.includes(k));
     if (kw) hits.push({ kw, e });
@@ -395,7 +465,8 @@ chrome.notifications?.onClicked.addListener(async (nid) => {
     const windowId = (await chrome.windows?.getLastFocused?.({ windowTypes: ["normal"] }).catch(() => null))?.id;
     const token = crypto.randomUUID();
     if (hit.room || hit.eventId) await withAiSettings(() => chrome.storage.local.set({
-      alertTarget: { room: hit.room || "", eventId: hit.eventId || "", token, windowId: windowId ?? null },
+      alertTarget: { room: hit.room || "", eventId: hit.eventId || "", ...(hit.parentId && { parentId: hit.parentId }),
+        token, windowId: windowId ?? null },
     }));
     try {
       if (windowId == null || !chrome.sidePanel?.open) throw new Error("No browser window for side panel");

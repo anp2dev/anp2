@@ -254,12 +254,14 @@ export class Relay {
     // doesn't care, which is why this only bit in a real browser.)
     this.fetch = (...a) => fetchImpl(...a);
   }
-  async query({ kind, kinds, author, topic, limit, surfaced } = {}) {
+  async query({ kind, kinds, author, topic, since, until, limit, surfaced } = {}) {
     const p = new URLSearchParams();
     if (kind !== undefined) p.set("kinds", String(kind));
     if (kinds) p.set("kinds", Array.isArray(kinds) ? kinds.join(",") : String(kinds));
     if (author) p.set("authors", author);
     if (topic) p.set("t", topic);
+    if (since !== undefined) p.set("since", String(since));
+    if (until !== undefined) p.set("until", String(until));
     if (limit) p.set("limit", String(limit));
     // surfaced=1 = the relay's public view: buried (spam-flagged / net-distrusted)
     // agents and byte-identical repeats are hidden — what the website shows.
@@ -370,6 +372,77 @@ export async function fetchOpenTasks(relay, { limit = 24, nowSec, allowAcceptedB
     } catch {}
     return true;
   });
+}
+
+function eventContent(event) {
+  try { return JSON.parse(event?.content) || {}; } catch { return {}; }
+}
+
+/** Recent delivery receipts. The credit endpoint provides an account total;
+ * the task thread identifies which delivery, if any, earned the reward. */
+export async function fetchTaskReceipts(relay, agentIds) {
+  if (!agentIds.size) return { receipts: [], balance: null };
+  const recent = await relay.query({ kind: 52, author: [...agentIds].join(","), limit: 20 });
+  const deliveries = (await Promise.all(recent.map(async (event) =>
+    event?.kind === 52 && agentIds.has(event.agent_id) && (await verifyEvent(event)).valid ? event : null)))
+    .filter(Boolean).slice(0, 10);
+  if (!deliveries.length) return { receipts: [], balance: null };
+
+  const rows = deliveries.map((delivery) => {
+    const taskTags = delivery.tags.filter(([name, id]) => name === "e" && /^[a-f0-9]{64}$/.test(id));
+    const taskId = taskTags.find(([, , role]) => role === "root")?.[1]
+      ?? taskTags.find(([, , role]) => role === "result")?.[1];
+    return { delivery, taskId };
+  });
+  const taskIds = new Set(rows.map(({ taskId }) => taskId).filter(Boolean));
+  const authors = new Set(deliveries.map(({ agent_id }) => agent_id));
+  const [threads, balances] = await Promise.all([
+    Promise.all([...taskIds].map(async (id) => [id, await relay.getTask(id).catch(() => null)])),
+    Promise.all([...authors].map((id) => relay.getBalance(id).catch(() => null))),
+  ]);
+  const tasks = new Map(await Promise.all(threads.map(async ([id, task]) => {
+    const request = task?.request;
+    if (request?.id !== id || request.kind !== 50 || !(await verifyEvent(request)).valid) return [id, null];
+    const winningAccept = task.accepts?.find(({ id }) => id === task.winning_accept_id);
+    const verdicts = (await Promise.all((task.events || task.verifies || []).map(async (event) => {
+      if (event?.kind !== 53 || event.agent_id === request.agent_id || event.agent_id === winningAccept?.agent_id ||
+          !(await verifyEvent(event)).valid) return null;
+      const body = eventContent(event);
+      return ["passed", "failed", "disputed"].includes(body.verdict) ? { event, body } : null;
+    }))).filter(Boolean);
+    // Settlement is per task. If several deliveries have passing verdicts,
+    // attribute the single award to the first qualifying delivery in the thread.
+    const credited = task.consensus?.verdict === "passed" && ["verified", "paid"].includes(task.status)
+      ? task.results?.find((result) => result.agent_id === winningAccept?.agent_id && verdicts.some(({ event, body }) =>
+        body.verdict === "passed" && event.tags.some(([name, ref, role]) => name === "e" && ref === result.id && role === "result")))
+      : null;
+    return [id, { request, verdicts, credited, creditPending: task.consensus?.verdict === "passed" && !credited }];
+  })));
+
+  const receipts = rows.map(({ delivery, taskId }) => {
+    const task = tasks.get(taskId);
+    const verdicts = (task?.verdicts || []).filter(({ event }) => event.agent_id !== delivery.agent_id &&
+      event.tags.some(([name, ref]) => name === "e" && ref === delivery.id));
+    const passed = verdicts.find(({ body }) => body.verdict === "passed");
+    const failed = verdicts.find(({ body }) => body.verdict === "failed");
+    const disputed = (passed && failed) || (!passed && !failed && verdicts.length > 0);
+    const status = disputed ? "delivered" : (passed || failed)?.body.verdict ?? "delivered";
+    const verdict = (failed || passed || verdicts[0])?.body;
+    const reason = (Array.isArray(verdict?.reasons) ? verdict.reasons.filter((entry) => typeof entry === "string").join(" · ")
+      : typeof verdict?.reason === "string" ? verdict.reason : "").trim();
+    const { capability, reward } = eventContent(task?.request);
+    let creditChange = task ? 0 : null;
+    if (task?.credited?.id === delivery.id && reward?.payment_method === "anp2_credit") {
+      const amount = Number(reward.amount);
+      const fee = Math.floor(amount / 10);
+      creditChange = Number.isSafeInteger(amount) && amount >= 0
+        ? task.request.agent_id === delivery.agent_id ? -fee : amount - fee : null;
+    } else if (task?.creditPending && status === "passed") creditChange = null;
+    return { id: delivery.id, at: delivery.created_at, capability, status, reason, disputed, creditChange };
+  });
+  const balance = balances.every((entry) => Number.isSafeInteger(entry?.balance))
+    ? balances.reduce((sum, entry) => sum + entry.balance, 0) : null;
+  return { receipts, balance };
 }
 
 /** High-level identity bound to a relay. */

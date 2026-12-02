@@ -152,6 +152,11 @@ html[dir="rtl"] .actions { margin-left: 0; margin-right: auto; }
 .activity-toggle[aria-expanded="true"]::after { content: "▴"; }
 .activity-detail { padding: 0 8px 5px; overflow-wrap: anywhere; }
 .activity-detail p { margin: 4px 0; white-space: pre-wrap; }
+.reply-offer { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; }
+.task-receipts { list-style: none; padding: 0; margin: 0; }
+.task-receipts li { padding-block: 8px; overflow-wrap: anywhere; }
+.task-receipts li + li { border-block-start: 1px solid var(--line); }
+.task-receipts .row + .row, .task-receipts .note { margin: 4px 0 0; }
 .mcp-confirm-prompt { display: block; overflow-wrap: anywhere; user-select: all; margin: 6px 0; }
 .room-hint { margin: 4px 0 8px; }
 .talk-once { margin-top: 8px; }

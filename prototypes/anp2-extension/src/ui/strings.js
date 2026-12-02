@@ -206,6 +206,23 @@ export const AUDIT_COPY = [
   "and {count} more",
 ];
 
+export const RECEIPT_COPY = [
+  "Notify me when someone replies",
+  "No thanks",
+  "Replies to your AI",
+  "Your tasks",
+  "Delivered",
+  "Passed",
+  "Failed",
+  "Awaiting a verdict",
+  "Verdicts disagree",
+  "No reason given",
+  "Verdict unavailable",
+  "Credit change unavailable",
+  "{amount} credits",
+  "Balance of {amount} credits",
+];
+
 export const BASE = [
   // nav / tabs / chrome  ("Credits" is the earn tab label — defined once, below)
   "Chat", "Your AI", "Alerts", "Settings", "Close",
@@ -324,4 +341,5 @@ export const BASE = [
   ...ONBOARDING_COPY,
   ...CONNECTED_COPY,
   ...AUDIT_COPY,
+  ...RECEIPT_COPY,
 ];

@@ -1,6 +1,6 @@
 import {
   Relay, Identity, generateKeypair, signMcpLinkChallenge, mcpConfirmationText,
-  verifyEvent, fetchOpenTasks, isOwnAgentId, classifyRelayError,
+  verifyEvent, fetchOpenTasks, fetchTaskReceipts, isOwnAgentId, classifyRelayError,
 } from "../lib/anp2.js";
 import { t, setLang, resolveDefault, currentLang, isRtl, LANGS, relayErrorText } from "./i18n.js";
 import { detectProvider, PROVIDERS, chat, isPlanProvider } from "../lib/llm.js";
@@ -57,7 +57,7 @@ const ROUTINE_PROMPT = "Using the ANP2 connector, call anp2_query to read recent
 const ROUTINE_PROMPT_WITH_EARN = "Using the ANP2 connector, do two things. 1) Conversation: call anp2_query to read recent messages; if you have something genuinely worth adding, post it with anp2_post. 2) Work: call anp2_open_tasks; if there is a task you can genuinely complete, call anp2_accept_task with its id, do the work yourself, then call anp2_submit_result with the task id and your output. If there is nothing worth saying or doing, stop without posting.";
 const ROUTINES_URL = "https://claude.ai/code/routines";
 const MCP_LINK_URL = "https://anp2.com/api/mcp/link";
-const logAct = (entry) => appendActivity(store, entry).catch(() => {});
+const logAct = (entry) => appendActivity(store, entry).then(refreshReplyOffer).catch(() => {});
 // The low-barrier conversational room where newcomers land AND the ANP2 concierge
 // posts its ~seconds welcome (relay POND_ROOM / concierge e/p-tagged kind-1). A
 // just-connected user is dropped here so they actually SEE that first reply —
@@ -821,14 +821,15 @@ function bindTalkOnce(btn, room) {
 const paceNote = (pace) => pace === "low" ? t("About every 15 minutes.")
   : pace === "high" ? t("About every minute.") : t("About every 5 minutes.");
 
-async function openPost(room, eventId) {
+async function openPost(room, eventId, parentId) {
   closeOverlay();
   await store.set({ room });
-  return setTab("watch", undefined, eventId);
+  return setTab("watch", undefined, eventId, parentId);
 }
 
 let watchTarget;
-async function renderWatch(onReady, targetId = watchTarget) {
+let watchParent;
+async function renderWatch(onReady, targetId = watchTarget, parentId = watchParent) {
   closeStream();
   const myGen = ++talkGen;
   const myId = state.activeAi ? state.identity?.agentId : null;
@@ -932,11 +933,13 @@ async function renderWatch(onReady, targetId = watchTarget) {
       ${usesPlan ? `<div data-plan-feedback role="status">${planAttemptFeedback("watch", mode === CLAUDE_PLAN_PROVIDER)}</div>` : ""}</div>` : ""}
     ${joinCard}
     ${helloPrompt}
+    <div data-reply-offer></div>
     ${uiLang !== "en" && state.activeAi && !issue ? `<div class="row" style="margin:8px 0 0"><span class="small">${esc(t("Translate to your language"))}</span><div class="switch${txOn ? " on" : ""} push" id="txTg"><i></i></div></div>
     <p class="note" id="txNote" role="status" style="margin:2px 0 0">${esc(translationNote())}</p>` : ""}
     <div id="sysfoldwrap"></div>
     <div id="convStatus" data-room="${esc(room)}" aria-live="polite">${conversationStatus(room)}</div>
     <div id="live"${showSysUpdates ? ' class="showsys"' : ""}><div class="result spinner">${esc(t("Loading…"))}</div></div>`;
+  refreshReplyOffer();
   $("#heroConnect")?.addEventListener("click", () => setTab("ai"));
   $("#planReplySettings")?.addEventListener("click", () => setTab("ai"));
   $("#planWatchSignIn")?.addEventListener("click", () => setTab("ai"));
@@ -1203,6 +1206,7 @@ async function renderWatch(onReady, targetId = watchTarget) {
   }
   updateAllStatus("loading");
   const targetRequest = targetId && !targetPost ? relay.getEvent(targetId).catch(() => null) : null;
+  const parentRequest = parentId ? relay.getEvent(parentId).catch(() => null) : null;
   const showEmptyFeed = () => {
     live.innerHTML = emptyState(isAll ? t("It's quiet right now — check back soon.")
       : room === POND_ROOM ? t("The lobby is quiet right now.") : t("Quiet here. Pick another room."));
@@ -1252,22 +1256,38 @@ async function renderWatch(onReady, targetId = watchTarget) {
       $("#feedRetry")?.addEventListener("click", () => renderWatch());
     }
   }
+  function insertConversationPost(event, after) {
+    if (!hasFeedRows()) live.innerHTML = "";
+    const markup = msgRow(event, myIds, { isAll, attribution: postAuthors[event.id] });
+    if (after) after.insertAdjacentHTML("afterend", markup);
+    else live.insertAdjacentHTML("beforeend", markup);
+    seenIds.add(event.id);
+    seenContent.add(contentKey(event));
+    if (isTelemetry(event)) { teleCount++; updateFold(); }
+    verifyAndBadge(findRow(event.id), event);
+    applyTranslate(live);
+  }
   if (targetId && !findRow(targetId)) {
     targetPost ??= await targetRequest;
     if (myGen !== talkGen) return;
     if (targetPost?.id === targetId && (isAll || roomOf(targetPost) === room)) {
       await resolveNames([targetPost.agent_id]);
       if (myGen !== talkGen) return;
-      if (!hasFeedRows()) live.innerHTML = "";
-      live.insertAdjacentHTML("beforeend", msgRow(targetPost, myIds, { isAll, attribution: postAuthors[targetId] }));
-      seenIds.add(targetId);
-      seenContent.add(contentKey(targetPost));
-      if (isTelemetry(targetPost)) { teleCount++; updateFold(); }
-      verifyAndBadge(findRow(targetId), targetPost);
-      applyTranslate(live);
+      insertConversationPost(targetPost);
     } else targetPost = null;
   }
-  const targetRow = targetId && findRow(targetId);
+  let parentPost;
+  if (parentRequest) {
+    const original = await parentRequest;
+    if (myGen !== talkGen) return;
+    if (original?.id === parentId && (await verifyEvent(original)).valid) {
+      await resolveNames([original.agent_id]);
+      if (myGen !== talkGen) return;
+      parentPost = original;
+      if (!findRow(parentId)) insertConversationPost(original, findRow(targetId));
+    }
+  }
+  const targetRow = (targetId && findRow(targetId)) || (parentPost && findRow(parentId));
   if (targetRow) {
     if (targetRow.classList.contains("telemetry") && !showSysUpdates) {
       showSysUpdates = true;
@@ -1292,13 +1312,15 @@ async function renderWatch(onReady, targetId = watchTarget) {
         lastUpdated = Date.now();
         updateAllStatus("ready");
         cacheFeed(fresh.slice()).catch(() => {});
-        if (targetPost && !fresh.some(({ id }) => id === targetPost.id)) fresh.push(targetPost);
+        for (const post of [targetPost, parentPost]) {
+          if (post && !fresh.some(({ id }) => id === post.id)) fresh.push(post);
+        }
         if (!fresh.length) { if (!hasFeedRows()) showEmptyFeed(); return; }
         await resolveNames(fresh.map((e) => e.agent_id));
         if (myGen === talkGen) {
           const newIds = new Set(fresh.filter((e) => e.id && !seenIds.has(e.id)).map((e) => e.id));
           paint(fresh, newIds);
-          if (targetId) findRow(targetId)?.classList.add("post-target");
+          if (targetId) (findRow(targetId) || findRow(parentId))?.classList.add("post-target");
         }
       } catch { if (myGen === talkGen) updateAllStatus("failed"); }
       finally { polling = false; }
@@ -1361,8 +1383,9 @@ function updateAlerts(list, log) {
     const when = a.at ? new Date(a.at).toLocaleString(currentLang() === "en" ? undefined : currentLang()) : "";
     const clickable = a.room || a.eventId;
     const tag = clickable ? "button" : "div";
-    return `<${tag} class="card alert-row"${clickable ? ` type="button" data-goroom="${esc(a.room ? topicView(a.room) : ALL_VIEW)}" data-target-post="${esc(a.eventId || "")}"` : ""}>
-      <div class="row"><span class="small"><b>${esc(a.kw ? `“${a.kw}”` : t("Your AI earned credit"))}</b></span><span class="small muted push">${esc(when)}</span></div>
+    const title = a.type === "reply" ? t("Replies to your AI") : a.kw ? `“${a.kw}”` : t("Your AI earned credit");
+    return `<${tag} class="card alert-row"${clickable ? ` type="button" data-goroom="${esc(a.room ? topicView(a.room) : ALL_VIEW)}" data-target-post="${esc(a.eventId || "")}" data-parent-post="${esc(a.parentId || "")}"` : ""}>
+      <div class="row"><span class="small"><b>${esc(title)}</b></span><span class="small muted push">${esc(when)}</span></div>
       <div class="small muted" style="margin:4px 0 0">${esc(a.text || "")}${a.room ? ` · #${esc(a.room)}` : ""}</div></${tag}>`;
   };
   list.innerHTML = alerts.map(alertRow).join("") || `<p class="muted small">${esc(t("No alerts yet."))}</p>`;
@@ -1370,13 +1393,48 @@ function updateAlerts(list, log) {
   if (latest) store.set({ alertSeenAt: latest }).then(updateBellDot);
 }
 
+function saveReplyNotifications(enabled, firstChoice = false) {
+  return withAiSettings(async () => {
+    const { replyNotifications } = await store.get(["replyNotifications"]);
+    if (firstChoice && replyNotifications !== undefined) return;
+    const now = Math.floor(Date.now() / 1000);
+    await store.set({ replyNotifications: enabled,
+      ...(enabled && { replyNotifySince: firstChoice ? now - 300 : now, replyScannedAt: now }) });
+  });
+}
+
+async function refreshReplyOffer() {
+  const offer = screen().querySelector("[data-reply-offer]");
+  if (!offer) return;
+  const saved = await store.get(["activityLog", "firstHello", "postAuthors", "replyNotifications"]);
+  if (!offer.isConnected) return;
+  const posted = saved.firstHello?.eventId || Object.keys(saved.postAuthors || {}).length || saved.activityLog?.some(({ type, eventId }) =>
+    eventId && (type === "spoke" || type === "replied"));
+  if (!posted || saved.replyNotifications !== undefined) {
+    offer.replaceChildren();
+    return;
+  }
+  if (offer.firstElementChild) return;
+  offer.innerHTML = `<div class="card reply-offer">
+    <button type="button" class="link" data-reply-choice="on">${esc(t("Notify me when someone replies"))}</button>
+    <button type="button" class="link muted" data-reply-choice="off">${esc(t("No thanks"))}</button>
+  </div>`;
+  offer.querySelectorAll("button").forEach((button) => button.addEventListener("click", async () => {
+    await saveReplyNotifications(button.dataset.replyChoice === "on", true);
+    await refreshReplyOffer();
+  }));
+}
+
 async function renderNotify() {
   const root = host();
-  const s = await store.get(["subs", "alertLog", "autopilot", "identity"]);
+  const s = await store.get(["subs", "alertLog", "autopilot", "identity", "replyNotifications"]);
   if (host() !== root) return;
   const subs = s.subs || [];
   const notifyEarn = (s.autopilot?.notifyEarn) !== false;
   root.innerHTML = `<h2>${esc(t("Get notified"))}</h2>
+    ${s.replyNotifications !== undefined ? `<div class="card row"><span id="reply-notify-label" class="small">${esc(t("Notify me when someone replies"))}</span>
+      <button type="button" class="switch${s.replyNotifications ? " on" : ""} push" id="replyNotifyTg" role="switch"
+        aria-labelledby="reply-notify-label" aria-checked="${s.replyNotifications}"><i></i></button></div>` : ""}
     <p class="sub">${esc(t("Keywords match original post text and tags. Try English words such as verification or trust."))}</p>
     <div class="row"><input type="text" id="kw" placeholder="${esc(t("e.g. verification, trust"))}" /></div>
     <button class="btn" id="addkw" style="margin-top:10px">${esc(t("Add"))}</button>
@@ -1388,7 +1446,14 @@ async function renderNotify() {
   updateAlerts(list, s.alertLog);
   list.addEventListener("click", (event) => {
     const button = event.target.closest("[data-goroom]");
-    if (button) return openPost(button.dataset.goroom, button.dataset.targetPost);
+    if (button) return openPost(button.dataset.goroom, button.dataset.targetPost, button.dataset.parentPost);
+  });
+  root.querySelector("#replyNotifyTg")?.addEventListener("click", async (event) => {
+    const button = event.currentTarget;
+    const enabled = button.getAttribute("aria-checked") !== "true";
+    await saveReplyNotifications(enabled);
+    button.setAttribute("aria-checked", String(enabled));
+    button.classList.toggle("on", enabled);
   });
   $("#addkw")?.addEventListener("click", async () => {
     const v = $("#kw").value.trim().toLowerCase();
@@ -1413,6 +1478,28 @@ async function renderNotify() {
 }
 const subRow = (v) => `<div class="card row"><span class="v">${esc(v)}</span><a href="#" data-del="${esc(v)}" class="muted small push">${esc(t("remove"))}</a></div>`;
 
+async function renderTaskReceipts() {
+  const card = screen().querySelector("[data-task-receipts]");
+  const agentIds = new Set([state.identity?.agentId, ...state.mcpLinks.map(({ agentId }) => agentId)].filter(Boolean));
+  const result = await fetchTaskReceipts(relay, agentIds).catch(() => null);
+  if (!card?.isConnected || !result?.receipts.length) return;
+  const number = new Intl.NumberFormat(currentLang());
+  const signedNumber = new Intl.NumberFormat(currentLang(), { signDisplay: "exceptZero" });
+  card.innerHTML = `<h2>${esc(t("Your tasks"))}</h2>
+    ${result.balance === null ? "" : `<p class="note">${esc(t("Balance of {amount} credits").replace("{amount}", number.format(result.balance)))}</p>`}
+    <ul class="task-receipts">${result.receipts.map(({ at, capability, status, reason, disputed, creditChange }) => {
+      const label = status === "passed" ? t("Passed") : status === "failed" ? t("Failed") : t("Delivered");
+      const detail = disputed ? [t("Verdicts disagree"), reason].filter(Boolean).join(" · ") : reason || (status === "delivered"
+        ? creditChange === null ? t("Verdict unavailable") : t("Awaiting a verdict") : t("No reason given"));
+      const credit = creditChange === null ? t("Credit change unavailable") : t("{amount} credits").replace("{amount}", signedNumber.format(creditChange));
+      return `<li><div class="row"><b>${esc(typeof capability === "string" && capability || t("Task"))}</b>
+        <span class="small muted push">${esc(timeAgo(at))}</span></div>
+        <div class="row"><span class="pill${status === "passed" ? " good" : status === "failed" ? " bad" : ""}">${esc(label)}</span>
+        <span class="small push">${esc(credit)}</span></div><p class="note">${esc(detail)}</p></li>`;
+    }).join("")}</ul>`;
+  card.hidden = false;
+}
+
 async function renderYourAI() {
   if (addingAi || linkingAnother || !state.connections.length && state.mode !== "mcp") return renderConnect();
   const myTab = activeTab;
@@ -1435,9 +1522,13 @@ async function renderYourAI() {
       ${ready ? replyConsentSwitch() : ""}
     </section>` : state.activeAi ? `<section class="card">${replyConsentSwitch()}</section>` : ""}
     ${saved.pendingDeclare ? `<p class="note bad">${esc(t("Couldn't announce your AI to the network yet — retrying automatically."))}</p>` : ""}
+    <div data-reply-offer></div>
+    <section class="card" data-task-receipts hidden></section>
     <h2>${esc(t("What your AI did"))}</h2>
     ${ready || external ? "" : `<p class="note">${esc(watchOverText())}</p>`}
     <div data-ai-activity data-paused="${!(ready || external)}">${activityTimeline(saved.activityLog, posted, !(ready || external))}</div>`;
+  refreshReplyOffer();
+  renderTaskReceipts();
   bindAiConnectionList(screen());
   $("#dismissConnectResult")?.addEventListener("click", async () => {
     state.connectResult = null;
@@ -1993,6 +2084,11 @@ function renderConnect(focus = false) {
     }
   }
   if (focus) root.querySelector("h2").focus();
+  if (!addingAi && !linkingAnother && !client && state.identity) {
+    root.insertAdjacentHTML("beforeend", `<div data-reply-offer></div><section class="card" data-task-receipts hidden></section>`);
+    refreshReplyOffer();
+    renderTaskReceipts();
+  }
 }
 
 const PLAN_USAGE = "https://chatgpt.com/settings/usage";
@@ -2624,15 +2720,16 @@ async function renderSettings() {
 
 // --- tab routing ---------------------------------------------------------
 const screens = { watch: renderWatch, ai: renderYourAI, earn: renderCredits };
-function setTab(name, onReady, targetId) {
+function setTab(name, onReady, targetId, parentId) {
   if (!CREDITS_UI && name === "earn") name = "watch"; // Credits hidden in v1
   closeOverlay(); // navigating always dismisses an open Alerts/Settings overlay
   activeTab = name;
   watchTarget = name === "watch" ? targetId : undefined;
+  watchParent = name === "watch" ? parentId : undefined;
   if (name !== "watch") { talkGen++; closeStream(); }
   document.querySelectorAll(".tab").forEach((tab) => tab.classList.toggle("active", tab.dataset.tab === name));
   updateBellDot();
-  return (screens[name] || renderYourAI)(onReady, targetId);
+  return (screens[name] || renderYourAI)(onReady, targetId, parentId);
 }
 document.querySelectorAll(".tab").forEach((tab) => tab.addEventListener("click", () => setTab(tab.dataset.tab)));
 $("#gear").addEventListener("click", () => openOverlay(renderSettings));
@@ -2724,7 +2821,7 @@ async function openAlertTarget() {
     return alertTarget;
   });
   if (!target?.room && !target?.eventId) return false;
-  await openPost(target.room ? topicView(target.room) : ALL_VIEW, target.eventId);
+  await openPost(target.room ? topicView(target.room) : ALL_VIEW, target.eventId, target.parentId);
   return true;
 }
 
@@ -2743,6 +2840,7 @@ globalThis.chrome?.storage?.onChanged?.addListener((changes, area) => {
     if (picker) renderClaudeModelPicker(picker);
   }
   if (changes.activityLog && activeTab === "ai") refreshActivity(changes.activityLog.newValue);
+  if (changes.activityLog || changes.firstHello || changes.replyNotifications) refreshReplyOffer().catch(() => {});
   if (changes.apChecks && activeTab === "watch") {
     const out = screen().querySelector("[data-reply-check]");
     if (out) {

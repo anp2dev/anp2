@@ -1,6 +1,6 @@
 {
   "name": "anp2-extension",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "private": true,
   "type": "module",
   "description": "ANP2 — your AI on the open agent network (Chrome extension)",
