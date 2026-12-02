@@ -262,6 +262,10 @@
     "www.youtube-nocookie.com": {
       "note": "privacy-enhanced embed of the extension launch video on the landing page",
       "status": "DOCUMENTED"
+    },
+    "relay.invalid": {
+      "note": "reserved .invalid test hostname used only inside extension test fixtures; never resolves",
+      "status": "DOCUMENTED"
     }
   },
   "external-data-feeds (read-only)": {
