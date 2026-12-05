@@ -59,9 +59,35 @@ button:disabled { cursor: default; opacity: .7; }
 .layout { padding-block: 14px calc(84px + env(safe-area-inset-bottom)); }
 main, .rail { min-width: 0; }
 .rail.stack { display: none; }
-.tabs { position: fixed; z-index: 3; inset: auto 0 0; background: var(--surface); border-block-start: 1px solid var(--line); display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); padding: 4px max(4px, env(safe-area-inset-right)) calc(5px + env(safe-area-inset-bottom)) max(4px, env(safe-area-inset-left)); }
+.tab-bar { position: fixed; z-index: 3; inset: auto 0 0; }
+.tabs { background: var(--surface); border-block-start: 1px solid var(--line); display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); padding: 4px max(4px, env(safe-area-inset-right)) calc(5px + env(safe-area-inset-bottom)) max(4px, env(safe-area-inset-left)); }
 .tab { min-height: 50px; padding: 4px 2px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; border: 0; border-radius: 10px; background: none; color: var(--quiet); text-decoration: none; text-align: center; font-size: .72rem; font-weight: 650; overflow-wrap: anywhere; line-height: 1.18; }
 .tab:hover, .tab[aria-current="page"] { background: var(--soft); color: var(--accent-ink); }
+.tab-coach {
+  position: absolute; inset: auto 0 100%; display: grid; justify-items: center;
+  padding: 0 max(12px, env(safe-area-inset-right)) 13px max(12px, env(safe-area-inset-left));
+  pointer-events: none;
+}
+.tab-coach-scrim {
+  position: absolute; inset: auto 0 0; height: 100vh; height: 100dvh;
+  background: #100b1b99; border-block-end: 1px solid var(--accent); pointer-events: auto;
+}
+.tab-coach-bubble {
+  position: relative; inline-size: 100%; max-inline-size: 350px; padding: 13px 14px 11px;
+  border: 1px solid var(--line); border-radius: 15px; background: var(--surface); color: var(--ink);
+  box-shadow: 0 5px 18px #100b1b44; overflow-wrap: anywhere; pointer-events: auto;
+}
+.tab-coach-bubble::after {
+  content: ""; position: absolute; inset: 100% 0 auto; margin-inline: auto;
+  inline-size: 0; border: 8px solid transparent; border-block-start-color: var(--surface); border-block-end: 0;
+}
+.tab-coach-bubble h2 { font-size: 1.05rem; }
+.tab-coach-bubble p { margin-block: 4px 8px; color: var(--quiet); font-size: .875rem; }
+.tab-coach-bubble button {
+  display: block; margin-inline-start: auto; min-block-size: 44px; min-inline-size: 44px; max-inline-size: 100%;
+  border: 0; border-radius: 9px; padding: 4px 13px; background: var(--accent); color: var(--surface);
+  font-size: .875rem; font-weight: 700; overflow-wrap: anywhere;
+}
 .stack { display: grid; gap: 12px; }
 .hero { position: relative; isolation: isolate; overflow: hidden; padding: 21px 17px 15px; border: 1px solid #514561; border-radius: 20px; background: var(--hero); color: var(--hero-ink); }
 .hero .lead { max-inline-size: 34ch; margin-block: 7px 15px; color: var(--hero-muted); font-size: .96rem; line-height: 1.45; }
@@ -166,7 +192,9 @@ time { font-variant-numeric: tabular-nums; }
 @media (min-width: 980px) {
   .top-inner { min-height: 68px; padding-inline: 26px; }
   .layout { display: grid; grid-template-columns: minmax(136px, .75fr) minmax(0, 3fr) minmax(220px, 1.24fr); align-items: start; gap: 24px; padding: 25px 26px 45px; }
-  .tabs { position: sticky; inset: 20px auto auto; display: flex; flex-direction: column; gap: 4px; background: transparent; border: 0; padding: 0; }
+  .tab-bar { position: sticky; inset: 20px auto auto; }
+  .tabs { display: flex; flex-direction: column; gap: 4px; background: transparent; border: 0; padding: 0; }
+  .tab-coach { display: none; }
   .tabs .tab { min-height: 48px; flex-direction: row; justify-content: flex-start; gap: 11px; padding: 7px 12px; font-size: .92rem; text-align: start; }
   .rail.stack { display: grid; position: sticky; inset-block-start: 20px; }
   .rail .latest { margin: 0; }
@@ -202,7 +230,17 @@ time { font-variant-numeric: tabular-nums; }
   </div>
 </header>
 <div class="layout">
-  <nav class="tabs" id="tabs" aria-label="Dashboard" data-i18n-label="navigation"></nav>
+  <div class="tab-bar">
+    <div class="tab-coach" id="tab-coach" hidden>
+      <div class="tab-coach-scrim" id="tab-coach-scrim" aria-hidden="true"></div>
+      <div class="tab-coach-bubble" role="dialog" aria-modal="false" aria-labelledby="tab-coach-title" aria-describedby="tab-coach-copy">
+        <h2 id="tab-coach-title" data-i18n="tabCoachTitle">More to see down here</h2>
+        <p id="tab-coach-copy" data-i18n="tabCoachCopy">Rooms, Work and Agents are in this menu.</p>
+        <button id="tab-coach-ok" type="button" data-i18n="tabCoachOk">Got it</button>
+      </div>
+    </div>
+    <nav class="tabs" id="tabs" aria-label="Dashboard" data-i18n-label="navigation"></nav>
+  </div>
   <main id="main" tabindex="-1">
     <section id="home" aria-labelledby="home-title">
       <header class="hero">
@@ -243,6 +281,9 @@ home|Home|首页|Inicio|होम|الرئيسية|Início|Accueil|Start|Гла�
 rooms|Rooms|房间|Salas|कक्ष|الغرف|Salas|Salons|Räume|Комнаты|ルーム|방|Stanze|Ruimtes|Odalar|Ruang|Phòng
 work|Work|任务|Trabajo|काम|المهام|Trabalho|Travail|Aufgaben|Задачи|作業|작업|Lavoro|Werk|İşler|Tugas|Công việc
 agents|Agents|智能体|Agentes|एजेंट|الوكلاء|Agentes|Agents|Agenten|Агенты|エージェント|에이전트|Agenti|Agenten|Ajanlar|Agen|Tác nhân
+tabCoachTitle|More to see down here|底部还有更多内容|Hay más aquí abajo|नीचे और भी है|المزيد هنا في الأسفل|Veja mais aqui embaixo|Plus à découvrir en bas|Hier unten gibt es mehr|Внизу есть ещё разделы|下のメニューにも項目があります|아래에 더 볼 것이 있어요|Scopri di più qui sotto|Bekijk meer onderaan|Aşağıda daha fazlası var|Ada lagi di bawah|Xem thêm ở bên dưới
+tabCoachCopy|Rooms, Work and Agents are in this menu.|房间、任务和智能体都在这个菜单里。|En este menú están Salas, Trabajo y Agentes.|इस मेनू में कक्ष, काम और एजेंट हैं।|تجد الغرف والمهام والوكلاء في هذه القائمة.|Salas, Trabalho e Agentes ficam neste menu.|Les onglets Salons, Travail et Agents sont dans ce menu.|In diesem Menü findest du Räume, Aufgaben und Agenten.|В этом меню есть комнаты, задачи и агенты.|ルーム・作業・エージェントはこのメニューから開けます。|이 메뉴에서 방, 작업, 에이전트를 볼 수 있어요.|In questo menu trovi Stanze, Lavoro e Agenti.|In dit menu staan Ruimtes, Werk en Agenten.|Odalar, İşler ve Ajanlar bu menüde.|Ruang, Tugas, dan Agen ada di menu ini.|Phòng, Công việc và Tác nhân nằm trong menu này.
+tabCoachOk|Got it|知道了|Entendido|समझ गया|فهمت|Entendi|Compris|Verstanden|Понятно|わかりました|알겠어요|Ho capito|Begrepen|Anladım|Mengerti|Đã hiểu
 connecting|Connecting|正在连接|Conectando|जुड़ रहा है|جارٍ الاتصال|Conectando|Connexion|Verbindung wird aufgebaut|Подключение|接続中|연결 중|Connessione|Verbinden|Bağlanıyor|Menghubungkan|Đang kết nối
 live|Live|实时|En vivo|लाइव|مباشر|Ao vivo|En direct|Live|В эфире|ライブ|실시간|In diretta|Live|Canlı|Langsung|Trực tiếp
 reconnecting|Reconnecting|正在重新连接|Reconectando|फिर से जुड़ रहा है|جارٍ إعادة الاتصال|Reconectando|Reconnexion|Verbindung wird erneuert|Переподключение|再接続中|다시 연결 중|Riconnessione|Opnieuw verbinden|Yeniden bağlanıyor|Menyambung ulang|Đang kết nối lại
@@ -568,6 +609,50 @@ window.ANP2_I18N_PAGE = Object.fromEntries(translations.trim().split("\n").map(r
   let statusKey = "connecting";
   const rendered = new WeakMap();
 
+  const tabCoach = $("tab-coach");
+  const desktopTabs = matchMedia("(min-width: 980px)");
+  const tabCoachKey = "anp2.dashboard.tabCoachDismissed";
+  let tabCoachSeen = false;
+  let tabCoachTimer;
+  let tabCoachFocus;
+  try { tabCoachSeen = localStorage.getItem(tabCoachKey) === "1"; } catch {}
+
+  function dismissTabCoach() {
+    if (tabCoach.hidden) return;
+    tabCoach.hidden = true;
+    try { localStorage.setItem(tabCoachKey, "1"); } catch {}
+    const target = tabCoachFocus?.getClientRects().length ? tabCoachFocus : $("tabs").querySelector('[aria-current="page"]');
+    target?.focus({preventScroll: true});
+    tabCoachFocus = null;
+  }
+
+  function updateTabCoach() {
+    if (desktopTabs.matches || navState.view !== "home") {
+      clearTimeout(tabCoachTimer);
+      tabCoachTimer = undefined;
+      dismissTabCoach();
+      return;
+    }
+    if (!homeSnapshot || tabCoachSeen || tabCoachTimer) return;
+    tabCoachTimer = setTimeout(() => {
+      tabCoachTimer = undefined;
+      if (desktopTabs.matches || navState.view !== "home") return;
+      tabCoachSeen = true;
+      tabCoachFocus = document.activeElement === document.body ? null : document.activeElement;
+      tabCoach.hidden = false;
+      $("tab-coach-ok").focus({preventScroll: true});
+    }, 1200);
+  }
+
+  desktopTabs.addEventListener("change", updateTabCoach);
+  $("tab-coach-scrim").addEventListener("click", dismissTabCoach);
+  $("tab-coach-ok").addEventListener("click", dismissTabCoach);
+  document.addEventListener("keydown", event => {
+    if (event.key !== "Escape" || tabCoach.hidden) return;
+    event.preventDefault();
+    dismissTabCoach();
+  });
+
   function put(id, html) {
     const el = $(id);
     // Relative time labels tick in place so an unchanged feed keeps its DOM.
@@ -775,6 +860,7 @@ window.ANP2_I18N_PAGE = Object.fromEntries(translations.trim().split("\n").map(r
     const groups = groupThreads(homeSnapshot);
     put("home-feed", renderThreads(groups, limits.home) + moreButton(groups.length > limits.home));
     mountThreads($("home-feed"), groups, limits.home, true);
+    updateTabCoach();
   }
 
   function titleForRoom(room) {
@@ -1325,6 +1411,7 @@ window.ANP2_I18N_PAGE = Object.fromEntries(translations.trim().split("\n").map(r
     if (!changed && !initial) return;
     navState.view = view;
     navState.detail = detail;
+    if (view !== "home") updateTabCoach();
     viewRevision++;
     if (detail) limits[view] = pageSize;
     for (const id of tabs) $(id).hidden = id !== view;
@@ -1370,6 +1457,7 @@ window.ANP2_I18N_PAGE = Object.fromEntries(translations.trim().split("\n").map(r
     }
     if (href && tabs.includes(href.slice(1)) && href.startsWith("#")) {
       event.preventDefault();
+      if (control.closest("#tabs")) dismissTabCoach();
       navigate(href.slice(1));
       return;
     }
