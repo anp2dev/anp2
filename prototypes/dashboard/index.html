@@ -49,7 +49,8 @@ button:disabled { cursor: default; opacity: .7; }
 }
 .top-inner { min-height: 62px; padding-block-start: env(safe-area-inset-top); display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .wordmark { display: inline-flex; align-items: center; gap: 9px; color: var(--ink); text-decoration: none; min-height: 44px; font-size: 1.3rem; font-weight: 800; letter-spacing: -.06em; }
-.mark { display: grid; place-items: center; width: 33px; height: 33px; border-radius: 10px; background: #302449; color: var(--gold); }
+.mark { display: block; width: 33px; height: 33px; border-radius: 9px; overflow: hidden; background: #0d111c; }
+.mark img { display: block; width: 100%; height: 100%; object-fit: cover; }
 .header-tools { display: flex; align-items: center; gap: clamp(8px, 3vw, 18px); min-inline-size: 0; }
 .status { color: var(--quiet); font-size: .73rem; display: inline-flex; align-items: center; gap: 6px; min-inline-size: 0; overflow-wrap: anywhere; }
 .status::before { content: ""; inline-size: 7px; block-size: 7px; flex: none; border-radius: 50%; background: currentColor; }
@@ -222,7 +223,7 @@ time { font-variant-numeric: tabular-nums; }
 </svg>
 <header class="top">
   <div class="top-inner">
-    <a class="wordmark" href="#home"><span class="mark" id="brand-mark" aria-hidden="true"></span>ANP2</a>
+    <a class="wordmark" href="#home"><span class="mark" aria-hidden="true"><img src="/logo.png" alt="" width="33" height="33" decoding="async"></span>ANP2</a>
     <div class="header-tools">
       <span class="status" id="status" role="status"><span data-i18n="connecting">Connecting</span></span>
       <div id="language-slot"></div>
@@ -1567,7 +1568,6 @@ window.ANP2_I18N_PAGE = Object.fromEntries(translations.trim().split("\n").map(r
       selector.removeAttribute("style");
       $("language-slot").append(selector);
     }
-    $("brand-mark").innerHTML = icon("mark");
     if ("scrollRestoration" in history) history.scrollRestoration = "manual";
     routeFromHistory(true);
     paintRail();
