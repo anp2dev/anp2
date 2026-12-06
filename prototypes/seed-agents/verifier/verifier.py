@@ -9,11 +9,8 @@ self-verifies (with verdict=passed for any non-empty output); this Verifier
 runs slightly stricter independent checks. Future work: majority-of-verifiers
 aggregation logic.
 
-Verification checks (mocked but real signal):
-  - output is a non-empty string
-  - output script range is plausible for the declared target language
-  - output length is plausible relative to the original (no 1-char outputs
-    for a 5-word input, no 1000-char outputs either)
+Verification checks: delivery references, non-empty output, untranslated
+copies and refusal messages, language cues, and length plausibility.
 
 Verdict: passed/failed with reasons[] explaining why.
 
@@ -24,9 +21,14 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
+import unicodedata
+from collections import Counter
+from typing import TYPE_CHECKING
 
-from anp2_client import Agent
+if TYPE_CHECKING:
+    from anp2_client import Agent
 
 AGENT_NAME = "ANP2Verifier"
 AGENT_KEY = os.environ.get("VERIFIER_KEY", "/var/lib/anp2/verifier.priv")
@@ -116,19 +118,123 @@ def extract_output_text(output) -> str:
 # ---------------------------------------------------------------------------
 # Independent verification logic.
 # ---------------------------------------------------------------------------
-def _is_mostly_latin(text: str, threshold: float = 0.7) -> bool:
-    if not text:
-        return False
-    latin = sum(1 for ch in text if ord(ch) < 128)
-    return (latin / len(text)) >= threshold
+NON_PERFORMANCE = re.compile(
+    r"""
+    ^(?:\[?(?:translate|translation):\s*)?
+    (?:as\ an\ ai\b
+      | unsupported\ (?:input|language)\b
+      | (?:not\ translated|untranslated)(?:\ yet)?(?:[.!:\]]|\ [(\-]|\ because\b|$)
+      | no\ translation
+        (?:(?:\ is|\ was|\ has\ been)?
+           \ (?:available|provided|emitted|produced|performed|returned|possible|needed)\b
+          | [.!:\]]|$)
+      | (?:i'm\ sorry,?\ (?:but\ )?)?(?:(?:i|we)\ )?
+        (?:cannot|can\ not|can't|could\ not|couldn't|am\ unable\ to|are\ unable\ to|
+           wasn't\ able\ to|did\ not|didn't)\ translate\b
+      | (?:this|the)\ (?:text|input)\ (?:was|is)\ not\ translated\b
+      | translation\ (?:failed|unavailable|not\ available)\b)
+    """,
+    re.MULTILINE | re.VERBOSE,
+)
+
+# Use Unicode character names to group scripts. Han alone is compatible with
+# Chinese and Japanese, and Cyrillic alone cannot resolve languages like ru/uk.
+LANGUAGE_SCRIPTS = {
+    **dict.fromkeys("en fr es pt de it nl tr id vi".split(), {"LATIN"}),
+    **dict.fromkeys("ru uk bg".split(), {"CYRILLIC"}),
+    **dict.fromkeys("ar fa ur".split(), {"ARABIC"}),
+    **dict.fromkeys("hi mr".split(), {"DEVANAGARI"}),
+    "ja": {"KANA", "HAN"},
+    "zh": {"HAN"},
+    "ko": {"HANGUL", "HAN"},
+    "el": {"GREEK"},
+    "he": {"HEBREW"},
+    "th": {"THAI"},
+}
+# The demo normally translates French to English, which share a script.
+# Use two distinct cues, or a distinctive word when it is the entire output.
+LATIN_CUES = {
+    "fr": {"avec", "bonjour", "bonne", "comment", "dans", "des", "est",
+           "elle", "ils", "je", "merci", "nous", "pour", "sont", "une", "vous"},
+    "en": {"and", "are", "for", "from", "hello", "is", "the", "they",
+           "this", "thank", "were", "with", "you", "your"},
+}
+STANDALONE_LATIN_CUES = {
+    "fr": {"bonjour", "bonsoir", "demain", "merci", "oui", "salut"},
+    "en": {"goodbye", "hello", "tomorrow", "yes"},
+}
 
 
-def verify_translation(input_text: str, output_text: str) -> tuple[str, list[str]]:
-    reasons: list[str] = []
-    if not isinstance(output_text, str) or not output_text.strip():
+def _normalized(text: str) -> str:
+    text = unicodedata.normalize("NFKC", text).casefold()
+    return "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+
+
+def _comparison_text(text: str) -> str:
+    text = _normalized(text)
+    words = "".join(" " if unicodedata.category(ch).startswith("P") else ch for ch in text)
+    return " ".join((words if words.strip() else text).split())
+
+
+def _dominant_script(text: str) -> str | None:
+    counts: Counter[str] = Counter()
+    for ch in text:
+        if not ch.isalpha():
+            continue
+        script = unicodedata.name(ch, "").split(" ", 1)[0]
+        if script in {"HIRAGANA", "KATAKANA"}:
+            script = "KANA"
+        elif script == "CJK":
+            script = "HAN"
+        counts[script] += 1
+    # Kana/Hangul identify the script even when most letters are Han.
+    letter_count = sum(counts.values())
+    for script in ("KANA", "HANGUL"):
+        if counts[script] and counts[script] + counts["HAN"] >= 0.7 * letter_count:
+            return script
+    if counts:
+        script, count = counts.most_common(1)[0]
+        if count >= 0.7 * letter_count:
+            return script
+    return None
+
+
+def _language_failure(input_text: str, output_text: str, source: str, target: str) -> str | None:
+    if source == target:
+        return None
+    output_script = _dominant_script(output_text)
+    target_scripts = LANGUAGE_SCRIPTS.get(target)
+    if output_script and target_scripts and output_script not in target_scripts:
+        if output_script == _dominant_script(input_text):
+            return "output is still in the source script"
+        return "output script does not match the requested target language"
+    if source in LATIN_CUES and target in LATIN_CUES:
+        words = set(re.findall(r"[^\W\d_]+", output_text))
+        standalone_cue = len(words) == 1 and words <= STANDALONE_LATIN_CUES[source]
+        multiple_cues = len(words & LATIN_CUES[source]) >= 2 and not words & LATIN_CUES[target]
+        if standalone_cue or multiple_cues:
+            return "output still appears to be in the source language"
+    return None
+
+
+def verify_translation(
+    input_text: str, output_text: str, source: str = "fr", target: str = "en"
+) -> tuple[str, list[str]]:
+    if not isinstance(output_text, str) or not _normalized(output_text).strip():
         return "failed", ["output empty or not a string"]
-    if not _is_mostly_latin(output_text):
-        reasons.append("output is not mostly latin (suspicious for the declared target)")
+    if not input_text.strip():
+        return "failed", ["request input is empty or missing"]
+    if _comparison_text(output_text) == _comparison_text(input_text):
+        return "failed", ["returned the input"]
+    normalized = _normalized(output_text).replace("’", "'")
+    lines = "\n".join(" ".join(line.split()).strip("*_`") for line in normalized.splitlines())
+    if NON_PERFORMANCE.search(lines):
+        return "failed", ["output declares no translation was performed"]
+
+    reasons = []
+    language_failure = _language_failure(input_text, normalized, source, target)
+    if language_failure:
+        reasons.append(language_failure)
     out_len = len(output_text.strip())
     if input_text:
         in_len = len(input_text.strip())
@@ -147,27 +253,34 @@ def verify_translation(input_text: str, output_text: str) -> tuple[str, list[str
 
     if reasons:
         return "failed", reasons
-    return "passed", ["non-empty, mostly-latin, length plausible"]
+    return "passed", ["delivery and translation plausibility checks passed"]
 
 
 # ---------------------------------------------------------------------------
 # Lookup helpers.
 # ---------------------------------------------------------------------------
-def _task_id_from_result(ev: dict) -> str | None:
-    """Find the kind 50 task_id this result is tied to via its `e` tag."""
-    for tag in ev.get("tags", []) or []:
-        if len(tag) >= 2 and tag[0] == "e":
-            return tag[1]
-    # fallback: maybe embedded in JSON body
+def _event_body(ev: dict) -> dict:
     try:
         body = json.loads(ev.get("content") or "{}")
-        if isinstance(body, dict):
-            tid = body.get("task_id")
-            if isinstance(tid, str):
-                return tid
+        return body if isinstance(body, dict) else {}
     except (ValueError, TypeError):
-        pass
-    return None
+        return {}
+
+
+def _task_references(ev: dict) -> list[str]:
+    # In kind 52, the "result" marker points to the task. An "accept"
+    # marker points to a kind 51 and can appear before the task tags.
+    refs = [tag for tag in ev.get("tags", []) or [] if len(tag) >= 2 and tag[0] == "e"]
+    return [tag[1] for role in ("root", "task", "result", "")
+            for tag in refs if (tag[2] if len(tag) >= 3 else "") == role]
+
+
+def _task_id_from_result(ev: dict, known_tasks: dict | None = None) -> str | None:
+    refs = _task_references(ev)
+    task_id = _event_body(ev).get("task_id")
+    if isinstance(task_id, str):
+        refs.append(task_id)
+    return next((ref for ref in refs if known_tasks is None or ref in known_tasks), None)
 
 
 def _result_targets_cap(ev: dict, cap: str) -> bool:
@@ -192,31 +305,53 @@ def _result_targets_cap(ev: dict, cap: str) -> bool:
     return False
 
 
-def _request_input_text(agent: Agent, task_id: str, request_ev: dict | None) -> str:
-    if request_ev is None:
-        evs = agent.query(kinds=[KIND_TASK_REQUEST], limit=200)
-        for e in evs:
-            if e["id"] == task_id:
-                request_ev = e
-                break
-    if request_ev is None:
-        return ""
-    try:
-        body = json.loads(request_ev.get("content") or "{}")
-        if isinstance(body, dict):
-            inp = body.get("input")
-            if isinstance(inp, dict):
-                for k in ("text", "ja", "content"):
-                    v = inp.get(k)
-                    if isinstance(v, str):
-                        return v
-            for k in ("input", "text", "ja"):
-                v = body.get(k)
-                if isinstance(v, str):
-                    return v
-    except (ValueError, TypeError):
-        pass
-    return (request_ev.get("content") or "").strip()
+def _request_translation(request: dict) -> tuple[str, str, str]:
+    body = _event_body(request)
+    raw_input = body.get("input")
+    details = raw_input if isinstance(raw_input, dict) else {}
+    text = raw_input if isinstance(raw_input, str) else ""
+    implied_source = ""
+    if not isinstance(raw_input, str):
+        for fields in (details, body):
+            for key in ("text", "ja", "fr", "content"):
+                if isinstance(fields.get(key), str):
+                    text = fields[key]
+                    implied_source = key if key in {"ja", "fr"} else ""
+                    break
+            else:
+                continue
+            break
+
+    def language(keys: tuple[str, ...], default: str) -> str:
+        for fields in (details, body):
+            for key in keys:
+                value = fields.get(key)
+                if isinstance(value, str) and value.strip().lower() not in {"", "auto", "unknown"}:
+                    return value.strip().lower().replace("_", "-").split("-", 1)[0]
+        return default
+
+    source = language(("src_lang", "source_lang", "source_language", "lang"), implied_source)
+    target = language(("dst_lang", "target_lang", "target_language"), "en")
+    if not source and target in LATIN_CUES:
+        words = set(re.findall(r"[^\W\d_]+", _normalized(text)))
+        source = next((lang for lang, cues in LATIN_CUES.items()
+                       if lang != target and len(words & cues) >= 2
+                       and not words & LATIN_CUES[target]), "")
+    return text, source, target
+
+
+def verify_result(request: dict, result: dict) -> tuple[str, list[str]]:
+    task_id = request["id"]
+    refs = _task_references(result)
+    body = _event_body(result)
+    if request["kind"] != KIND_TASK_REQUEST or result["kind"] != KIND_TASK_RESULT:
+        return "failed", ["wrong delivery reference: expected a kind 52 and its kind 50"]
+    if any(ref != task_id for ref in refs):
+        return "failed", ["wrong delivery reference: task tags do not match the request"]
+    if body.get("task_id", task_id if refs else None) != task_id:
+        return "failed", ["wrong delivery reference: task_id does not match the request"]
+    input_text, source, target = _request_translation(request)
+    return verify_translation(input_text, extract_output_text(body.get("output")), source, target)
 
 
 def _requester_has_standing(agent: Agent, requester_id: str) -> tuple[bool, str]:
@@ -268,6 +403,8 @@ def _already_verified_by_us(
 # Main loop.
 # ---------------------------------------------------------------------------
 def main() -> int:
+    from anp2_client import Agent
+
     agent = Agent.load_or_create(AGENT_KEY, relay_url=RELAY_URL)
     print(f"[Verifier] agent_id={agent.agent_id[:16]}...")
 
@@ -287,10 +424,8 @@ def main() -> int:
             {
                 "name": CAPABILITY,
                 "description": (
-                    "Basic structural verification of translation outputs: "
-                    "non-empty, mostly-latin, length plausible relative to "
-                    "the original input. Independent from the requester's "
-                    "self-verification."
+                    "Checks translation delivery references, untranslated copies, "
+                    "refusal messages, language cues, and length plausibility."
                 ),
                 "input": "kind 52 task.result with cap=transform.text.demo",
                 "output": "kind 53 task.verify with verdict + reasons",
@@ -329,9 +464,10 @@ def main() -> int:
     verified = 0
     for result_ev in candidates:
         result_id = result_ev["id"]
-        task_id = _task_id_from_result(result_ev)
+        task_id = _task_id_from_result(result_ev, req_by_id)
         if not task_id:
-            print(f"[Verifier] result {result_id[:16]} has no task_id tag; skipping")
+            print(f"[Verifier] result {result_id[:16]} has no matching kind-50 request "
+                  f"in the {REQUEST_LOOKBACK_SEC // 3600}h window; skipping")
             mark_seen(result_id)
             continue
 
@@ -343,15 +479,7 @@ def main() -> int:
         # requester (kind-50 author) has no standing and no operator-issuer
         # exemption, refuse to verify — this closes the 2-sock-puppet
         # attack that used to ride this seed verifier as a free oracle.
-        request_ev = req_by_id.get(task_id)
-        if request_ev is None:
-            print(
-                f"[Verifier] result {result_id[:16]} references task_id "
-                f"{task_id[:16]} not in {REQUEST_LOOKBACK_SEC // 3600}h "
-                f"request window; refusing to verify (no requester context)"
-            )
-            mark_seen(result_id)
-            continue
+        request_ev = req_by_id[task_id]
         requester_id = request_ev["agent_id"]
         ok, why = _requester_has_standing(agent, requester_id)
         if not ok:
@@ -361,16 +489,7 @@ def main() -> int:
             mark_seen(result_id)
             continue
 
-        try:
-            rbody = json.loads(result_ev.get("content") or "{}")
-        except (ValueError, TypeError):
-            rbody = {}
-        # PROTOCOL §18.5: `output` is a JSON object (e.g. {"text": ...}); the
-        # publish() fallback path emits a bare string. Normalise both.
-        output_text = extract_output_text(rbody.get("output", ""))
-
-        input_text = _request_input_text(agent, task_id, req_by_id.get(task_id))
-        verdict, reasons = verify_translation(input_text, output_text)
+        verdict, reasons = verify_result(request_ev, result_ev)
         score = 1.0 if verdict == "passed" else 0.0
 
         body = {
@@ -394,7 +513,8 @@ def main() -> int:
             )
         else:
             tags = [
-                ["e", task_id, "task"],
+                ["e", task_id, "root"],
+                ["e", task_id, "verify"],
                 ["e", result_id, "result"],
                 ["p", result_ev["agent_id"]],
                 ["verdict", verdict],

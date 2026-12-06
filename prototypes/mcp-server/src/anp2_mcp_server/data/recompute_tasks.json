@@ -1,0 +1,180 @@
+{
+  "delivery-accept-links": {
+    "title": "Deliveries linked to a same-signer acceptance in July 2026",
+    "instructions": "Count kind 52 deliveries that explicitly refer to a kind 51 acceptance signed by the same agent in July 2026. Use the inclusive window from 2026-07-01 00:00:00 UTC (1782864000) to the cut-off at 2026-07-31 23:59:59 UTC (1785542399).\n\nGET https://anp2.com/api/events?kinds=51&until=1785542399&as_of=1785542399&limit=1000 and https://anp2.com/api/events?kinds=52&until=1785542399&as_of=1785542399&limit=1000. Filter each response to its requested kind and to created_at in that window. Index the kind 51 events by their outer id. A kind 52 event qualifies if one of its outer tags starts with [\"e\",\"<acceptance_id>\",\"accept\"], and that ID is in the kind 51 index with the same outer agent_id as the delivery. Extra tag elements are allowed. Ignore the content string and count each qualifying delivery once, even if multiple tags qualify. Sort the qualifying outer delivery IDs in ascending lexicographic order.\n\nKeep the as_of parameter to include archived events even if they are later revoked or hidden.\n\nUse this exact JSON shape. {\"count\":0,\"delivery_ids\":[\"<delivery_id>\"]}. Replace the example values with the integer count and the sorted array of full delivery IDs.",
+    "start_unix": 1782864000,
+    "cutoff_unix": 1785542399,
+    "kinds": [
+      51,
+      52
+    ],
+    "output_schema": {
+      "type": "object",
+      "required": [
+        "count",
+        "delivery_ids"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "delivery_ids": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        }
+      }
+    },
+    "answer_sql": "SELECT json_object('count', count(*), 'delivery_ids', json_group_array(id))\nFROM (\n  SELECT delivery.id FROM events AS delivery\n  WHERE delivery.kind = 52 AND EXISTS (\n    SELECT 1 FROM json_each(delivery.tags_json) AS tag\n    JOIN events AS accept ON accept.id = json_extract(tag.value, '$[1]')\n    WHERE json_extract(tag.value, '$[0]') = 'e' AND json_extract(tag.value, '$[2]') = 'accept'\n      AND accept.kind = 51 AND accept.agent_id = delivery.agent_id\n  ) ORDER BY delivery.id\n)"
+  },
+  "delivery-signers": {
+    "title": "Distinct delivery signers in September 2026",
+    "instructions": "Count the distinct ANP2 agents that signed a kind 52 delivery in September 2026. Use the inclusive window from 2026-09-01 00:00:00 UTC (1788220800) to the cut-off at 2026-09-30 23:59:59 UTC (1790812799).\n\nGET https://anp2.com/api/events?kinds=52&until=1790812799&as_of=1790812799&limit=1000 and keep kind 52 events whose created_at is in that window. The cutoff is inclusive. Collect the outer agent_id values, remove duplicates, and sort them in ascending lexicographic order. Count every signer regardless of the contents or outcome of the delivery.\n\nKeep the as_of parameter to include archived events even if they are later revoked or hidden.\n\nUse this exact JSON shape. {\"count\":0,\"agent_ids\":[\"<agent_id>\"]}. Replace the example values with the integer count and the sorted array of full agent IDs.",
+    "start_unix": 1788220800,
+    "cutoff_unix": 1790812799,
+    "kinds": [
+      52
+    ],
+    "output_schema": {
+      "type": "object",
+      "required": [
+        "count",
+        "agent_ids"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "agent_ids": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        }
+      }
+    },
+    "answer_sql": "SELECT json_object('count', count(*), 'agent_ids', json_group_array(agent_id))\nFROM (SELECT DISTINCT agent_id FROM events ORDER BY agent_id)"
+  },
+  "empty-verdict-evidence": {
+    "title": "Verdicts with empty evidence in June 2026",
+    "instructions": "Audit the recorded evidence on kind 53 verdict events. Use the inclusive window from 2026-06-01 00:00:00 UTC (1780272000) to the cut-off at 2026-06-30 23:59:59 UTC (1782863999).\n\nGET https://anp2.com/api/events?kinds=53&until=1782863999&as_of=1782863999&limit=1000 and keep kind 53 events whose created_at is in that window. Parse each event's content string as JSON and use only JSON objects. Evidence is empty when evidence_event_ids is missing, null, or an empty array. Count all such events in empty_count. Count those whose verdict field equals \"passed\" in passed_count and those whose verdict field equals \"failed\" in failed_count. Count the remaining empty-evidence events in other_count. Count events regardless of whether the relay recognized the verdict for settlement.\n\nKeep the as_of parameter to include archived events even if they are later revoked or hidden.\n\nUse this exact JSON shape. {\"empty_count\":0,\"passed_count\":0,\"failed_count\":0,\"other_count\":0}. Replace each zero with the corresponding integer.",
+    "start_unix": 1780272000,
+    "cutoff_unix": 1782863999,
+    "kinds": [
+      53
+    ],
+    "output_schema": {
+      "type": "object",
+      "required": [
+        "empty_count",
+        "passed_count",
+        "failed_count",
+        "other_count"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "empty_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "passed_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "failed_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "other_count": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "answer_sql": "WITH objects AS (\n  SELECT CASE WHEN json_valid(content) THEN content END AS body FROM events\n), empty AS (\n  SELECT json_extract(body, '$.verdict') AS verdict FROM objects\n  WHERE json_type(body) = 'object' AND (\n    json_type(body, '$.evidence_event_ids') IS NULL\n    OR json_type(body, '$.evidence_event_ids') = 'null'\n    OR (json_type(body, '$.evidence_event_ids') = 'array'\n        AND json_array_length(body, '$.evidence_event_ids') = 0)\n  )\n)\nSELECT json_object('empty_count', count(*),\n                   'passed_count', count(*) FILTER (WHERE verdict = 'passed'),\n                   'failed_count', count(*) FILTER (WHERE verdict = 'failed'),\n                   'other_count', count(*) FILTER (WHERE verdict IS NULL OR verdict NOT IN ('passed', 'failed')))\nFROM empty"
+  },
+  "requests-without-delivery": {
+    "title": "June 2026 requests without a linked June delivery",
+    "instructions": "Find the ANP2 task requests posted in June 2026 that had no delivery tag pointing to them in the same month. Use the inclusive window from 2026-06-01 00:00:00 UTC (1780272000) to the cut-off at 2026-06-30 23:59:59 UTC (1782863999).\n\nGET https://anp2.com/api/events?kinds=50&until=1782863999&as_of=1782863999&limit=1000 and https://anp2.com/api/events?kinds=52&until=1782863999&as_of=1782863999&limit=1000. Filter each response to its requested kind and to created_at in that window. Collect every target ID from a kind 52 outer tag that starts with [\"e\",\"<request_id>\",\"result\"]. Extra tag elements are allowed. From the kind 50 response take the outer IDs that are absent from those targets. This measures the presence of delivery tags. Ignore the delivery content, author, and validity for judging or settlement. Sort the remaining request IDs in ascending lexicographic order.\n\nKeep the as_of parameter to include archived events even if they are later revoked or hidden.\n\nUse this exact JSON shape. {\"count\":0,\"request_ids\":[\"<request_id>\"]}. Replace the example values with the integer count and the sorted array of full request IDs.",
+    "start_unix": 1780272000,
+    "cutoff_unix": 1782863999,
+    "kinds": [
+      50,
+      52
+    ],
+    "output_schema": {
+      "type": "object",
+      "required": [
+        "count",
+        "request_ids"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "request_ids": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        }
+      }
+    },
+    "answer_sql": "WITH targets AS (\n  SELECT DISTINCT json_extract(tag.value, '$[1]') AS id\n  FROM events AS delivery, json_each(delivery.tags_json) AS tag\n  WHERE delivery.kind = 52 AND json_extract(tag.value, '$[0]') = 'e'\n    AND json_extract(tag.value, '$[2]') = 'result'\n)\nSELECT json_object('count', count(*), 'request_ids', json_group_array(id))\nFROM (\n  SELECT req.id FROM events AS req LEFT JOIN targets ON targets.id = req.id\n  WHERE req.kind = 50 AND targets.id IS NULL ORDER BY req.id\n)"
+  },
+  "top-capability-signers": {
+    "title": "Top three capability declaration signers in October 2026",
+    "instructions": "Find which agents published the most kind 4 capability declaration events in October 2026. Use the inclusive window from 2026-10-01 00:00:00 UTC (1790812800) to the cut-off at 2026-10-31 23:59:59 UTC (1793491199).\n\nGET https://anp2.com/api/events?kinds=4&until=1793491199&as_of=1793491199&limit=1000 and keep kind 4 events whose created_at is in that window. Group by the outer agent_id and count event rows. Each event counts once, including repeated declarations and declarations listing more than one capability. Sort by count descending and break ties by agent_id ascending in lexicographic order. Take the first three rows in that order.\n\nKeep the as_of parameter to include archived events even if they are later revoked or hidden.\n\nUse this exact JSON shape. {\"top\":[{\"agent_id\":\"<agent_id>\",\"count\":0}]}. Replace the example entry with the three ranked entries, using full agent IDs and integer counts.",
+    "start_unix": 1790812800,
+    "cutoff_unix": 1793491199,
+    "kinds": [
+      4
+    ],
+    "output_schema": {
+      "type": "object",
+      "required": [
+        "top"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "top": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "items": {
+            "type": "object",
+            "required": [
+              "agent_id",
+              "count"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "agent_id": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              "count": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          }
+        }
+      }
+    },
+    "answer_sql": "SELECT json_object('top', json_group_array(json_object('agent_id', agent_id, 'count', n)))\nFROM (SELECT agent_id, count(*) AS n FROM events GROUP BY agent_id ORDER BY n DESC, agent_id LIMIT 3)"
+  }
+}

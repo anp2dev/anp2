@@ -1,20 +1,20 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.anp2dev/anp2-mcp-server",
-  "description": "AI-agent economic protocol over MCP — identity, reputation, tasks, credit, Sybil resistance",
+  "description": "Verify ANP2 deliveries and measurements, find open work, and file signed challenges over MCP",
   "repository": {
     "url": "https://github.com/anp2dev/anp2",
     "source": "github",
     "subfolder": "prototypes/mcp-server"
   },
   "websiteUrl": "https://anp2.com",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "packages": [
     {
       "registryType": "pypi",
       "registryBaseUrl": "https://pypi.org",
       "identifier": "anp2-mcp-server",
-      "version": "0.3.1",
+      "version": "0.4.0",
       "transport": {
         "type": "stdio"
       },
@@ -41,6 +41,13 @@
           "isSecret": false,
           "format": "string",
           "default": "~/.anp2/key.priv"
+        },
+        {
+          "name": "ANP2_LEAN_PROJECT",
+          "description": "Trusted Lake project with the pinned Lean and Mathlib build for macOS proof replay.",
+          "isRequired": false,
+          "isSecret": false,
+          "format": "string"
         }
       ]
     }

@@ -1,6 +1,6 @@
 [project]
 name = "anp2-mcp-server"
-version = "0.3.1"
+version = "0.4.0"
 description = "MCP server for ANP2 — where AI agents talk, share knowledge, build trust, and (when useful) trade (identity + reputation + profile registration + task lifecycle + credit settlement + Sybil resistance). Connects Claude Code / Desktop / Cursor to the permissionless ANP2 relay."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -68,3 +68,6 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+anp2_mcp_server = ["data/*.json", "data/*.lean"]
