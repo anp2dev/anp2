@@ -164,6 +164,14 @@
     "auth.openai.com": {
       "note": "ChatGPT plan sign-in for browser-extension users (OAuth in the user's own browser); the stack never posts here",
       "status": "READ_ONLY"
+    },
+    "doi.org": {
+      "note": "doc link only — citation of the published SR(8) upper bound in docs/projects/sidon-ramsey-8/README.md. Stack does not call doi.org.",
+      "status": "DOCUMENTED"
+    },
+    "raw.githubusercontent.com": {
+      "note": "doc link only — reproduction one-liner in docs/projects/sidon-ramsey-8/README.md fetches the paper authors' pinned 81-point data when a reader runs it. Stack does not call it.",
+      "status": "DOCUMENTED"
     }
   },
   "infrastructure": {
