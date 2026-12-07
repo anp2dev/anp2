@@ -17,7 +17,7 @@
 #
 # Categories + rate caps (env-var overrideable):
 #   fork              cap_1h=1, cap_24h=1, cap_7d=3
-#   pr-create         cap_1h=1, cap_24h=2, cap_7d=5  (PLUS listing-PR check)
+#   pr-create         cap_1h=1, cap_24h=2, cap_7d=5  (PLUS listing approval and external spacing)
 #   pr-merge          cap_1h=2, cap_24h=5
 #   pr-comment        cap_1h=5, cap_24h=20
 #   issue-create      cap_1h=2, cap_24h=5
@@ -41,7 +41,13 @@
 #   → refuse unless ANP2_LISTING_PR_TURN_TOKEN env var matches the token
 #     printed when operator runs `tools/gh_safe.sh listing-pr-approve`.
 #
-# Bypass: explicit GH_SAFE_FORCE=1 (logged, doesn't skip listing-PR check).
+# External PR spacing (pr-create only):
+#   Targets outside anp2dev from -R/--repo or the origin remote require
+#   ANP2_EXTERNAL_PR_MIN_DAYS (default 10) since anp2dev's latest external PR.
+#   Use the newer of GitHub search and the local activity log. Refuse if
+#   the GitHub search fails.
+#
+# Bypass: explicit GH_SAFE_FORCE=1 (logged, doesn't skip either PR check).
 set -euo pipefail
 
 ACTION="${1:-}"
@@ -73,7 +79,7 @@ log_op() {
         "$ts" "$(now_unix)" "$action" "$esc_target" "$esc_status" >> "$LOG"
 }
 fail() {
-    echo "gh_safe: REFUSED — $1" >&2
+    echo "gh_safe: REFUSED ${2:-—} $1" >&2
     log_op "${ACTION:-?}" "${TARGET:-?}" "REFUSED:$1"
     exit 1
 }
@@ -223,6 +229,61 @@ require_listing_pr_approval() {
        Then re-run with ANP2_LISTING_PR_TURN_TOKEN=<token from that command>"
 }
 
+# ── External PR spacing ──────────────────────────────────────────────
+pr_spacing_target() {
+    local repo=$1
+    if [ -z "$repo" ]; then
+        repo=$(git remote get-url origin 2>/dev/null) || return 1
+        case "$repo" in
+            *://*) repo=${repo#*://}; repo=${repo#*/} ;;
+            *:*) repo=${repo#*:} ;;
+        esac
+        repo=${repo%/}
+        repo=${repo%.git}
+    fi
+    # A repository argument may include a hostname.
+    case "$repo" in */*/*) repo=${repo#*/} ;; esac
+    [[ "$repo" =~ ^[[:alnum:]_.-]+/[[:alnum:]_.-]+$ ]] || return 1
+    printf '%s\n' "$repo"
+}
+
+require_external_pr_spacing() {
+    local TARGET=$1 min_days=${ANP2_EXTERNAL_PR_MIN_DAYS:-10}
+    local github_ts recent
+    case "$min_days" in
+        *[!0-9]*) fail "ANP2_EXTERNAL_PR_MIN_DAYS must be a non-negative integer" external-pr-spacing ;;
+    esac
+
+    # Hold the lock through creation and logging so concurrent calls see the
+    # previous local entry even when GitHub search hasn't indexed it yet.
+    exec 9<"$LOG" || fail "could not open the activity log" external-pr-spacing
+    python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)' 2>/dev/null ||
+        fail "could not lock the activity log" external-pr-spacing
+    github_ts=$(gh api 'search/issues?q=author:anp2dev+type:pr+-user:anp2dev&sort=created&order=desc&per_page=1' \
+        --jq '.items[0].created_at' 2>/dev/null) || fail "GitHub search failed" external-pr-spacing
+    recent=$(python3 - "$LOG" "$github_ts" "$min_days" "$(now_unix)" 2>/dev/null <<'PY'
+import datetime
+import json
+import sys
+
+log, github_ts, min_days, now = sys.argv[1:]
+latest = 0
+if github_ts not in ('', 'null'):
+    latest = int(datetime.datetime.fromisoformat(github_ts.replace('Z', '+00:00')).timestamp())
+with open(log) as entries:
+    for line in entries:
+        entry = json.loads(line)
+        if entry.get('action') == 'external-pr-create' and entry.get('status') == 'OK':
+            latest = max(latest, entry['unix'])
+if latest and int(now) - latest < int(min_days) * 86400:
+    print(datetime.datetime.fromtimestamp(latest, datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'))
+PY
+    ) || fail "could not read external PR history" external-pr-spacing
+    if [ -n "$recent" ]; then
+        fail "latest external PR was $recent. Wait at least $min_days days between external PRs" external-pr-spacing
+    fi
+}
+
 # ── Operations ───────────────────────────────────────────────────────
 
 op_fork() {
@@ -230,6 +291,13 @@ op_fork() {
     TARGET="$target"
     [ -n "$target" ] || fail "usage: gh_safe fork <owner/repo>"
     preflight
+    # 2026-12-07: CLAUDE.md requires a single-use approval token for every fork (the rate cap alone let a test call through).
+    local fstored="" fpresented="${ANP2_FORK_TOKEN:-}"
+    [ -r internal/env/.gh-fork-token ] && fstored=$(cat internal/env/.gh-fork-token)
+    if [ -z "$fstored" ] || [ "$fpresented" != "$fstored" ]; then
+        fail "fork needs a single-use operator approval token (internal/env/.gh-fork-token + ANP2_FORK_TOKEN)"
+    fi
+    rm -f internal/env/.gh-fork-token
     check_rate fork 1 1 3
     # Also cross-check via API in case someone bypassed the log
     local n_api; n_api=$(recent_forks_24h_api)
@@ -248,17 +316,53 @@ op_pr_create() {
     # Detect target repo from --repo/-R WITHOUT consuming $@ (the actual
     # `gh pr create "$@"` below needs the original args intact — the old
     # `while shift` loop emptied $@, so gh got no args and printed usage).
-    local target_repo="" __prev=""
-    for __a in "$@"; do
-        if [ "$__prev" = "-R" ] || [ "$__prev" = "--repo" ]; then target_repo="$__a"; break; fi
-        __prev="$__a"
+    local target_repo="" spacing_repo external=0 next="" arg short_flags
+    local dry_run=false web=false help=false
+    for arg in "$@"; do
+        if [ -n "$next" ]; then
+            if [ "$next" = "repo" ]; then target_repo="$arg"; fi
+            next=""
+            continue
+        fi
+        # Strip leading boolean shorthands from a short-option group.
+        if [[ "$arg" =~ ^-([defw]+)(.*)$ ]]; then
+            short_flags=${BASH_REMATCH[1]}
+            arg=-${BASH_REMATCH[2]}
+            if [[ "$short_flags" == *w* ]]; then
+                web=true
+                if [[ "$short_flags" == *w && "$arg" == -=* ]]; then web=${arg#-=}; fi
+            fi
+        fi
+        case "$arg" in
+            --) break ;;
+            -R|--repo) next=repo ;;
+            -R=*|--repo=*) target_repo=${arg#*=} ;;
+            -R?*) target_repo=${arg#-R} ;;
+            -[aBbFHlmprTt]|--assignee|--base|--body|--body-file|--head|--label|--milestone|--project|--recover|--reviewer|--template|--title)
+                next=value ;;
+            --dry-run) dry_run=true ;;
+            --dry-run=*) dry_run=${arg#*=} ;;
+            --web) web=true ;;
+            --web=*) web=${arg#*=} ;;
+            -h|--help) help=true ;;
+            -h=*|--help=*) help=${arg#*=} ;;
+        esac
     done
+    spacing_repo=$(pr_spacing_target "$target_repo") ||
+        TARGET="?" fail "could not determine the target repository" external-pr-spacing
     if [ -z "$target_repo" ]; then
         target_repo=$(gh repo view --json nameWithOwner --jq '.nameWithOwner' 2>/dev/null || echo "")
     fi
+    case "$spacing_repo" in
+        [Aa][Nn][Pp]2[Dd][Ee][Vv]/*) ;;
+        *) external=1; require_external_pr_spacing "$spacing_repo" ;;
+    esac
     require_listing_pr_approval "$target_repo"
     check_rate pr-create 1 2 5
     if gh pr create "$@" 2>&1; then
+        if [ "$external" -eq 1 ] && [[ ! ",$dry_run,$web,$help," =~ ,(1|t|T|true|True|TRUE), ]]; then
+            log_op external-pr-create "$spacing_repo" "OK"
+        fi
         log_op pr-create "${target_repo:-?}" "OK"; return 0
     fi
     log_op pr-create "${target_repo:-?}" "FAILED"; return 1

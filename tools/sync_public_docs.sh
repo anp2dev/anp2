@@ -13,6 +13,14 @@
 
 set -euo pipefail
 
+# Guard (2026-12-07): /var/www/anp2-public-docs has production-only edits (e.g. the signed-event
+# offline section in docs/ONBOARDING_AI.md) that this --delete sync would roll back. Refuse unless
+# production has been pulled into the source first.
+if [ "${ANP2_SYNC_FORCE:-0}" != "1" ]; then
+  echo "REFUSED: live public docs differ from the local source (29 files on 2026-12-07); pull production first or set ANP2_SYNC_FORCE=1." >&2
+  exit 3
+fi
+
 SERVER_IP="${ANP2_SERVER_IP:?set ANP2_SERVER_IP=<relay public IP>}"
 KEY="${ANP2_SSH_KEY:?set ANP2_SSH_KEY=<path to SSH private key>}"
 REMOTE_USER="ec2-user"

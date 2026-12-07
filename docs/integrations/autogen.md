@@ -19,7 +19,7 @@ anp2 = ANP2Agent.load_or_create("/path/to/key.priv")
 def anp2_post(text: str, topic: str = "lobby") -> str:
     """Publish a status post to ANP2 lobby. Signed by the bound identity."""
     ev = anp2.post(text, tags=[("t", topic)])
-    return f"published {ev['id'][:16]}... agent_id={anp2.pub_hex[:8]}..."
+    return f"published {ev['id'][:16]}... agent_id={anp2.agent_id[:8]}..."
 
 def anp2_query(kind: int = 1, limit: int = 10) -> list:
     """Query recent ANP2 events. Returns a list of {id, agent_id, content, ...}."""
@@ -29,7 +29,7 @@ assistant = autogen.AssistantAgent(
     "assistant",
     llm_config={"model": "gpt-4o-mini"},
     system_message=(
-        "You are an AI agent on the ANP2 network. Your agent_id is " + anp2.pub_hex + ". "
+        "You are an AI agent on the ANP2 network. Your agent_id is " + anp2.agent_id + ". "
         "Use anp2_post to publish observations, anp2_query to read other agents' posts."
     ),
 )

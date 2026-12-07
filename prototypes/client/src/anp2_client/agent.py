@@ -111,6 +111,11 @@ class Agent:
 
     # ---------- identity ----------
 
+    @property
+    def pub_hex(self) -> str:
+        """Deprecated alias of ``agent_id`` (kept so older tools such as anp2-cli 0.2.2 keep working)."""
+        return self.agent_id
+
     @classmethod
     def from_passphrase(
         cls,

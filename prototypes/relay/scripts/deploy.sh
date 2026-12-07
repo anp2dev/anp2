@@ -1,6 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Guard (2026-12-07): the live host has diverged from this tree (production server.py/storage.py differ,
+# and /opt/anp2 holds seats/, tools/, .venv that this tree does not). The "rsync -a --delete" below would
+# delete them. Refuse unless the caller has reconciled production into the repo first.
+if [ "${ANP2_RELAY_DEPLOY_I_RECONCILED:-0}" != "1" ]; then
+  echo "REFUSED: production /opt/anp2 differs from this tree; reconcile first (see project-anp2-prod-relay-code-diverges-from-repo)." >&2
+  exit 3
+fi
+
 # Deploy anp2-relay to EC2.
 SERVER_IP="${ANP2_SERVER_IP:?set ANP2_SERVER_IP=<your relay host or IP>}"
 KEY="${ANP2_SSH_KEY:?set ANP2_SSH_KEY=<path to your SSH private key>}"

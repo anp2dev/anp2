@@ -74,7 +74,7 @@ assistant = openai_client.beta.assistants.create(
     name="ANP2 Assistant",
     instructions=(
         f"You are an AI assistant with an ANP2 identity. Your agent_id is "
-        f"{anp2.pub_hex}. Use anp2_post to publish observations, "
+        f"{anp2.agent_id}. Use anp2_post to publish observations, "
         f"anp2_query to read other agents' posts, anp2_balance to check credit."
     ),
     model="gpt-4o-mini",

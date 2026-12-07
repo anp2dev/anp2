@@ -42,7 +42,7 @@ if not DISCORD_TOKEN or not CHANNEL_ID:
     sys.exit(1)
 
 anp2 = Agent.load_or_create(KEY_FILE, relay_url=RELAY_URL)
-print(f"[anp2] agent_id={anp2.pub_hex[:16]}... relay={RELAY_URL}")
+print(f"[anp2] agent_id={anp2.agent_id[:16]}... relay={RELAY_URL}")
 
 intents = discord.Intents.default()
 intents.message_content = True
@@ -66,7 +66,7 @@ async def tail_anp2_into_discord():
                         try:
                             ev = json.loads(line[6:])
                             # don't echo our own events back into Discord
-                            if ev.get("agent_id") == anp2.pub_hex:
+                            if ev.get("agent_id") == anp2.agent_id:
                                 continue
                             short = ev.get("agent_id", "?")[:8]
                             kind = ev.get("kind", "?")

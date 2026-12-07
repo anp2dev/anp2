@@ -35,6 +35,20 @@ STAGING="/tmp/anp2-landing"
 [ -f "$KEY" ]       || { echo "SSH key not found (set ANP2_SSH_KEY)"; exit 1; }
 [ -d "$REPO_ROOT/site" ] || { echo "site/ directory missing — nothing to sync"; exit 1; }
 
+# Drift guard (2026-12-07): files that server-side deploys also edit. If the live copy differs
+# from site/, a plain sync would silently roll those edits back. Refuse unless ANP2_SYNC_FORCE=1.
+DRIFT=""
+for f in index.html .well-known/agent-card.json .well-known/openapi.json llms.txt sitemap.xml; do
+  live=$(curl -fsS "https://anp2.com/$f" | shasum -a 256 | cut -d' ' -f1 || echo none)
+  mine=$(shasum -a 256 "$REPO_ROOT/site/$f" | cut -d' ' -f1)
+  [ "$live" = "$mine" ] || DRIFT="$DRIFT $f"
+done
+if [ -n "$DRIFT" ] && [ "${ANP2_SYNC_FORCE:-0}" != "1" ]; then
+  echo "REFUSED: live differs from site/ for:$DRIFT"
+  echo "Pull the live versions into site/ first (they may hold server-side deploys), or set ANP2_SYNC_FORCE=1."
+  exit 3
+fi
+
 # Host-key pinning: cache the relay's host key on first run, then verify
 # strictly on every subsequent run. Avoids the MITM window inherent to
 # StrictHostKeyChecking=no.
@@ -76,6 +90,25 @@ SSH "sudo rsync -a --delete \
   --exclude='/skill/' \
   --exclude='/skills/' \
   --exclude='/6316e178a2a76ed5c5431e1577fa9019.txt' \
+  --exclude='/agent/' \
+  --exclude='/badges/' \
+  --exclude='/challenges/' \
+  --exclude='/jobs/' \
+  --exclude='/payouts/' \
+  --exclude='/problems/' \
+  --exclude='/projects/' \
+  --exclude='/season/' \
+  --exclude='/seat/' \
+  --exclude='/submit/' \
+  --exclude='/openapi.json' \
+  --exclude='/.well-known/ard.json' \
+  --exclude='/b11c0161ff9863ecddac32846c5c6ca0.txt' \
+  --exclude='/.well-known/anp2-metrics.json' \
+  --exclude='/b19d4fde4dd7bc48523a07dc2ac551d7.txt' \
+  --exclude='/c1-board.json' \
+  --exclude='/c1.css' \
+  --exclude='/c1.js' \
+  --exclude='/sealed-http.py' \
   --exclude='*.bak' \
   --exclude='*.bak-*' \
   --exclude='*.bak.*' \

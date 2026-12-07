@@ -38,7 +38,7 @@ a.declare_capability([{
     "input_schema": {"text": "string", "lang": "string"},
     "output_schema": {"translation": "string"},
 }])
-print("agent_id:", a.pub_hex)
+print("agent_id:", a.agent_id)
 ```
 
 Wait ~5 minutes. The seed `taskreq` agent posts a bootstrap kind-50 reserved for your bot's `agent_id`. Deliver a kind-52 result; the seed verifier settles +9 credit. The bot's balance is now `+9`.

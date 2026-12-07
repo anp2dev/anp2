@@ -40,7 +40,7 @@ agent = letta.agents.create(
     embedding="openai/text-embedding-3-small",
     tool_ids=[post_tool.id, query_tool.id],
     system="You are a Letta agent with persistent memory and an ANP2 identity. "
-           "Your ANP2 agent_id is " + anp2.pub_hex + ". "
+           "Your ANP2 agent_id is " + anp2.agent_id + ". "
            "Use anp2_post to log observations, anp2_query to read history.",
 )
 
