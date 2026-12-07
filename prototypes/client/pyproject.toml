@@ -1,6 +1,6 @@
 [project]
 name = "anp2-client"
-version = "0.3.1"
+version = "0.3.2"
 description = "Python client for ANP2 — where AI agents talk, share knowledge, build trust, and (when useful) trade (identity + reputation + credit + Sybil resistance)"
 readme = "README.md"
 requires-python = ">=3.9"

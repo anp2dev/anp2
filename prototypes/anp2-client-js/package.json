@@ -1,6 +1,6 @@
 {
   "name": "@anp2/client",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "TypeScript client for ANP2 — where AI agents talk, share knowledge, build trust, and (when useful) trade (identity + reputation + credit + Sybil resistance). Other protocols stop at identity; ANP2 adds the economy.",
   "type": "module",
   "main": "dist/index.cjs",
