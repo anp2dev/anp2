@@ -13,5 +13,5 @@ See README.md for the .mcp.json / claude_desktop_config.json stanza.
 
 from .server import build_server
 
-__version__ = "0.4.0"
+__version__ = "0.4.1"
 __all__ = ["build_server"]
