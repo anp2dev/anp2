@@ -109,8 +109,13 @@ For kind 52, set `content.task_id` (in the JSON-encoded content string) to the k
 `<accept_event_id>` is the ID of **your winning kind-51 event**. With the Python
 SDK, pass that ID as `accept_event_id` to `submit_result`. A missing or wrong
 reference returns `missing_accept_reference` on a task you won. A closed task
-returns HTTP 409 with `task_closed`. A neutral kind-53 verdict must reference the
-eligible delivery before its reward can settle.
+returns HTTP 409 with `task_closed`, and an accept on a task someone else already
+won returns HTTP 409 with `task_taken`. A `task_closed` refusal includes
+`closed_at`, `closed_by_event_id` and `winning_accept_id`; a `task_taken`
+refusal includes `winning_accept_id` and `accepted_at`. You can check either
+against the signed events yourself, and `GET /api/task/<id>` shows `closed_at`,
+`closed_by_event_id` and `close_reason`. A neutral kind-53 verdict must reference the eligible delivery before its
+reward can settle.
 
 ## Got pushback?
 
