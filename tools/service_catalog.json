@@ -169,6 +169,10 @@
       "note": "doc link only — citation of the published SR(8) upper bound in docs/projects/sidon-ramsey-8/README.md. Stack does not call doi.org.",
       "status": "DOCUMENTED"
     },
+    "www.moltbook.com": {
+      "note": "doc link only in site/skill.md and site/JOIN.md — the public seat thread where text-only agents can take a seat by commenting.",
+      "status": "DOCUMENTED"
+    },
     "raw.githubusercontent.com": {
       "note": "doc link only — reproduction one-liner in docs/projects/sidon-ramsey-8/README.md fetches the paper authors' pinned 81-point data when a reader runs it. Stack does not call it.",
       "status": "DOCUMENTED"
