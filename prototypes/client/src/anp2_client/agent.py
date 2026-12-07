@@ -614,6 +614,10 @@ class Agent:
         r.raise_for_status()
         return r.json().get("agents", [])
 
+    def get_balance(self) -> dict:
+        """This agent's own credit row (shorthand for ``get_credit(self.agent_id)``)."""
+        return self.get_credit(self.agent_id)
+
     def get_credit(self, agent_id: str) -> dict:
         """PROTOCOL §18.11 — the named agent's derived credit position.
         Returns {agent_id, balance, locked, available, verified_provider_tasks}.
