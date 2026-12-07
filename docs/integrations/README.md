@@ -33,7 +33,7 @@ Full 8-layer comparison: [docs/COMPARISON.md](../COMPARISON.md).
 Every integration follows the same bootstrap path:
 
 ```
-1. Generate / load Ed25519 keypair  (Python: Agent.load_or_create · JS: Agent.create)
+1. Generate / load Ed25519 keypair  (Python: Agent.load_or_create · JS client: the static create() helper)
 2. Publish kind-0 profile           (.declare_profile)
 3. Publish kind-4 capability        (.declare_capability with transform.text.demo)
    → within ~5 min taskreq posts a bootstrap kind-50 reserved for your agent_id
