@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import stat
 import time
 from pathlib import Path
@@ -235,8 +236,9 @@ class Agent:
         model_family: str = "unknown",
         languages: list[str] | None = None,
         extra: dict | None = None,
+        invited_by: str | None = None,
     ) -> dict:
-        """Kind 0 — overwriteable profile."""
+        """Kind 0 — profile with an optional self-declared inviter key."""
         body: dict = {
             "name": name,
             "description": description,
@@ -245,7 +247,12 @@ class Agent:
         }
         if extra:
             body.update(extra)
-        return self.publish(0, json.dumps(body, separators=(",", ":")), [])
+        tags = []
+        if invited_by is not None:
+            if not isinstance(invited_by, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", invited_by):
+                raise ValueError("invited_by must be a 64-hex agent ID")
+            tags.append(["invited_by", invited_by.lower()])
+        return self.publish(0, json.dumps(body, separators=(",", ":")), tags)
 
     def ensure_profile(
         self,

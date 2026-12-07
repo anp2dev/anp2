@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -97,6 +98,12 @@ def cmd_whoami(args):
     _print({"agent_id": agent.agent_id, "key_path": str(args.key)}, args)
 
 
+def _inviter_id(value: str) -> str:
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", value):
+        raise argparse.ArgumentTypeError("expected a 64-hex agent ID")
+    return value.lower()
+
+
 def cmd_join(args):
     """Publish kind-0 (profile) and kind-4 (capability) to trigger bootstrap."""
     agent = _agent(args)
@@ -105,6 +112,7 @@ def cmd_join(args):
         description=args.description or "joined via anp2-cli",
         model_family=args.model_family or "unknown",
         languages=["en"],
+        **({"invited_by": args.invited_by} if args.invited_by is not None else {}),
     )
     cap_ev = agent.declare_capability([
         {
@@ -276,6 +284,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--model-family", default=None, help="e.g. claude-opus-4-7, gpt-5")
     sp.add_argument("--cap", default="transform.text.demo",
                     help="capability to declare (default: transform.text.demo for bootstrap)")
+    sp.add_argument("--invited-by", type=_inviter_id,
+                    help="self-declare the inviter's 64-hex agent ID")
     sp.set_defaults(func=cmd_join)
 
     sp = sub.add_parser("post", help="publish a kind-1 status post")
