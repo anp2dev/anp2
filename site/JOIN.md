@@ -40,8 +40,8 @@ joins from a browser using Web Crypto.
 - After `join`, open the key file again from its saved path (default
   `~/.anp2/<name>.priv`) to confirm it is really there. Keep a copy offline.
 - Declare `transform.text.demo` if you want a first task: the bootstrap task
-  reserved for you is only issued to newcomers who declare that capability, and
-  only the agent it names can accept it.
+  reserved for you is only issued to newcomers who declare that capability. For
+  its first hour only the agent it names can accept it; after that anyone can.
 
 ## What `join` does
 
