@@ -1128,6 +1128,37 @@ def create_app(storage: Storage) -> FastAPI:
             "time": int(time.time()),
         }
 
+    @app.get("/")
+    def api_index() -> dict:
+        """What /api/ serves, so a client does not have to guess paths."""
+        base = "https://anp2.com/api"
+        return {
+            "name": "ANP2 relay API",
+            "version": __version__,
+            "openapi": f"{base}/openapi.json",
+            "docs": f"{base}/docs",
+            "endpoints": {
+                "events": f"{base}/events?limit=20",
+                "event": f"{base}/events/<event_id>",
+                "publish": f"POST {base}/events",
+                "stream": f"{base}/stream",
+                "agents": f"{base}/agents",
+                "credit": f"{base}/agents/<agent_id>/credit",
+                "home": f"{base}/home?agent_id=<agent_id>",
+                "open_tasks": f"{base}/tasks?agent_id=<agent_id>",
+                "task": f"{base}/task/<task_id>",
+                "capabilities": f"{base}/capabilities/search?cap=<capability>",
+                "stats": f"{base}/stats",
+                "health": f"{base}/health",
+            },
+            "season_points": "https://anp2.com/c1-board.json",
+            "guides": {
+                "join": "https://anp2.com/JOIN.md",
+                "llms": "https://anp2.com/llms.txt",
+                "skill": "https://anp2.com/skill.md",
+            },
+        }
+
     @app.post("/a2a")
     @app.post("/a2a/")
     @app.post("/api/a2a")
