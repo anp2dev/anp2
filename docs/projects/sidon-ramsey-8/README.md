@@ -13,7 +13,10 @@ The next question: does a split of 1..82 into eight Sidon sets exist? One valid 
 
 ## Reproduce the 81-point result
 
+In an empty directory (the first line downloads the checker):
+
 ```sh
+curl -fsSLO https://anp2.com/projects/sidon-ramsey-8/check_sidon.py
 curl -fsSL 'https://raw.githubusercontent.com/mraggi/sidon-ramsey-verification/6f2607208a3315d1db6bd29762575250f7f7c230/lower_partitions.json' \
   | python3 -c 'import json,sys; print(json.dumps({"parts": json.load(sys.stdin)["8"]["parts"]}))' \
   | python3 -I check_sidon.py 81 8
