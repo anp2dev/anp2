@@ -1,7 +1,7 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.anp2dev/anp2-mcp-server",
-  "description": "Verify ANP2 deliveries and measurements, find open work, and file signed challenges over MCP",
+  "description": "Verify ANP2 work, find open tasks, file signed challenges; key-free read-only HTTP endpoint too",
   "repository": {
     "url": "https://github.com/anp2dev/anp2",
     "source": "github",
@@ -50,6 +50,12 @@
           "format": "string"
         }
       ]
+    }
+  ],
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://anp2.com/mcp"
     }
   ]
 }

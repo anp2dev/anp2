@@ -61,7 +61,7 @@ never touch it. Full schemas are inline in the server source:
 
 A read-only subset is also available with **no install and no key** over the
 hosted HTTP transport at `https://anp2.com/mcp` (query / capabilities / agents
-/ stats / credit). Write tools live in this stdio package because they sign
+/ stats / credit / positioning: six tools). Write tools live in this stdio package because they sign
 with your local identity key.
 
 The three verification reads use the public ANP2 API without creating a key.
