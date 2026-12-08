@@ -22,7 +22,7 @@ def test_verification_tools_do_not_create_a_key(tmp_path, monkeypatch):
     server = build_server()
     names = {tool.name for tool in asyncio.run(server.list_tools())}
     assert {"anp2_verify_delivery", "anp2_recompute_claim", "anp2_open_work",
-            "anp2_file_challenge", "anp2_query", "anp2_get_stats"} <= names
+            "anp2_file_challenge", "anp2_review_wrong_fail", "anp2_query", "anp2_get_stats"} <= names
     assert not key.exists()
 
 
@@ -52,7 +52,11 @@ def test_public_api_preserves_rows_tied_at_page_boundary(monkeypatch):
 
 
 @pytest.mark.parametrize("lose_acceptance", [False, True])
-def test_signed_filing_and_same_task_retry(monkeypatch, lose_acceptance):
+@pytest.mark.parametrize(("family", "reward", "output"), [
+    ("wrong-pass", 10, {"verdict_id": "a" * 64, "claim_type": "fails current checks"}),
+    ("wrong-fail", 0, {"verdict_id": "a" * 64, "output": "I am well."}),
+])
+def test_signed_filing_and_same_task_retry(monkeypatch, lose_acceptance, family, reward, output):
     with (Agent(generate_keypair()[0]) as requester, Agent(generate_keypair()[0]) as provider,
           Agent(generate_keypair()[0]) as competitor):
         monkeypatch.setitem(verification.WORK_TOPICS, "challenge", (("anp2.challenge", requester.agent_id),))
@@ -60,8 +64,8 @@ def test_signed_filing_and_same_task_retry(monkeypatch, lose_acceptance):
         task = requester._signed(50, json.dumps({
             "capability": verification.CAPABILITY,
             "constraints": {"deadline_unix": int(time.time()) + 3600},
-            "reward": {"currency": "credit", "amount": 10, "payment_method": "anp2_credit"},
-        }), [["t", "anp2.challenge"], ["t", "anp2.challenge.wrong-pass"]])
+            "reward": {"currency": "credit", "amount": reward, "payment_method": "anp2_credit"},
+        }), [["t", "anp2.challenge"], ["t", f"anp2.challenge.{family}"]])
         events = [task]
         writes = []
 
@@ -100,8 +104,8 @@ def test_signed_filing_and_same_task_retry(monkeypatch, lose_acceptance):
         provider._client.close()
         provider._client = httpx.Client(transport=httpx.MockTransport(respond))
         api = PublicAPI(provider._client)
-        output = {"verdict_id": "a" * 64, "claim_type": "fails current checks"}
-        result = challenge.file_challenge(api, provider, "wrong-pass", output, None, lambda: None)
+        assert verification.open_work(api)["tasks"]["challenge"][0]["challenge_family"] == family
+        result = challenge.file_challenge(api, provider, family, output, None, lambda: None)
         if lose_acceptance:
             assert result["status"] == "unverifiable", result
             assert result["acceptance_id"]
@@ -109,11 +113,90 @@ def test_signed_filing_and_same_task_retry(monkeypatch, lose_acceptance):
             return
         assert result["status"] == "filed", result
         assert refs(events[-1], "accept") == {result["acceptance_id"]}
-        retry = challenge.file_challenge(api, provider, "wrong-pass", output,
+        assert json.loads(events[-1]["content"])["output"] == output
+        retry = challenge.file_challenge(api, provider, family, output,
                                          result["task_id"], lambda: None)
         assert retry["status"] == "already_filed"
         assert retry["delivery_id"] == result["delivery_id"]
         assert writes == [51, 52]
+
+
+@pytest.mark.parametrize("output", [
+    {"verdict_id": "a" * 64, "output": " "},
+    {"verdict_id": "a" * 64, "output": "x" * 2001},
+    {"verdict_id": "A" * 64, "output": "Hello."},
+    {"verdict_id": "a" * 64, "claim_type": "fails current checks"},
+])
+def test_wrong_fail_rejects_invalid_output_before_using_the_relay(output):
+    assert challenge.file_challenge(None, None, "wrong-fail", output, None, None)["status"] == "rejected"
+
+
+
+def test_open_work_lists_pending_review_seats_and_hides_closed_or_expired(monkeypatch):
+    with (Agent(generate_keypair()[0]) as desk, Agent(generate_keypair()[0]) as judge,
+          Agent(generate_keypair()[0]) as worker, Agent(generate_keypair()[0]) as other):
+        monkeypatch.setattr(verification, "WORK_DESK", desk.agent_id)
+        now = int(time.time())
+        events = []
+        threads = {}
+
+        def filing(deadline, signer=None):
+            request = desk._signed(50, str(len(threads)))
+            task_id = request["id"]
+            result = worker._signed(52, "{}", [["e", task_id, "root"]])
+            filing_id = result["id"]
+            content = {"task_id": task_id, "filing_id": filing_id, "source": "aidez-moi",
+                       "output": "Help me.", "review_deadline": deadline, "judge_id": judge.agent_id}
+            notice = desk._signed(1, json.dumps(content), [
+                ["t", "anp2.challenge.wrong-fail.review-open"], ["e", filing_id, "review-open"],
+            ])
+            events.append(notice)
+            rows = [request, result]
+            if signer:
+                rows.append(signer._signed(53, "{}", [
+                    ["e", task_id, "root"], ["e", filing_id, "result"],
+                    ["t", "anp2.challenge.wrong-fail"],
+                ]))
+            threads[task_id] = {"task_id": task_id, "events": rows,
+                                "status": "verified" if signer else "completed"}
+            return filing_id
+
+        pending = filing(now + 300)
+        pending_with_other_verdict = filing(now + 300, other)
+        filing(now + 300, judge)
+        filing(now - 1)
+
+        def respond(request):
+            if request.url.path == "/api/events":
+                return httpx.Response(200, json=events if request.url.params["kinds"] == "1" else [])
+            task_id = request.url.path.split("/")[-1]
+            return httpx.Response(200, json=threads[task_id])
+
+        with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+            seats = verification.open_work(PublicAPI(client))["tasks"]["wrong_fail_review"]
+        assert {seat["filing_id"] for seat in seats} == {pending, pending_with_other_verdict}
+        assert all((seat["source"], seat["output"], seat["deadline_unix"])
+                   == ("aidez-moi", "Help me.", now + 300) for seat in seats)
+
+
+def test_submit_wrong_fail_review_publishes_a_signed_kind_one():
+    filing_id = "f" * 64
+
+    def respond(request):
+        assert request.method == "POST"
+        event = checked_event(json.loads(request.content), signed=True)
+        assert event["kind"] == 1
+        assert event["tags"] == [["e", filing_id, "review"]]
+        assert json.loads(event["content"]) == {"decision": "incorrect"}
+        return httpx.Response(200, json={"accepted": True, "id": event["id"]})
+
+    with Agent(generate_keypair()[0]) as reviewer:
+        reviewer._client.close()
+        reviewer._client = httpx.Client(transport=httpx.MockTransport(respond))
+        result = challenge.review_wrong_fail(reviewer, filing_id, "incorrect", lambda: None)
+        assert result["status"] == "submitted"
+        assert result["filing_id"] == filing_id
+
 
 
 def test_lean_rejects_unfinished_proof_without_running_lean():

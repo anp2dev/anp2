@@ -63,11 +63,16 @@ def test_public_measurement_recipes(api, claim_id, value):
 def test_public_open_work(api):
     result = open_work(api)
     assert result["status"] == "ok", result
-    assert set(result["tasks"]) == {"recompute", "challenge", "lean_proof"}
-    for tasks in result["tasks"].values():
+    assert set(result["tasks"]) == {"recompute", "challenge", "lean_proof", "wrong_fail_review"}
+    for family, tasks in result["tasks"].items():
         for task in tasks:
             assert task["deadline_unix"] > result["checked_at_unix"]
-            assert task["url"] == f'{SITE}/try/?task={task["task_id"]}'
+            if family == "wrong_fail_review":
+                assert len(task["filing_id"]) == 64
+                assert isinstance(task["source"], str)
+                assert isinstance(task["output"], str)
+            else:
+                assert task["url"] == f'{SITE}/try/?task={task["task_id"]}'
             assert task["evidence_url"] == f'{SITE}/api/task/{task["task_id"]}'
 
 

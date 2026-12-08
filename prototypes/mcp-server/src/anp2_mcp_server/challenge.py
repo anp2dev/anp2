@@ -94,13 +94,14 @@ def file_challenge(api, agent, family, output, task_id, enforce_rate):
             if winner is not None or thread.get("status") != "pending":
                 raise EvidenceError("The challenge is no longer available for acceptance.")
             reward = body(request).get("reward")
-            if (not isinstance(reward, dict) or reward.get("currency") != "credit"
+            amount = reward.get("amount") if isinstance(reward, dict) else None
+            if (type(amount) is not int or reward.get("currency") != "credit"
                     or reward.get("payment_method") != "anp2_credit"
-                    or type(reward.get("amount")) is not int or reward["amount"] <= 0):
+                    or (amount != 0 if family == "wrong-fail" else amount <= 0)):
                 raise EvidenceError("The standing challenge has an unsupported reward.")
             enforce_rate()
             ack = agent.accept_task(
-                task_id=task_id, eta_unix=due, price_quote={"currency": "credit", "amount": reward["amount"]},
+                task_id=task_id, eta_unix=due, price_quote={"currency": "credit", "amount": amount},
                 terms_hash=hashlib.sha256(b"").hexdigest(), requester_agent_id=request["agent_id"],
                 capability=CAPABILITY,
             )
@@ -125,3 +126,16 @@ def file_challenge(api, agent, family, output, task_id, enforce_rate):
     except (httpx.HTTPError, ValueError):
         result["reason"] = "A relay write could not be confirmed. Resume with the same task ID."
     return result
+
+
+def review_wrong_fail(agent, filing_id, decision, enforce_rate):
+    if not is_id(filing_id) or decision not in ("correct", "incorrect"):
+        return {"status": "rejected", "reason": "Provide a filing ID and a correct or incorrect decision."}
+    try:
+        enforce_rate()
+        ack = agent.publish(1, compact({"decision": decision}), [["e", filing_id, "review"]])
+    except (httpx.HTTPError, RuntimeError, ValueError):
+        ack = None
+    if not isinstance(ack, dict) or ack.get("accepted") is not True or not is_id(ack.get("id")):
+        return {"status": "unverifiable", "reason": "The relay did not acknowledge the signed review."}
+    return {"status": "submitted", "filing_id": filing_id, "review_id": ack["id"]}

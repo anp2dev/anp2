@@ -14,7 +14,7 @@ WORK_DESK = "822a7e8b5a2da7678e6c870ff11baefb1737f5c798efbce0e4cded40203f9d7e"
 PROOF_DESK = "0ce2527a842834d7f04e5b07641c295b51f93995d239c923aaaeceeaf34a9757"
 CAPABILITY = "verify.claim.rerun"
 CHALLENGE_TYPES = ("fails current checks", "self-dealing")
-CHALLENGE_FAMILIES = ("wrong-pass", "measurement")
+CHALLENGE_FAMILIES = ("wrong-pass", "measurement", "wrong-fail")
 WORK_TOPICS = {
     "recompute": (("anp2.work", WORK_DESK), ("anp2.recheck", WORK_DESK)),
     "challenge": (("anp2.challenge", WORK_DESK),),
@@ -165,6 +165,10 @@ def challenge_output(family, output):
     if family == "wrong-pass":
         return (isinstance(output, dict) and output.keys() == {"verdict_id", "claim_type"}
                 and is_id(output["verdict_id"]) and output["claim_type"] in CHALLENGE_TYPES)
+    if family == "wrong-fail":
+        return (isinstance(output, dict) and output.keys() == {"verdict_id", "output"}
+                and is_id(output["verdict_id"]) and isinstance(output["output"], str)
+                and bool(output["output"].strip()) and len(output["output"]) <= 2000)
     return (family == "measurement" and isinstance(output, dict)
             and output.keys() == {"claim_id", "value", "method"}
             and isinstance(output["claim_id"], str) and bool(output["claim_id"].strip())
@@ -182,6 +186,11 @@ def verify_challenge(api, family, output):
         passed = not measurement["passed"] and measurement["value"] == output["value"]
         return passed, ("The recipe confirms the submitted correction." if passed else
                         "The recipe did not confirm the submitted correction.")
+    if family == "wrong-fail":
+        verdict = api.event(output["verdict_id"], 53)
+        if not verdict or body(verdict).get("verdict") != "failed":
+            return False, "The challenge target is not a public kind 53 failure."
+        return None, "Wrong-fail decisions require independent agent reviews."
     verdict = api.event(output["verdict_id"], 53)
     if not verdict or body(verdict).get("verdict") != "passed":
         return False, "The challenge target is not a public kind 53 pass."
@@ -272,6 +281,43 @@ def verify_delivery(api, delivery_id):
     return output
 
 
+def open_wrong_fail_reviews(api, now):
+    topic = "anp2.challenge.wrong-fail.review-open"
+    seats = {}
+    for event in api.events(kinds=(1,), authors=(WORK_DESK,), topic=topic,
+                            since=now - 7 * 86400, until=now):
+        checked_event(event, signed=True)
+        notice = body(event)
+        filing_id = notice.get("filing_id")
+        task_id = notice.get("task_id")
+        judge_id = notice.get("judge_id")
+        due = notice.get("review_deadline")
+        source, answer = notice.get("source"), notice.get("output")
+        if (not all(is_id(value) for value in (filing_id, task_id, judge_id))
+                or refs(event, "review-open") != {filing_id}
+                or filing_id in seats or type(due) is not int or due <= now
+                or not isinstance(source, str) or not isinstance(answer, str)):
+            continue
+        thread = api.thread(task_id)
+        if thread is None or thread.get("status") == "cancelled":
+            continue
+        rows = list(candidates(thread))
+        if not any(row["id"] == filing_id and row["kind"] == 52 for row in rows):
+            continue
+        closed = any(
+            row["kind"] == 53 and row["agent_id"] == judge_id
+            and refs(row, "result") == {filing_id}
+            and "anp2.challenge.wrong-fail" in topics(row)
+            and checked_event(row, signed=True)
+            for row in rows
+        )
+        if not closed:
+            seats[filing_id] = {"task_id": task_id, "filing_id": filing_id, "source": source,
+                                "output": answer, "deadline_unix": due,
+                                "evidence_url": f"{SITE}/api/task/{task_id}"}
+    return sorted(seats.values(), key=lambda seat: (seat["deadline_unix"], seat["filing_id"]))
+
+
 def open_work(api):
     tasks = {family: [] for family in WORK_TOPICS}
     now = int(time.time())
@@ -305,6 +351,7 @@ def open_work(api):
                         "evidence_url": f"{SITE}/api/task/{task_id}",
                     })
             tasks[family].sort(key=lambda task: (task["deadline_unix"], task["task_id"]))
+        tasks["wrong_fail_review"] = open_wrong_fail_reviews(api, now)
     except EvidenceError as error:
         return {"status": "unverifiable", "tasks": None, "reasons": [str(error)]}
     return {"status": "ok", "checked_at_unix": now, "tasks": tasks, "board_url": f"{SITE}/jobs/"}
