@@ -61,6 +61,29 @@ def task_write_target(event: Event) -> str:
     )
 
 
+_LIFECYCLE_ROLES = ("root", "accept", "result", "verify")
+
+
+def check_reference_format(event: Event) -> None:
+    """Refuse lifecycle references that can never be matched: the relay links
+    events only by the full 64-hex ID, so a shortened ID is stored but ignored."""
+    bad = [t[1] for t in event.tags if len(t) >= 3 and t[0] == "e" and t[2] in _LIFECYCLE_ROLES
+           and not (isinstance(t[1], str) and re.fullmatch(r"[0-9a-f]{64}", t[1]))]
+    content = _content(event)
+    for key in ("task_id", "result_id"):
+        value = content.get(key)
+        if value is not None and not (isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value)):
+            bad.append(value)
+    if bad:
+        raise TaskWriteError(
+            "invalid_event_reference",
+            f"kind {event.kind} references must be full 64-character lowercase hex event IDs; "
+            f"got {', '.join(repr(v) for v in bad[:3])}. A shortened ID is never matched, "
+            "so the event could not take part in the task.",
+            details={"invalid_references": [str(v) for v in bad[:10]]},
+        )
+
+
 @dataclass
 class TaskEvaluation:
     task_id: str

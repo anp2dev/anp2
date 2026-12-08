@@ -14,7 +14,7 @@ from typing import Callable
 
 from .events import Event
 from .rooms_protocol import ROOM_KINDS, requested, reservation
-from .tasks import evaluate_task, task_write_target
+from .tasks import check_reference_format, evaluate_task, task_write_target
 from .trust import compute_trust, parse_votes
 
 OnInsert = Callable[[Event], None]
@@ -369,10 +369,12 @@ class Storage:
                     raise RoomError("room_event_irreversible")
             try:
                 conn.execute("BEGIN IMMEDIATE")
-                if check_task_write and event.kind in (51, 52):
+                if check_task_write and event.kind in (51, 52, 53):
                     # Replays of an accepted event still succeed after the task closes.
                     if conn.execute("SELECT 1 FROM events WHERE id = ?", (event.id,)).fetchone():
                         return False
+                    check_reference_format(event)
+                if check_task_write and event.kind in (51, 52):
                     task_id = task_write_target(event)
                     thread = self._task_thread(conn, task_id)
                     task = evaluate_task(task_id, thread, received_at)
