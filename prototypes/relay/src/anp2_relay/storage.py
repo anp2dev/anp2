@@ -35,6 +35,20 @@ CREATE INDEX IF NOT EXISTS events_by_agent ON events(agent_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS events_by_kind ON events(kind, created_at DESC);
 CREATE INDEX IF NOT EXISTS events_by_created ON events(created_at DESC);
 
+-- Append-only: one row per race, written when the deciding event arrives, never updated.
+CREATE TABLE IF NOT EXISTS ordering_shadow_log (
+    race TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    other_event_id TEXT NOT NULL,
+    signed_order_winner TEXT NOT NULL,
+    arrival_order_winner TEXT NOT NULL,
+    detail_seconds INTEGER,
+    rule_version TEXT NOT NULL,
+    appended_at INTEGER NOT NULL,
+    PRIMARY KEY (race, event_id, other_event_id)
+);
+
 CREATE TABLE IF NOT EXISTS tags (
     event_id TEXT NOT NULL,
     name TEXT NOT NULL,
@@ -354,6 +368,46 @@ class Storage:
                 conn.execute("INSERT INTO tags(event_id, name, value) VALUES(?, ?, ?)",
                              (event.id, tag[0], tag[1]))
 
+    @staticmethod
+    def _shadow_verdicts(conn: sqlite3.Connection, event: Event, received_at: int) -> list[tuple]:
+        """Decide each ordering race this event closes, by signed time and by arrival time."""
+        if event.kind not in (51, 52, 55):
+            return []
+        root = next((t[1] for t in event.tags if len(t) >= 3 and t[0] == "e" and t[2] == "root"), None)
+        request = conn.execute("SELECT agent_id, content FROM events WHERE id=? AND kind=50",
+                               (root,)).fetchone() if root else None
+        if request is None:
+            return []
+        out = []
+        if event.kind == 52:
+            try:
+                constraints = json.loads(request["content"] or "{}").get("constraints") or {}
+                deadline = int(constraints["deadline_unix"])
+            except (ValueError, TypeError, KeyError, AttributeError):
+                return []
+            signed = "on_time" if event.created_at <= deadline else "late"
+            arrived = "on_time" if received_at <= deadline else "late"
+            out.append(("delivery_vs_deadline", root, event.id, root, signed, arrived, received_at - deadline))
+            return out
+        thread = conn.execute(
+            "SELECT e.id, e.kind, e.agent_id, e.created_at, e.received_at FROM events e "
+            "JOIN tags t ON t.event_id = e.id WHERE t.name='e' AND t.value=? AND e.kind IN (51, 55)",
+            (root,)).fetchall()
+        rows = [(r["id"], r["kind"], r["agent_id"], r["created_at"], r["received_at"]) for r in thread]
+        rows.append((event.id, event.kind, event.agent_id, event.created_at, received_at))
+        accepts = sorted({r for r in rows if r[1] == 51}, key=lambda r: (r[3], r[0]))
+        cancels = [r for r in rows if r[1] == 55 and r[2] == request["agent_id"]]
+        if not accepts:
+            return []
+        accept = accepts[0]
+        for cancel in cancels:
+            if event.id not in (cancel[0], accept[0]):
+                continue
+            signed = "cancel" if cancel[3] < accept[3] else "accept"
+            arrived = "cancel" if cancel[4] < accept[4] else "accept"
+            out.append(("cancel_vs_accept", root, cancel[0], accept[0], signed, arrived, cancel[4] - accept[4]))
+        return out
+
     def insert(self, event: Event, received_at: int, *, check_task_write: bool = False) -> bool:
         """Returns True if inserted, False if duplicate (id collision)."""
         rooms = self.rooms_service
@@ -382,6 +436,12 @@ class Storage:
                     if event.kind == 52:
                         task.check_result(event)
                 self._write_event_rows(conn, event, received_at)
+                try:
+                    for row in self._shadow_verdicts(conn, event, received_at):
+                        conn.execute("INSERT OR IGNORE INTO ordering_shadow_log VALUES (?,?,?,?,?,?,?,?,?)",
+                                     (*row, SHADOW_RULE_VERSION, received_at))
+                except (sqlite3.Error, ValueError, TypeError):
+                    pass  # the shadow never blocks a write
                 if rooms:
                     rooms.legacy_inserted(conn, event)
                 conn.commit()
@@ -1704,6 +1764,21 @@ class Storage:
         finally:
             conn.close()
 
+    def ordering_shadow_log(self) -> dict:
+        """Rows appended at decision time, grouped by the rule version that wrote them."""
+        with self.connection() as conn:
+            rows = [dict(r) for r in conn.execute(
+                "SELECT * FROM ordering_shadow_log ORDER BY appended_at")]
+        epochs: dict[str, dict] = {}
+        for r in rows:
+            e = epochs.setdefault(r["rule_version"], {"rule_version": r["rule_version"], "first_appended_at": r["appended_at"],
+                                                      "decisions": {}, "disagreements": 0})
+            e["decisions"][r["race"]] = e["decisions"].get(r["race"], 0) + 1
+            e["disagreements"] += r["signed_order_winner"] != r["arrival_order_winner"]
+        return {"epochs": list(epochs.values()),
+                "disagreement_rows": [r for r in rows if r["signed_order_winner"] != r["arrival_order_winner"]][:200],
+                "current_rule_version": SHADOW_RULE_VERSION}
+
     def ordering_shadow(self) -> dict:
         """Compare the signed-time rules with what arrival order would decide.
 
@@ -2298,3 +2373,10 @@ class Storage:
                 "verified_provider_tasks": int(verified.get(aid, 0)),
             }
         return out
+
+
+import hashlib as _hashlib
+import inspect as _inspect
+
+# The version is the hash of the deciding code, so a rule change starts a new epoch by itself.
+SHADOW_RULE_VERSION = _hashlib.sha256(_inspect.getsource(Storage._shadow_verdicts).encode()).hexdigest()[:12]

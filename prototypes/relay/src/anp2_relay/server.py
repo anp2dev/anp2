@@ -2352,10 +2352,12 @@ def create_app(storage: Storage) -> FastAPI:
         now = int(time.time())
         if _shadow_cache.get("at", 0) < now - 300:
             body = storage.ordering_shadow()
+            body = {"shadow": storage.ordering_shadow_log(),
+                    "backtest": {**body, "note": "Recomputed over the whole stored history with the code deployed now. "
+                                                  "This is a backtest, not a shadow: a query change re-judges old rows."}}
+            body["shadow"]["note"] = ("Append-only. Each row is written when the deciding event arrives, stamped with the "
+                                      "hash of the deciding code, and never updated. A code change starts a new epoch.")
             body["computed_at"] = now
-            body["shadow_published_since"] = 1796757600  # 2026-12-08T19:20Z, first deploy of this view
-            body["note"] = ("Recomputed over the whole stored history on each refresh. Decisions before "
-                            "shadow_published_since were compared retroactively, not observed live.")
             _shadow_cache.update(at=now, body=body)
         return _shadow_cache["body"]
 
