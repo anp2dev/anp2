@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
+import re
+import time
 from dataclasses import dataclass
 
 from .events import Event
+
+BOOTSTRAP_RESERVE_SEC = int(os.environ.get("ANP2_BOOTSTRAP_RESERVE_SEC", str(60 * 60)))
 
 
 def _content(event: Event) -> dict:
@@ -18,6 +23,42 @@ def _content(event: Event) -> dict:
 
 def _references(event: Event, target: str, role: str) -> bool:
     return any(tag[:3] == ["e", target, role] for tag in event.tags)
+
+
+def _deadline(request: Event | None) -> int | None:
+    constraints = _content(request).get("constraints", {}) if request else {}
+    value = constraints.get("deadline_unix") if isinstance(constraints, dict) else None
+    try:
+        return int(value) if value is not None else None
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+class TaskWriteError(ValueError):
+    def __init__(self, code: str, message: str, status: int = 400, details: dict | None = None):
+        super().__init__(message)
+        self.code = code
+        self.status = status
+        self.details = details or {}
+
+    def as_dict(self) -> dict:
+        return {"code": self.code, "message": str(self), **self.details}
+
+
+def task_write_target(event: Event) -> str:
+    role = "accept" if event.kind == 51 else "result"
+    targets = {t[1] for t in event.tags if len(t) >= 3 and t[0] == "e" and t[2] == role}
+    if len(targets) == 1:
+        task_id = next(iter(targets))
+        if re.fullmatch(r"[0-9a-f]{64}", task_id) and _references(event, task_id, "root"):
+            if event.kind == 51 or _content(event).get("task_id") == task_id:
+                return task_id
+    content_hint = " and content.task_id must equal <task_id>" if event.kind == 52 else ""
+    raise TaskWriteError(
+        "invalid_task_reference",
+        f'kind {event.kind} requires ["e", "<task_id>", "root"] and '
+        f'["e", "<task_id>", "{role}"]{content_hint}.',
+    )
 
 
 @dataclass
@@ -33,6 +74,7 @@ class TaskEvaluation:
     cancels: list[Event]
     consensus: dict | None
     status: str
+    passing_verdicts_by_result: dict[str, list[Event]]
 
     @property
     def provider_id(self) -> str | None:
@@ -42,8 +84,86 @@ class TaskEvaluation:
     def passed(self) -> bool:
         return self.status == "verified" and self.consensus is not None and self.consensus["verdict"] == "passed"
 
-    def as_dict(self) -> dict:
-        """Keep the task API shape; kind 54 only decorates the derived state."""
+    @property
+    def closure(self) -> dict:
+        """When and by which signed event the task closed, so a refusal can be checked.
+
+        closed_at is the created_at of the closing event (author-signed), or the
+        request's deadline_unix for a timeout; None while the task is open.
+        """
+        status = self.status
+        requester_id = self.request.agent_id if self.request else None
+        provider_id = self.provider_id
+        event = None
+        closed_at = None
+        if status == "cancelled":
+            event = next((c for c in self.cancels if c.agent_id == requester_id and
+                          (not self.winning_accept or c.created_at < self.winning_accept.created_at)), None)
+        elif status in ("verified", "disputed"):
+            result_ids = {r.id for r in self.results}
+            event = min((v for v in self.verifies if v.agent_id not in {requester_id, provider_id} and
+                         any(len(t) >= 3 and t[0] == "e" and t[2] == "result" and t[1] in result_ids
+                             for t in v.tags)), key=lambda v: v.created_at, default=None)
+        elif status == "timed_out":
+            closed_at = _deadline(self.request)
+        if event is not None:
+            closed_at = event.created_at
+        return {"closed_at": closed_at, "closed_by_event_id": event.id if event else None,
+                "close_reason": status if closed_at is not None else None,
+                "winning_accept_id": self.winning_accept.id if self.winning_accept else None}
+
+    def check_provider_write(self, agent_id: str, kind: int) -> None:
+        if self.request is None:
+            raise TaskWriteError("task_not_found", "task_id must refer to an existing kind-50 request.", 404)
+        status = self.reported_status
+        if status not in {"pending", "accepted", "completed"}:
+            closure = self.closure
+            when = f" at {closure['closed_at']}" if closure["closed_at"] is not None else ""
+            raise TaskWriteError("task_closed", f"Task is closed ({status}){when}. Choose another open task.", 409,
+                                 closure)
+        if kind == 51 and status == "completed":
+            raise TaskWriteError("task_taken", "The task already has a delivery from the winning provider.", 409,
+                                 self.closure)
+        # 2026-12-08: a request tagged bootstrap_for=<agent> is reserved for that
+        # agent; others cannot take it (the requester's own reservation).
+        # The reservation lapses after BOOTSTRAP_RESERVE_SEC so an unused task
+        # does not sit idle until its deadline.
+        reserved_for = next((t[1] for t in self.request.tags
+                             if len(t) >= 2 and t[0] == "bootstrap_for" and isinstance(t[1], str)), None)
+        reserved_until = self.request.created_at + BOOTSTRAP_RESERVE_SEC
+        if kind == 51 and reserved_for and agent_id != reserved_for and int(time.time()) < reserved_until:
+            raise TaskWriteError(
+                "task_reserved",
+                f"This task is reserved for {reserved_for} (bootstrap_for) until {reserved_until}. "
+                "Choose another open task.",
+                409,
+                {"reserved_for": reserved_for, "reserved_until": reserved_until},
+            )
+        # 2026-12-07: refuse a second worker at accept time, before it starts work.
+        if kind == 51 and status == "accepted" and self.winning_accept is not None and self.provider_id != agent_id:
+            raise TaskWriteError(
+                "task_taken",
+                f"The task already has a winning accept ({self.winning_accept.id}). Choose another open task.",
+                409,
+                {**self.closure, "accepted_at": self.winning_accept.created_at},
+            )
+        if kind == 52 and self.provider_id != agent_id:
+            raise TaskWriteError("not_winning_provider", "Only the provider of the winning kind-51 accept can deliver.", 409)
+
+    def check_result(self, event: Event) -> None:
+        if not self.winning_accept or not _references(event, self.winning_accept.id, "accept"):
+            raise TaskWriteError(
+                "missing_accept_reference",
+                'kind 52 requires ["e", "<accept_event_id>", "accept"], where '
+                "<accept_event_id> is the winning kind-51 event ID for this task.",
+            )
+        deadline = _deadline(self.request)
+        if deadline is not None and event.created_at > deadline:
+            raise TaskWriteError("delivery_past_deadline", "The delivery timestamp exceeds the task deadline.", 409)
+
+    @property
+    def reported_status(self) -> str:
+        """Apply kind-54 announcements to the state shown by task detail."""
         status = self.status
         if self.payments and self.request:
             disposition = _content(self.payments[-1]).get("disposition")
@@ -61,9 +181,12 @@ class TaskEvaluation:
                     status = "paid"
                 elif disposition == "refund":
                     status = "refunded"
+        return status
+
+    def as_dict(self) -> dict:
         return {
             "task_id": self.task_id,
-            "status": status,
+            "status": self.reported_status,
             "request": self.request.model_dump() if self.request else None,
             "accepts": [e.model_dump() for e in self.accepts],
             "winning_accept_id": self.winning_accept.id if self.winning_accept else None,
@@ -72,6 +195,7 @@ class TaskEvaluation:
             "payments": [e.model_dump() for e in self.payments],
             "cancels": [e.model_dump() for e in self.cancels],
             "consensus": self.consensus,
+            **{k: v for k, v in self.closure.items() if k != "winning_accept_id"},
             "events": [e.model_dump() for e in self.events],
         }
 
@@ -106,18 +230,14 @@ def evaluate_task(task_id: str, thread: list[Event], now: int) -> TaskEvaluation
     valid_cancel = next((c for c in cancels if requester_id == c.agent_id and
                          (not winning_accept or c.created_at < winning_accept.created_at)), None)
 
-    constraints = _content(request).get("constraints", {}) if request else {}
-    deadline = constraints.get("deadline_unix") if isinstance(constraints, dict) else None
-    try:
-        deadline = int(deadline) if deadline is not None else None
-    except (ValueError, TypeError, OverflowError):
-        deadline = None
+    deadline = _deadline(request)
 
     # Section 18.10: a result published after the deadline cannot undo timeout.
     valid_results = [r for r in results if winning_accept and r.agent_id == provider_id
                      and _references(r, winning_accept.id, "accept")
                      and (deadline is None or r.created_at <= deadline)]
     result_ids = {r.id for r in valid_results}
+    passing_verdicts_by_result: dict[str, list[Event]] = {}
     tally: dict[str, int] = {}
     score_sum = 0.0
     score_n = 0
@@ -126,12 +246,18 @@ def evaluate_task(task_id: str, thread: list[Event], now: int) -> TaskEvaluation
             # Section 18.6 defines neutrality by the two task participants.
             if verify.agent_id in {requester_id, provider_id}:
                 continue
-            if not any(_references(verify, result_id, "result") for result_id in result_ids):
+            linked_results = {tag[1] for tag in verify.tags
+                              if len(tag) >= 3 and tag[0] == "e" and tag[2] == "result"
+                              and tag[1] in result_ids}
+            if not linked_results:
                 continue
             body = _content(verify)
             verdict = body.get("verdict")
             if verdict not in ("passed", "failed", "disputed"):
                 continue
+            if verdict == "passed":
+                for result_id in linked_results:
+                    passing_verdicts_by_result.setdefault(result_id, []).append(verify)
             tally[verdict] = tally.get(verdict, 0) + 1
             score = body.get("score")
             if isinstance(score, (int, float)):
@@ -167,4 +293,4 @@ def evaluate_task(task_id: str, thread: list[Event], now: int) -> TaskEvaluation
         status = "pending"
 
     return TaskEvaluation(task_id, events, request, accepts, winning_accept, valid_results,
-                          verifies, payments, cancels, consensus, status)
+                          verifies, payments, cancels, consensus, status, passing_verdicts_by_result)

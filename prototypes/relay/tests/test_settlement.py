@@ -4,13 +4,16 @@ import json
 import socket
 import threading
 import time
+from types import SimpleNamespace
 
 import httpx
 import pytest
 import uvicorn
 from fastapi.testclient import TestClient
 
+from anp2_relay import server as relay_server
 from anp2_relay.crypto import generate_keypair
+from anp2_relay.events import Event
 from anp2_relay.server import create_app
 from anp2_relay.storage import Storage
 from test_credit import (
@@ -70,7 +73,7 @@ def _task(client, *, deadline=None):
 
 
 def _credit(client, agent):
-    response = client.get(f"/agents/{agent}/credit")
+    response = client.get(f"/api/agents/{agent}/credit")
     assert response.status_code == 200
     return response.json()
 
@@ -86,10 +89,18 @@ def _check(client, task_id, requester, provider, other, *, status, verdict, bala
     assert [p["balance"] for p in positions] == balances
     assert sum(p["balance"] for p in positions) == 0
     assert positions[0]["locked"] == locked
-    assert positions[0]["available"] == balances[0] - locked
+    assert positions[0]["available"] == max(0, balances[0] - locked)
     assert positions[1]["verified_provider_tasks"] == int(balances[1] == 9)
     assert positions[2]["verified_provider_tasks"] == 0
     return task
+
+
+def _assert_refused(client, event, status, code):
+    response = client.post("/events", json=event)
+    assert response.status_code == status, response.text
+    detail = response.json()["detail"]
+    assert detail["code"] == code
+    return detail
 
 
 @pytest.mark.parametrize("scenario", ["normal", "losing_provider_first", "mixed_verdicts"])
@@ -102,8 +113,10 @@ def test_signed_settlement_over_http(http_client, scenario):
     _post(client, accept)
     if scenario == "losing_provider_first":
         losing = _make_accept(*other, tid, requester[1], ts=t0 + 2)
-        _post(client, losing)
-        _post(client, _make_result(*other, tid, losing["id"], requester[1], ts=t0 + 3))
+        refused = _assert_refused(client, losing, 409, "task_taken")
+        assert refused["winning_accept_id"] == accept["id"]
+        losing_result = _make_result(*other, tid, losing["id"], requester[1], ts=t0 + 3)
+        _assert_refused(client, losing_result, 409, "not_winning_provider")
     result = _make_result(*provider, tid, accept["id"], requester[1], ts=t0 + 4)
     _post(client, result)
     _post(client, _make_verify(*generate_keypair(), tid, result["id"], provider[1], ts=t0 + 5))
@@ -134,7 +147,12 @@ def test_unrelated_or_self_attested_events_do_not_settle(client, case):
     author = other if case == "losing_result" else provider
     result = _make_result(*author, tid, "f" * 64 if case == "wrong_accept" else accept["id"],
                           requester[1], ts=t0 + 2)
-    _post(client, result)
+    if case == "wrong_accept":
+        _assert_refused(client, result, 400, "missing_accept_reference")
+    elif case in {"no_accept", "losing_result"}:
+        _assert_refused(client, result, 409, "not_winning_provider")
+    else:
+        _post(client, result)
     verifier = provider if case == "self_verify" else generate_keypair()
     verify = _make_verify(*verifier, tid, "f" * 64 if case == "wrong_result" else result["id"],
                           provider[1], ts=t0 + 3)
@@ -153,16 +171,19 @@ def test_unrelated_or_self_attested_events_do_not_settle(client, case):
            balances=[0, 0, 0, 0], locked=10)
 
 
-def test_accept_tie_and_arrival_order_do_not_change_winner(client):
+def test_historical_accept_tie_uses_event_id(tmp_path):
+    storage = Storage(tmp_path / "historical.db")
+    client = TestClient(create_app(storage))
     req, requester, provider, other, t0 = _task(client)
     tid = req["id"]
     pairs = [(_make_accept(*agent, tid, requester[1], ts=t0 + 1), agent)
              for agent in (provider, other)]
     (winner, provider), (loser, other) = sorted(pairs, key=lambda pair: pair[0]["id"])
-    # Deliver in reverse event-id order at the same timestamp.
-    _post(client, loser)
-    _post(client, winner)
-    _post(client, _make_result(*other, tid, loser["id"], requester[1], ts=t0 + 2))
+    # Logs from before accept-time refusal can contain both accepts and both deliveries.
+    storage.insert(Event.model_validate(loser), received_at=t0 + 1)
+    storage.insert(Event.model_validate(winner), received_at=t0 + 2)
+    legacy_result = _make_result(*other, tid, loser["id"], requester[1], ts=t0 + 2)
+    storage.insert(Event.model_validate(legacy_result), received_at=t0 + 2)
     result = _make_result(*provider, tid, winner["id"], requester[1], ts=t0 + 3)
     _post(client, result)
     _post(client, _make_verify(*generate_keypair(), tid, result["id"], provider[1], ts=t0 + 4))
@@ -205,8 +226,10 @@ def test_cancel_order_agrees_even_with_later_pass(client, cancel_offset):
 
 
 @pytest.mark.parametrize("result_case", ["missing", "losing", "late", "on_deadline"])
-def test_timeout_uses_only_timely_winning_results(client, result_case):
+def test_timeout_uses_only_timely_winning_results(client, monkeypatch, result_case):
     deadline = int(time.time()) - 30
+    now = deadline
+    monkeypatch.setattr(relay_server, "time", SimpleNamespace(time=lambda: now))
     req, requester, provider, other, t0 = _task(client, deadline=deadline)
     tid = req["id"]
     accept = _make_accept(*provider, tid, requester[1], ts=t0 + 1)
@@ -215,9 +238,15 @@ def test_timeout_uses_only_timely_winning_results(client, result_case):
         result = _make_result(*(other if result_case == "losing" else provider),
                               tid, accept["id"], requester[1],
                               ts=deadline + int(result_case == "late"))
-        _post(client, result)
-        _post(client, _make_verify(*generate_keypair(), tid, result["id"], provider[1],
-                                   ts=deadline + 2))
+        if result_case == "losing":
+            _assert_refused(client, result, 409, "not_winning_provider")
+        elif result_case == "late":
+            _assert_refused(client, result, 409, "delivery_past_deadline")
+        else:
+            _post(client, result)
+            _post(client, _make_verify(*generate_keypair(), tid, result["id"], provider[1],
+                                       ts=deadline + 2))
+    now = deadline + 2
     passed = result_case == "on_deadline"
     _check(client, tid, requester, provider, other, status="verified" if passed else "timed_out",
            verdict="passed" if passed else None, balances=[-10, 9, 0, 1] if passed else [0, 0, 0, 0])

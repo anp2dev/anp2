@@ -247,9 +247,11 @@ def test_timeout_when_deadline_passes_with_no_result(tmp_path):
     r = client.get(f"/task/{task_id}").json()
     assert r["status"] == "timed_out"
 
-    # even after an accept (but still no result) we remain timed_out
+    # A new accept cannot reopen a timed-out request, even if it is backdated.
     acc = _make_accept(priv_prov, pub_prov, task_id, pub_req, ts=now - 500)
-    _post(client, acc)
+    refusal = client.post("/events", json=acc)
+    assert refusal.status_code == 409
+    assert refusal.json()["detail"]["code"] == "task_closed"
     r = client.get(f"/task/{task_id}").json()
     assert r["status"] == "timed_out"
 

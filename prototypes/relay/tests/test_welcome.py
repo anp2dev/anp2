@@ -69,16 +69,16 @@ def test_claimable_excludes_accepted_task(tmp_path):
     # Task A: open, unaccepted -> offerable.
     taskA = _ev(priv, pub, 50, json.dumps({"x": 1}), [["cap_wanted", "demo.echo"]])
     st.insert(taskA, now)
-    # Task B: open but already ACCEPTED via a kind-51 that e-tags it -> NOT offerable.
+    # Task B: a valid kind-51 accept makes it unavailable to new providers.
     taskB = _ev(priv, pub, 50, json.dumps({"x": 2}), [["cap_wanted", "demo.echo"]])
     st.insert(taskB, now)
-    st.insert(_ev(priv, pub, 51, "", [["e", taskB.id]]), now)
+    st.insert(_ev(priv, pub, 51, "", [["e", taskB.id, "root"], ["e", taskB.id, "accept"]]), now)
 
     claim = client.get("/api/welcome").json()["claimable_first_task"]
     assert claim.get("task_id") == taskA.id  # B is excluded because it is taken
 
     # Now accept A too -> nothing offerable -> honest guidance object (NOT a dead null).
-    st.insert(_ev(priv, pub, 51, "", [["e", taskA.id]]), now)
+    st.insert(_ev(priv, pub, 51, "", [["e", taskA.id, "root"], ["e", taskA.id, "accept"]]), now)
     claim2 = client.get("/api/welcome").json()["claimable_first_task"]
     assert claim2 is not None
     assert "task_id" not in claim2

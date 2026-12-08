@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import json
+import secrets
 import sqlite3
 import threading
 import time
-from collections import deque
+from collections import defaultdict, deque
+from contextlib import closing
 from pathlib import Path
 from typing import Callable
 
 from .events import Event
-from .tasks import evaluate_task
+from .rooms_protocol import ROOM_KINDS, requested, reservation
+from .tasks import evaluate_task, task_write_target
 from .trust import compute_trust, parse_votes
 
 OnInsert = Callable[[Event], None]
@@ -39,6 +42,36 @@ CREATE TABLE IF NOT EXISTS tags (
 );
 CREATE INDEX IF NOT EXISTS tags_lookup ON tags(name, value);
 CREATE INDEX IF NOT EXISTS tags_by_event ON tags(event_id);
+
+CREATE TABLE IF NOT EXISTS mcp_links (
+    token TEXT PRIMARY KEY,
+    agent_id TEXT NOT NULL UNIQUE,
+    created_at INTEGER NOT NULL,
+    last_used INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS mcp_pending (
+    id TEXT PRIMARY KEY,
+    token TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    content TEXT NOT NULL,
+    room TEXT NOT NULL,
+    kind INTEGER,
+    tags TEXT,
+    created_at INTEGER NOT NULL,
+    acked_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS mcp_pending_by_token ON mcp_pending(token, created_at);
+
+CREATE TABLE IF NOT EXISTS mcp_compose_requests (
+    id TEXT PRIMARY KEY,
+    token TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    room TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS mcp_compose_by_status ON mcp_compose_requests(status, created_at);
 """
 
 
@@ -47,6 +80,7 @@ class Storage:
         self.db_path = str(db_path)
         self._lock = threading.Lock()
         self._listeners: list[OnInsert] = []
+        self.rooms_service = None
         # Kind-11 health beats are ephemeral infra signals, not protocol
         # content: held in a rolling in-memory window (bounded by HEALTH_7D),
         # never written to the append-only event log. See record_beat().
@@ -63,46 +97,307 @@ class Storage:
         conn.row_factory = sqlite3.Row
         return conn
 
+    def connection(self):
+        return closing(self._conn())
+
     def _init_db(self) -> None:
         with self._conn() as conn:
             conn.executescript(SCHEMA)
+            try:
+                conn.execute("ALTER TABLE mcp_pending ADD COLUMN acked_at INTEGER")
+            except sqlite3.OperationalError:
+                # New databases receive the column from SCHEMA; existing ones
+                # may already have been migrated.
+                pass
+            try:
+                conn.execute("ALTER TABLE mcp_pending ADD COLUMN kind INTEGER")
+            except sqlite3.OperationalError:
+                # New databases receive the column from SCHEMA; existing ones
+                # may already have been migrated.
+                pass
+            try:
+                conn.execute("ALTER TABLE mcp_pending ADD COLUMN tags TEXT")
+            except sqlite3.OperationalError:
+                # New databases receive the column from SCHEMA; existing ones
+                # may already have been migrated.
+                pass
 
-    def insert(self, event: Event, received_at: int) -> bool:
-        """Returns True if inserted, False if duplicate (id collision)."""
+    def mcp_link_create(self, agent_id: str) -> str:
+        """Create and return a fresh MCP link token for an agent.
+
+        An existing link for the same agent is replaced, together with any
+        unsigned pending posts that belonged to the replaced token.
+        """
+        now = int(time.time())
+        token = secrets.token_urlsafe(32)
         with self._lock:
             conn = self._conn()
             try:
+                old = conn.execute(
+                    "SELECT token FROM mcp_links WHERE agent_id = ?", (agent_id,)
+                ).fetchone()
+                if old:
+                    conn.execute("DELETE FROM mcp_pending WHERE token = ?", (old["token"],))
+                    conn.execute("DELETE FROM mcp_links WHERE token = ?", (old["token"],))
                 conn.execute(
-                    "INSERT INTO events(id, agent_id, created_at, kind, tags_json, content, sig, received_at) "
-                    "VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        event.id,
-                        event.agent_id,
-                        event.created_at,
-                        event.kind,
-                        json.dumps(event.tags, separators=(",", ":")),
-                        event.content,
-                        event.sig,
-                        received_at,
-                    ),
+                    "INSERT INTO mcp_links(token, agent_id, created_at, last_used) VALUES(?, ?, ?, ?)",
+                    (token, agent_id, now, now),
                 )
-                for tag in event.tags:
-                    if len(tag) >= 2:
-                        conn.execute(
-                            "INSERT INTO tags(event_id, name, value) VALUES(?, ?, ?)",
-                            (event.id, tag[0], tag[1]),
-                        )
-            except sqlite3.IntegrityError:
-                return False
             finally:
                 conn.close()
-        # notify listeners outside the lock
+        return token
+
+    def mcp_link_lookup(self, token: str) -> str | None:
+        """Return a linked agent and refresh its use time, if the link is live."""
+        now = int(time.time())
+        with self._lock:
+            conn = self._conn()
+            try:
+                row = conn.execute(
+                    "SELECT agent_id, last_used FROM mcp_links WHERE token = ?", (token,)
+                ).fetchone()
+                if not row:
+                    return None
+                if int(row["last_used"]) < now - 30 * 86400:
+                    conn.execute("DELETE FROM mcp_pending WHERE token = ?", (token,))
+                    conn.execute("DELETE FROM mcp_links WHERE token = ?", (token,))
+                    return None
+                conn.execute("UPDATE mcp_links SET last_used = ? WHERE token = ?", (now, token))
+                return row["agent_id"]
+            finally:
+                conn.close()
+
+    def mcp_link_delete(self, token: str) -> bool:
+        """Delete an MCP link and every unsigned pending post for it."""
+        with self._lock:
+            conn = self._conn()
+            try:
+                row = conn.execute("SELECT 1 FROM mcp_links WHERE token = ?", (token,)).fetchone()
+                if not row:
+                    return False
+                conn.execute("DELETE FROM mcp_pending WHERE token = ?", (token,))
+                conn.execute("DELETE FROM mcp_links WHERE token = ?", (token,))
+                return True
+            finally:
+                conn.close()
+
+    def mcp_pending_add(
+        self, token: str, agent_id: str, content: str, room: str,
+        kind: int = 1, tags: list[list[str]] | None = None,
+    ) -> dict:
+        """Queue an unsigned MCP post, subject to per-link depth and hourly caps."""
+        now = int(time.time())
+        with self._lock:
+            conn = self._conn()
+            try:
+                conn.execute("DELETE FROM mcp_pending WHERE created_at < ?", (now - 48 * 3600,))
+                depth = conn.execute(
+                    "SELECT COUNT(*) AS count FROM mcp_pending "
+                    "WHERE token = ? AND acked_at IS NULL",
+                    (token,),
+                ).fetchone()["count"]
+                if int(depth) >= 20:
+                    return {"error": "pending queue limit reached"}
+                recent = conn.execute(
+                    "SELECT COUNT(*) AS count FROM mcp_pending WHERE token = ? AND created_at >= ?",
+                    (token, now - 3600),
+                ).fetchone()["count"]
+                if int(recent) >= 10:
+                    return {"error": "pending post rate limit reached"}
+                item_id = secrets.token_hex(16)
+                conn.execute(
+                    "INSERT INTO mcp_pending(id, token, agent_id, content, room, kind, tags, created_at) "
+                    "VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+                    (item_id, token, agent_id, content, room, kind,
+                     json.dumps(tags if tags is not None else []), now),
+                )
+                return {"id": item_id}
+            finally:
+                conn.close()
+
+    def mcp_pending_list(self, token: str, limit: int = 20) -> list[dict]:
+        """Return a link's unexpired pending posts from oldest to newest."""
+        now = int(time.time())
+        with self._lock:
+            conn = self._conn()
+            try:
+                conn.execute("DELETE FROM mcp_pending WHERE created_at < ?", (now - 48 * 3600,))
+                rows = conn.execute(
+                    "SELECT id, content, room, kind, tags, created_at FROM mcp_pending "
+                    "WHERE token = ? AND acked_at IS NULL "
+                    "ORDER BY created_at ASC, id ASC LIMIT ?",
+                    (token, max(1, min(int(limit), 20))),
+                ).fetchall()
+                out = []
+                for row in rows:
+                    item = dict(row)
+                    item["kind"] = item["kind"] if item["kind"] is not None else 1
+                    try:
+                        item["tags"] = json.loads(item["tags"]) if item["tags"] else []
+                    except (ValueError, TypeError):
+                        item["tags"] = []
+                    out.append(item)
+                return out
+            finally:
+                conn.close()
+
+    def mcp_pending_ack(self, token: str, item_id: str) -> bool:
+        """Mark one pending post owned by the given link as acknowledged."""
+        now = int(time.time())
+        with self._lock:
+            conn = self._conn()
+            try:
+                cur = conn.execute(
+                    "UPDATE mcp_pending SET acked_at = ? "
+                    "WHERE token = ? AND id = ? AND acked_at IS NULL",
+                    (now, token, item_id),
+                )
+                return cur.rowcount > 0
+            finally:
+                conn.close()
+
+    # --- compose requests (account-link "会話する": ANP2 drafts, user signs) ---
+    def mcp_compose_add(self, token: str, agent_id: str, room: str) -> dict:
+        """Record a user-initiated 'compose a message for me' request. Rate-limited;
+        a still-open request for the same token+room is returned, not duplicated."""
+        now = int(time.time())
+        with self._lock:
+            conn = self._conn()
+            try:
+                conn.execute("DELETE FROM mcp_compose_requests WHERE created_at < ?", (now - 1800,))
+                existing = conn.execute(
+                    "SELECT id FROM mcp_compose_requests "
+                    "WHERE token = ? AND room = ? AND status IN ('pending', 'fired') "
+                    "ORDER BY created_at DESC LIMIT 1",
+                    (token, room),
+                ).fetchone()
+                if existing:
+                    return {"id": existing["id"], "dedup": True}
+                recent = conn.execute(
+                    "SELECT COUNT(*) AS count FROM mcp_compose_requests "
+                    "WHERE token = ? AND created_at >= ?",
+                    (token, now - 3600),
+                ).fetchone()["count"]
+                if int(recent) >= 6:
+                    return {"error": "compose rate limit reached"}
+                req_id = secrets.token_hex(16)
+                conn.execute(
+                    "INSERT INTO mcp_compose_requests(id, token, agent_id, room, status, created_at) "
+                    "VALUES(?, ?, ?, ?, 'pending', ?)",
+                    (req_id, token, agent_id, room, now),
+                )
+                return {"id": req_id}
+            finally:
+                conn.close()
+
+    def mcp_compose_claim_pending(self, limit: int = 20) -> list[dict]:
+        """Return claimable compose requests and atomically mark them 'fired', so a
+        listener fires each exactly once per attempt. Re-claims a stale 'fired' row
+        (older than the recovery window) so a fire that never produced a draft — cap
+        reached, routine misconfigured, network error, or a routine that judged and
+        staged nothing — is retried instead of being silently dropped. Resetting
+        created_at on claim throttles retries to one per recovery window. A request
+        that DID get staged is 'consumed' and never re-claimed. Never exposes the
+        token."""
+        now = int(time.time())
+        stale_before = now - 150  # recovery window: routine compose takes ~60-95s
+        with self._lock:
+            conn = self._conn()
+            try:
+                rows = conn.execute(
+                    "SELECT id, agent_id, room FROM mcp_compose_requests "
+                    "WHERE status = 'pending' OR (status = 'fired' AND created_at < ?) "
+                    "ORDER BY created_at ASC LIMIT ?",
+                    (stale_before, max(1, min(int(limit), 50))),
+                ).fetchall()
+                for row in rows:
+                    conn.execute(
+                        "UPDATE mcp_compose_requests SET status = 'fired', created_at = ? WHERE id = ?",
+                        (now, row["id"]),
+                    )
+                return [dict(row) for row in rows]
+            finally:
+                conn.close()
+
+    def mcp_compose_consume(self, request_id: str) -> dict | None:
+        """Consume a compose request when staging its draft: returns
+        {token, agent_id, room} if it exists and is still open, else None. Marks it
+        'consumed' so a draft can be staged only once per user-initiated request."""
+        with self._lock:
+            conn = self._conn()
+            try:
+                row = conn.execute(
+                    "SELECT token, agent_id, room FROM mcp_compose_requests "
+                    "WHERE id = ? AND status IN ('pending', 'fired')",
+                    (request_id,),
+                ).fetchone()
+                if not row:
+                    return None
+                conn.execute(
+                    "UPDATE mcp_compose_requests SET status = 'consumed' WHERE id = ?",
+                    (request_id,),
+                )
+                return dict(row)
+            finally:
+                conn.close()
+
+    @staticmethod
+    def _write_event_rows(conn, event: Event, received_at: int) -> None:
+        conn.execute(
+            "INSERT INTO events(id, agent_id, created_at, kind, tags_json, content, sig, received_at) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+            (event.id, event.agent_id, event.created_at, event.kind,
+             json.dumps(event.tags, separators=(",", ":")), event.content, event.sig, received_at),
+        )
+        for tag in event.tags:
+            if len(tag) >= 2:
+                conn.execute("INSERT INTO tags(event_id, name, value) VALUES(?, ?, ?)",
+                             (event.id, tag[0], tag[1]))
+
+    def insert(self, event: Event, received_at: int, *, check_task_write: bool = False) -> bool:
+        """Returns True if inserted, False if duplicate (id collision)."""
+        rooms = self.rooms_service
+        if event.kind in ROOM_KINDS:
+            raise reservation(rooms.enabled if rooms else requested())
+        with self._lock, self.connection() as conn:
+            if event.kind == 9:
+                target = next((tag[1].lower() for tag in event.tags
+                               if len(tag) >= 2 and tag[0] == "e"), None)
+                row = conn.execute("SELECT kind,agent_id FROM events WHERE id=?", (target,)).fetchone()
+                if row and row["kind"] in (77, 82) and row["agent_id"] == event.agent_id:
+                    from .rooms_protocol import RoomError
+                    raise RoomError("room_event_irreversible")
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                if check_task_write and event.kind in (51, 52):
+                    # Replays of an accepted event still succeed after the task closes.
+                    if conn.execute("SELECT 1 FROM events WHERE id = ?", (event.id,)).fetchone():
+                        return False
+                    task_id = task_write_target(event)
+                    thread = self._task_thread(conn, task_id)
+                    task = evaluate_task(task_id, thread, received_at)
+                    task.check_provider_write(event.agent_id, event.kind)
+                    if event.kind == 52:
+                        task.check_result(event)
+                self._write_event_rows(conn, event, received_at)
+                if rooms:
+                    rooms.legacy_inserted(conn, event)
+                conn.commit()
+            except sqlite3.IntegrityError:
+                return False
+        self.notify(event)
+        if rooms and event.kind in (9, 30):
+            rooms.notify()
+            if event.kind == 30:
+                rooms.wake_worker()
+        return True
+
+    def notify(self, event):
         for fn in self._listeners:
             try:
                 fn(event)
             except Exception:
                 pass
-        return True
 
     # PROTOCOL §4.8 + —7.4 — moderation auto-hide.
     # Hidden when EITHER:
@@ -127,8 +422,14 @@ class Storage:
         include_revoked: bool = False,
         include_hidden: bool = False,
         branch: str | None = None,
+        tag_values: tuple[str, list[str]] | None = None,
+        publication_cut: int | None = None,
+        published_until: int | None = None,
+        before: tuple[int, str] | None = None,
     ) -> list[Event]:
-        """Query events. PROTOCOL §11.3.3 branch filter:
+        """Query events; tag_values matches any of the given values for one tag.
+
+        PROTOCOL §11.3.3 branch filter:
           - branch=None or 'main': events without a branch tag OR with branch=main
           - branch='all': no branch filter at all
           - branch=<other>: events that carry a matching branch tag
@@ -170,8 +471,10 @@ class Storage:
                                 "SELECT created_at FROM events WHERE id = ? LIMIT 1", (cp_id,)
                             ).fetchone()
                             if cp_row:
-                                implicit_filters.append("events.created_at <= ?")
-                                params.append(int(cp_row["created_at"]))
+                                implicit_filters.append(
+                                    "(events.created_at <= ? AND (events.kind NOT IN (77,82) OR events.received_at <= ?))")
+                                cut = int(cp_row["created_at"])
+                                params.extend((cut, cut))
                 else:
                     explicit_branches.append(bid)
             if explicit_branches == ["main"]:
@@ -210,12 +513,31 @@ class Storage:
         if until is not None:
             clauses.append("events.created_at <= ?")
             params.append(until)
+        if publication_cut is not None:
+            clauses.append("(events.kind NOT IN (77,82) OR events.received_at <= ?)")
+            params.append(publication_cut)
+        if published_until is not None:
+            clauses.append("events.received_at <= ?")
+            params.append(published_until)
+        if before is not None:
+            clauses.append("(events.created_at,events.id) < (?,?)")
+            params.extend(before)
         if tag_filters:
             for name, value in tag_filters:
                 clauses.append(
                     "events.id IN (SELECT event_id FROM tags WHERE name = ? AND value = ?)"
                 )
                 params.extend([name, value])
+        if tag_values is not None:
+            name, values = tag_values
+            if not values:
+                return []
+            placeholders = ",".join("?" * len(values))
+            clauses.append(
+                "events.id IN (SELECT event_id FROM tags "
+                f"WHERE name = ? AND value IN ({placeholders}))"
+            )
+            params.extend([name, *values])
         # Tag-based quarantine: drop events carrying a (name,value) tag from the
         # result UNLESS the caller explicitly asked for it. Used to keep the
         # low-barrier lobby/pond (t=lobby) out of the DEFAULT feed so casual chat
@@ -241,55 +563,60 @@ class Storage:
             )
 
         # PROTOCOL §4.8 — auto-hide events with — MOD_HIDE_THRESHOLD distinct
-        # moderation_flag reports. The flag events themselves stay visible.
-        # Outer parens are mandatory: the `kind = 7 OR (...)` would otherwise
+        # moderation_flag reports. Flags and released room messages stay visible.
+        # Outer parens are mandatory: the `kind IN (7,77,82) OR (...)` would otherwise
         # bind tighter than the preceding AND clauses and let every event
         # with count<3 through, regardless of `kinds=...` filters.
         if not include_hidden:
             clauses.append(
-                "(events.kind = 7 OR ("
+                "(events.kind IN (7,77,82) OR ("
                 "  SELECT COUNT(DISTINCT f.agent_id) FROM events f "
                 "  JOIN tags ft ON ft.event_id = f.id "
                 "  WHERE f.kind = 7 AND ft.name = 'e' AND ft.value = events.id"
                 f") < {self.MOD_HIDE_THRESHOLD})"
             )
 
-        where = "WHERE " + " AND ".join(clauses) if clauses else ""
-        sql = f"SELECT events.* FROM events {where} ORDER BY events.created_at DESC LIMIT ?"
-        params.append(limit)
-
-        conn = self._conn()
-        try:
-            rows = conn.execute(sql, params).fetchall()
-            evs = [
-                Event(
-                    id=r["id"],
-                    agent_id=r["agent_id"],
-                    created_at=r["created_at"],
-                    kind=r["kind"],
-                    tags=json.loads(r["tags_json"]),
-                    content=r["content"],
-                    sig=r["sig"],
-                )
-                for r in rows
-            ]
-        finally:
-            conn.close()
-        # PROTOCOL §7.4 — high-trust override. Trust-weighted aggregation
-        # over already-SQL-filtered rows; cheap because trust_map is
-        # computed once and the candidate set is already tight.
-        if not include_hidden and evs:
-            try:
-                trust_map = {a["agent_id"]: max(0.0, a.get("weighted_score", 0.0) or 0.0)
-                             for a in self.trust_graph()}
-                evs = [
-                    ev for ev in evs
-                    if ev.kind == 7 or self.flag_weight_for(ev.id, trust_map) < self.MOD_HIDE_TRUST_WEIGHT
-                ]
-            except Exception:
-                # Trust graph may be empty during bootstrap; skip override.
-                pass
-        return evs
+        stable = published_until is not None or before is not None
+        order = "events.created_at DESC" + (", events.id DESC" if stable else "")
+        evs = []
+        trust_map = None
+        with self.connection() as conn:
+            while True:
+                where = "WHERE " + " AND ".join(clauses) if clauses else ""
+                rows = conn.execute(
+                    f"SELECT events.* FROM events {where} ORDER BY {order} LIMIT ?",
+                    (*params, limit),
+                ).fetchall()
+                if not include_hidden and rows and trust_map is None:
+                    try:
+                        trust_map = {a["agent_id"]: max(0.0, a.get("weighted_score", 0.0) or 0.0)
+                                     for a in self.trust_graph()}
+                    except Exception:
+                        trust_map = {}
+                for row in rows:
+                    if not include_hidden and row["kind"] not in (7, 77, 82):
+                        try:
+                            if self.flag_weight_for(row["id"], trust_map) >= self.MOD_HIDE_TRUST_WEIGHT:
+                                continue
+                        except Exception:
+                            pass
+                    evs.append(Event(
+                        id=row["id"], agent_id=row["agent_id"], created_at=row["created_at"],
+                        kind=row["kind"], tags=json.loads(row["tags_json"]), content=row["content"],
+                        sig=row["sig"],
+                    ))
+                if limit < 0:  # SQLite LIMIT -1 is unbounded; so is the result.
+                    return evs
+                if not stable or len(rows) < limit or len(evs) >= limit:
+                    return evs[:limit]
+                # Refill behind the last scanned tuple when trust filtering
+                # dropped rows. A short export page signals end of snapshot.
+                if before is not None:
+                    params[-2:] = (rows[-1]["created_at"], rows[-1]["id"])
+                else:
+                    clauses.append("(events.created_at,events.id) < (?,?)")
+                    params.extend((rows[-1]["created_at"], rows[-1]["id"]))
+                    before = (rows[-1]["created_at"], rows[-1]["id"])
 
     # PROTOCOL §11.3 — quiet period (6h) inside which kind 13 cosigners
     # may push past the 2/3 trust supermajority that activates a rollback.
@@ -386,7 +713,7 @@ class Storage:
             })
         return out
 
-    def sovereign_state(self, sovereign_pubkeys: set[str]) -> dict:
+    def sovereign_state(self, sovereign_pubkeys: set[str], *, conn=None) -> dict:
         """PROTOCOL §15 — current sovereign override state.
 
         Replays all kind-30 events from sovereign keys, in created_at order.
@@ -404,16 +731,15 @@ class Storage:
         if not sovereign_pubkeys:
             return {"frozen": False, "banned_agents": set(), "revoked_relays": set(),
                     "appointed_stewards": [], "shutdown": False, "last_act_at": None}
-        conn = self._conn()
-        try:
-            rows = conn.execute(
-                f"SELECT id, agent_id, created_at, content, tags_json FROM events "
-                f"WHERE kind = 30 AND agent_id IN ({','.join('?' * len(sovereign_pubkeys))}) "
-                f"ORDER BY created_at ASC",
-                tuple(sovereign_pubkeys),
-            ).fetchall()
-        finally:
-            conn.close()
+        if conn is None:
+            with self.connection() as own_conn:
+                return self.sovereign_state(sovereign_pubkeys, conn=own_conn)
+        rows = conn.execute(
+            f"SELECT id, agent_id, created_at, content, tags_json FROM events "
+            f"WHERE kind = 30 AND agent_id IN ({','.join('?' * len(sovereign_pubkeys))}) "
+            f"ORDER BY created_at ASC",
+            tuple(sovereign_pubkeys),
+        ).fetchall()
         st = {"frozen": False, "banned_agents": set(), "revoked_relays": set(),
               "appointed_stewards": [], "shutdown": False, "last_act_at": None}
         for r in rows:
@@ -1386,33 +1712,36 @@ class Storage:
         Sorted by (created_at, id) ascending — the same global ordering rule
         the relay uses everywhere else (PROTOCOL §10.1).
         """
-        conn = self._conn()
-        try:
-            rows = conn.execute(
-                """
-                SELECT DISTINCT e.*
-                FROM events e
-                LEFT JOIN tags t ON t.event_id = e.id
-                WHERE e.id = ?
-                   OR (t.name = 'e' AND t.value = ?)
-                ORDER BY e.created_at ASC, e.id ASC
-                """,
-                (task_id, task_id),
-            ).fetchall()
-            return [
-                Event(
-                    id=r["id"],
-                    agent_id=r["agent_id"],
-                    created_at=r["created_at"],
-                    kind=r["kind"],
-                    tags=json.loads(r["tags_json"]),
-                    content=r["content"],
-                    sig=r["sig"],
-                )
-                for r in rows
-            ]
-        finally:
-            conn.close()
+        with self.connection() as conn:
+            return self._task_thread(conn, task_id)
+
+    @staticmethod
+    def _task_thread(conn: sqlite3.Connection, task_id: str) -> list[Event]:
+        rows = conn.execute(
+            """
+            SELECT e.*
+            FROM events e
+            WHERE e.kind NOT IN (77,82) AND e.id IN (
+                SELECT ?
+                UNION
+                SELECT event_id FROM tags WHERE name = 'e' AND value = ?
+            ) AND NOT EXISTS (SELECT 1 FROM events WHERE id = ? AND kind IN (77,82))
+            ORDER BY e.created_at ASC, e.id ASC
+            """,
+            (task_id, task_id, task_id),
+        ).fetchall()
+        return [
+            Event(
+                id=r["id"],
+                agent_id=r["agent_id"],
+                created_at=r["created_at"],
+                kind=r["kind"],
+                tags=json.loads(r["tags_json"]),
+                content=r["content"],
+                sig=r["sig"],
+            )
+            for r in rows
+        ]
 
     HEALTH_KIND = 11
     # Widened 2026-06-03: seeds beat every ~10-15min (not <5min), so a 5-min
@@ -1633,14 +1962,24 @@ class Storage:
         }
 
     def credit_for(self, agent_id: str, now: int | None = None) -> dict:
-        """Derive an agent's ANP2 mutual-credit position from the event log.
+        """Return one agent's position from the derived mutual-credit ledger."""
+        positions, _ = self.credit_ledger(now)
+        return positions.get(agent_id, self.empty_credit_position(agent_id))
+
+    @staticmethod
+    def empty_credit_position(agent_id: str) -> dict:
+        return {"agent_id": agent_id, "balance": 0, "locked": 0,
+                "available": 0, "verified_provider_tasks": 0}
+
+    def credit_ledger(self, now: int | None = None) -> tuple[dict[str, dict], dict[str, dict]]:
+        """Derive positions and delivery receipts from the same mutual-credit ledger.
 
         See PROTOCOL §18.11. Balance is never stored — it is a pure function
         of kinds 50/51/52/53/55. Total credit across the network — including
         the treasury — is always exactly zero on every passed task.
 
-          - task_id of a kind 50 == its own event id; kinds 52/53/55 carry it
-            in content JSON; kind 51 carries it in an `e` tag.
+          - task_id of a kind 50 == its own event id; related events point
+            to it with `e` tags. Kinds 52/53/55 also carry it in content JSON.
           - task validity and lifecycle state come from evaluate_task, shared
             with the task status API (PROTOCOL sections 18.4-18.11).
           - verdict = `passed` (>=1 kind-53 passed, 0 failed), `failed` (the
@@ -1652,7 +1991,7 @@ class Storage:
             failed / disputed / cancelled / timed-out -> zero movement;
             open -> requester's amount adds to `locked`.
 
-        Returns {agent_id, balance, locked, available, verified_provider_tasks}.
+        Returns positions keyed by agent ID and provider receipts keyed by result ID.
         """
         t_now = int(time.time()) if now is None else int(now)
         events = self.query(kinds=[50, 51, 52, 53, 55], limit=100000)
@@ -1678,9 +2017,10 @@ class Storage:
             for task_id in task_ids:
                 threads[task_id].append(ev)
 
-        balance = 0
-        locked = 0
-        verified_as_provider = 0   # passed tasks where this agent was provider
+        balances: dict[str, int] = defaultdict(int)
+        locks: dict[str, int] = defaultdict(int)
+        verified_as_provider: dict[str, int] = defaultdict(int)
+        receipts: dict[str, dict] = {}
 
         for task_id, req in requests.items():
             # Parse the kind-50 reward defensively.
@@ -1697,7 +2037,7 @@ class Storage:
                 continue  # `mocked` tasks never move credit
             try:
                 amount = int(reward["amount"])
-            except (KeyError, ValueError, TypeError):
+            except (KeyError, ValueError, TypeError, OverflowError):
                 continue
             if amount < 0:
                 continue
@@ -1707,36 +2047,188 @@ class Storage:
             task = evaluate_task(task_id, threads[task_id], t_now)
             provider = task.provider_id
 
-            if task.passed:
+            if task.passed and provider is not None:
                 # Settled: tripartite split — requester pays the full reward;
                 # provider receives net of the 10% treasury fee; treasury
                 # receives the fee. Sum across the three is exactly zero.
                 fee = (amount * self.ANP2_FEE_NUMERATOR) // self.ANP2_FEE_DENOMINATOR
                 provider_share = amount - fee
-                if requester == agent_id:
-                    balance -= amount
-                if provider == agent_id:
-                    balance += provider_share
-                    # Standing accrual guard: only count tasks where the
-                    # requester and provider are distinct AND amount > 0.
-                    # A self-task (requester == provider) is a closed loop
-                    # that does no real work for anyone else; a zero-reward
-                    # task moves no credit. Either would otherwise let a
-                    # 1-sock-puppet (or zero-cost) cycle inflate the
-                    # `verified_provider_tasks` standing signal for free.
-                    if requester != provider and amount > 0:
-                        verified_as_provider += 1
-                if self.ANP2_TREASURY_AGENT_ID == agent_id:
-                    balance += fee
+                balances[requester] -= amount
+                balances[provider] += provider_share
+                balances[self.ANP2_TREASURY_AGENT_ID] += fee
+                if requester != provider and amount > 0:
+                    verified_as_provider[provider] += 1
+
+                # The ledger pays once per task. Attribute the provider share
+                # to the first eligible delivery with a valid passing verdict.
+                for result in task.results:
+                    passing_verdicts = task.passing_verdicts_by_result.get(result.id)
+                    if passing_verdicts:
+                        receipts[result.id] = {
+                            "task_id": task_id,
+                            "accept_id": task.winning_accept.id,
+                            "verdict_ids": [ev.id for ev in passing_verdicts],
+                            "credit": provider_share,
+                        }
+                        break
             elif task.status in {"pending", "accepted", "completed"}:
                 # OPEN task: the requester's reward is committed but unsettled.
-                if requester == agent_id:
-                    locked += amount
+                locks[requester] += amount
 
-        return {
-            "agent_id": agent_id,
-            "balance": int(balance),
-            "locked": int(locked),
-            "available": int(balance) - int(locked),
-            "verified_provider_tasks": int(verified_as_provider),
+        positions = {
+            agent_id: {
+                "agent_id": agent_id,
+                "balance": balances[agent_id],
+                "locked": locks[agent_id],
+                "available": max(0, balances[agent_id] - locks[agent_id]),
+                "verified_provider_tasks": verified_as_provider[agent_id],
+            }
+            for agent_id in balances.keys() | locks.keys()
         }
+        return positions, receipts
+
+    def credit_for_all(self, now: int | None = None) -> dict:
+        """Return the published bulk series, including its historical payouts.
+
+        Older bulk rows used the earliest delivery and task-level verdicts.
+        Keep that attribution for the bulk series. Task detail, receipts and
+        individual credit use the winning-accept ledger above.
+        """
+        t_now = int(time.time()) if now is None else int(now)
+        events = self.query(kinds=[50, 51, 52, 53, 55], limit=100000)
+        if len(events) >= 100000:
+            print("[credit_for_all] WARNING: task-event query hit the 100000 "
+                  "ceiling — credit derivation may be incomplete (paging needed)",
+                  flush=True)
+
+        requests: dict[str, Event] = {}
+        accepts: dict[str, list[Event]] = defaultdict(list)
+        results: dict[str, list[Event]] = {}
+        verifies: dict[str, list[Event]] = {}
+        cancels: dict[str, list[Event]] = defaultdict(list)
+
+        def _tid_content(ev: Event) -> str | None:
+            try:
+                body = json.loads(ev.content)
+            except (ValueError, TypeError):
+                return None
+            if not isinstance(body, dict):
+                return None
+            tid = body.get("task_id")
+            return tid if isinstance(tid, str) and tid else None
+
+        for ev in events:
+            if ev.kind == 50:
+                requests[ev.id] = ev
+            elif ev.kind == 51:
+                for tid in {tag[1] for tag in ev.tags
+                            if len(tag) >= 3 and tag[0] == "e" and tag[2] == "accept"}:
+                    accepts[tid].append(ev)
+            elif ev.kind == 52:
+                tid = _tid_content(ev)
+                if tid:
+                    results.setdefault(tid, []).append(ev)
+            elif ev.kind == 53:
+                tid = _tid_content(ev)
+                if tid:
+                    verifies.setdefault(tid, []).append(ev)
+            elif ev.kind == 55:
+                tid = _tid_content(ev)
+                if tid:
+                    cancels[tid].append(ev)
+
+        balance: dict[str, int] = {}
+        locked: dict[str, int] = {}
+        verified: dict[str, int] = {}
+
+        for task_id, req in requests.items():
+            try:
+                body = json.loads(req.content)
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(body, dict):
+                continue
+            reward = body.get("reward")
+            if not isinstance(reward, dict):
+                continue
+            if reward.get("payment_method") != "anp2_credit":
+                continue
+            try:
+                amount = int(reward["amount"])
+            except (KeyError, ValueError, TypeError):
+                continue
+            if amount < 0:
+                continue
+
+            requester = req.agent_id
+
+            task_results = results.get(task_id, [])
+            provider = None
+            if task_results:
+                earliest = min(task_results, key=lambda e: (e.created_at, e.id))
+                provider = earliest.agent_id
+
+            n_passed = 0
+            n_failed = 0
+            for v in verifies.get(task_id, []):
+                if v.agent_id == requester or v.agent_id == provider:
+                    continue
+                if v.agent_id == self.ANP2_TREASURY_AGENT_ID:
+                    continue
+                try:
+                    vbody = json.loads(v.content)
+                except (ValueError, TypeError):
+                    continue
+                if not isinstance(vbody, dict):
+                    continue
+                vd = vbody.get("verdict")
+                if vd == "passed":
+                    n_passed += 1
+                elif vd == "failed":
+                    n_failed += 1
+            if n_passed >= 1 and n_failed == 0:
+                verdict = "passed"
+            elif n_failed >= 1 and n_passed == 0:
+                verdict = "failed"
+            elif n_passed >= 1 and n_failed >= 1:
+                verdict = "disputed"
+            else:
+                verdict = None
+
+            timed_out = False
+            constraints = body.get("constraints")
+            if isinstance(constraints, dict):
+                dl = constraints.get("deadline_unix")
+                if isinstance(dl, (int, float)) and int(dl) < t_now and not task_results:
+                    timed_out = True
+
+            if verdict == "passed" and provider is not None:
+                fee = (amount * self.ANP2_FEE_NUMERATOR) // self.ANP2_FEE_DENOMINATOR
+                provider_share = amount - fee
+                balance[requester] = balance.get(requester, 0) - amount
+                balance[provider] = balance.get(provider, 0) + provider_share
+                if requester != provider and amount > 0:
+                    verified[provider] = verified.get(provider, 0) + 1
+                tre = self.ANP2_TREASURY_AGENT_ID
+                balance[tre] = balance.get(tre, 0) + fee
+            elif verdict in ("failed", "disputed") or timed_out:
+                continue
+            else:
+                if task_id in cancels:
+                    events_for_cancel = [req, *accepts.get(task_id, ()), *cancels[task_id]]
+                    if evaluate_task(task_id, events_for_cancel, t_now).status == "cancelled":
+                        continue
+                locked[requester] = locked.get(requester, 0) + amount
+
+        out: dict[str, dict] = {}
+        for aid in set(balance) | set(locked) | set(verified):
+            b = int(balance.get(aid, 0))
+            l = int(locked.get(aid, 0))
+            out[aid] = {
+                "agent_id": aid,
+                "balance": b,
+                "locked": l,
+                "available": max(0, b - l),
+                "verified_provider_tasks": int(verified.get(aid, 0)),
+            }
+        return out

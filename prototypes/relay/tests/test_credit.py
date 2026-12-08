@@ -209,7 +209,7 @@ def test_credit_full_task_settles_debit_and_credit(tmp_path):
     assert trs_credit["balance"] == fee
     # settled task -> nothing locked anymore
     assert req_credit["locked"] == 0
-    assert req_credit["available"] == -amount
+    assert req_credit["available"] == 0
     assert prov_credit["available"] == provider_share
     # invariant: total across {requester, provider, treasury} is exactly zero
     assert (req_credit["balance"] + prov_credit["balance"]
@@ -250,7 +250,7 @@ def test_credit_failed_task_moves_zero(tmp_path):
 
 def test_credit_open_task_locks_requester_amount(tmp_path):
     """An unsettled (open) task commits the requester's reward into `locked`,
-    reducing `available` without yet moving `balance`."""
+    with `available` floored at zero and no movement in `balance`."""
     storage = Storage(tmp_path / "credit.db")
     client = TestClient(create_app(storage))
 
@@ -261,10 +261,10 @@ def test_credit_open_task_locks_requester_amount(tmp_path):
     _post(client, _make_credit_request(priv_req, pub_req, amount=amount, ts=t0))
 
     req_credit = storage.credit_for(pub_req)
-    # open task: balance untouched, amount locked, available pulled down
+    # The reservation is visible even when display availability is already zero.
     assert req_credit["balance"] == 0
     assert req_credit["locked"] == amount
-    assert req_credit["available"] == -amount
+    assert req_credit["available"] == 0
     # a fresh requester has zero provider history
     assert req_credit["verified_provider_tasks"] == 0
 
@@ -358,7 +358,7 @@ def test_credit_endpoint_returns_expected_shape(tmp_path):
         assert body["agent_id"] == pub_req
         assert body["balance"] == -amount
         assert body["locked"] == 0
-        assert body["available"] == -amount
+        assert body["available"] == 0
         assert body["verified_provider_tasks"] == 0
 
     # provider side — receives 90% of the gross reward

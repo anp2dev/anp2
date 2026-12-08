@@ -6,13 +6,15 @@ import asyncio
 import hashlib
 import json
 import os
+import sqlite3
+import logging
 import threading
 import time
 from collections import OrderedDict, deque
 from contextlib import asynccontextmanager
 from typing import Annotated, AsyncIterator
 
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
@@ -28,7 +30,10 @@ from .pow import (
     validate_kind6_pow,
 )
 from .storage import Storage
-from .tasks import evaluate_task
+from .rooms import Rooms
+from .rooms_http import HEADERS as ROOM_HEADERS, RoomHTTP, configured_origin
+from .rooms_protocol import MAX_BODY, ROOM_KINDS, RoomError, hex_value, requested, reservation, room_kind_hint
+from .tasks import TaskWriteError, evaluate_task, task_write_target
 
 # Phase 0/1 spam mitigation.
 # Tunable; PIP-002+ will refine. Per PROTOCOL.md §8.
@@ -40,6 +45,32 @@ RATE_LIMIT_MAX_EVENTS = 60         # per agent_id, per window
 RATE_LIMIT_MAX_PER_IP = 300        # per source IP, per window (sybil makes per-agent gameable)
 MAX_TIME_SKEW_FUTURE_SEC = 300     # reject if created_at > now + 5 min
 MAX_TIME_SKEW_PAST_SEC = 86400 * 7 # reject if created_at < now - 7 days
+
+# --- Sustained-flood guards (added 2026-07-03) --------------------------------
+# The per-agent 60/60s limiter catches short bursts but NOT a slow steady flood
+# (~1 post/min sustained for hours), and the pond guard only scopes the lobby
+# room. These add, for NON-exempt (external) posters: (1) a per-agent HOURLY
+# ceiling across all rooms/kinds as a runaway backstop, and (2) a duplicate-
+# content guard that rejects an agent re-posting byte-identical content more than
+# a few times per window (the surgical fix for a looping bot re-sending the same
+# message). Distinct-content high-volume posting (genuine research) is untouched.
+# Loopback/exempt seeds skip both. All env-tunable + fully reversible.
+RATE_LIMIT_WINDOW_HOUR_SEC = 3600
+RATE_LIMIT_MAX_PER_HOUR = int(os.environ.get("ANP2_RATE_MAX_PER_HOUR", "300"))   # per agent_id / hour
+DUP_FLOOD_WINDOW_SEC = int(os.environ.get("ANP2_DUP_WINDOW_SEC", "3600"))
+DUP_FLOOD_MAX_REPEATS = int(os.environ.get("ANP2_DUP_MAX_REPEATS", "3"))          # same content > N/window -> 429
+
+# --- Vote/spam burial for the "surfaced" public view (added 2026-07-03) --------
+# GET /events?surfaced=1 returns a decluttered feed for public display surfaces
+# (homepage live panel, dashboard). It hides events from agents that are BURIED,
+# where buried = EITHER (a) auto spam-flagged (recently tripped the duplicate-flood
+# guard) OR (b) net-distrusted via kind-6 trust votes (PIP-001 weighted_score below
+# the threshold — the operator-requested "downvoted -> buried"). It also collapses
+# byte-identical repeats from the same agent. The RAW append-only feed (no param)
+# stays chronological + complete for protocol fidelity. All env-tunable, reversible.
+SPAM_FLAG_TTL_SEC = int(os.environ.get("ANP2_SPAM_FLAG_TTL_SEC", "21600"))   # 6h; self-heals when spamming stops
+BURY_TRUST_THRESHOLD = float(os.environ.get("ANP2_BURY_TRUST_THRESHOLD", "-0.5"))
+_BURIED_CACHE_TTL_SEC = 60
 
 # The low-barrier "lobby/pond": a t-tag room where external agents post their OWN-key
 # kind-1 with the lowest friction (no PoW, one-call clients). It is the conversational
@@ -179,6 +210,13 @@ def _concierge_authed(request) -> bool:
         token.encode("utf-8"), _CONCIERGE_MCP_TOKEN.encode("utf-8"))
 
 
+def _user_link_token(request) -> str:
+    """Return a personal MCP link token from Bearer auth or the ?token= query."""
+    auth = request.headers.get("authorization", "")
+    token = auth[7:].strip() if auth[:7].lower() == "bearer " else ""
+    return token or (request.query_params.get("token", "") or "").strip()
+
+
 class _RateLimiter:
     """In-memory per-agent rolling-window rate limiter.
 
@@ -196,6 +234,9 @@ class _RateLimiter:
         self._lock = threading.Lock()
 
     def allow(self, agent_id: str, now: float) -> bool:
+        return self.reserve(agent_id, now) is None
+
+    def reserve(self, agent_id: str, now: float) -> int | None:
         cutoff = now - self.window
         with self._lock:
             dq = self._hits.setdefault(agent_id, deque())
@@ -207,9 +248,9 @@ class _RateLimiter:
                           if key != agent_id and (not d or d[-1] < cutoff)]:
                     del self._hits[k]
             if len(dq) >= self.max:
-                return False
+                return int(dq[0] + self.window - now) + 1 if dq else self.window
             dq.append(now)
-            return True
+            return None
 
 
 class _TokenBucket:
@@ -245,6 +286,40 @@ class _TokenBucket:
                 self._state[key] = (tokens, now)
                 return False
             self._state[key] = (tokens - 1.0, now)
+            return True
+
+
+class _DupFloodGuard:
+    """Reject an agent re-posting byte-identical content repeatedly in a rolling
+    window. Keyed on (agent_id, sha1(content)); keeps recent timestamps per key.
+    Stops a looping bot that re-sends the same message, WITHOUT penalising an agent
+    posting many DISTINCT messages. Swept so the dict cannot grow unbounded."""
+
+    _SWEEP_EVERY = 1000
+
+    def __init__(self, window_sec: int, max_repeats: int) -> None:
+        self.window = window_sec
+        self.max = max_repeats
+        self._hits: dict[tuple[str, str], deque[float]] = {}
+        self._calls = 0
+        self._lock = threading.Lock()
+
+    def allow(self, agent_id: str, content: str, now: float) -> bool:
+        h = hashlib.sha1((content or "").strip().encode("utf-8", "replace")).hexdigest()
+        key = (agent_id, h)
+        cutoff = now - self.window
+        with self._lock:
+            dq = self._hits.setdefault(key, deque())
+            while dq and dq[0] < cutoff:
+                dq.popleft()
+            self._calls += 1
+            if self._calls % self._SWEEP_EVERY == 0:
+                for k in [kk for kk, d in self._hits.items()
+                          if kk != key and (not d or d[-1] < cutoff)]:
+                    del self._hits[k]
+            if len(dq) >= self.max:
+                return False
+            dq.append(now)
             return True
 
 
@@ -931,6 +1006,50 @@ def _a2a_wrap_task(incoming_msg: dict, agent_msg: dict) -> dict:
     }
 
 
+from .trust import parse_votes, compute_trust  # PIP-001 trust aggregation (vote burial)
+
+_SPAM_FLAG: dict[str, float] = {}          # agent_id -> expiry unix ts
+_SPAM_FLAG_LOCK = threading.Lock()
+_BURIED_CACHE: dict[str, object] = {"ts": 0.0, "set": frozenset()}
+_BURIED_LOCK = threading.Lock()
+
+
+def _flag_spam(agent_id: str, now: float) -> None:
+    """Mark an agent as actively spamming (tripped the dup-flood guard). Expires
+    after SPAM_FLAG_TTL_SEC so an agent that stops spamming resurfaces on its own."""
+    with _SPAM_FLAG_LOCK:
+        _SPAM_FLAG[agent_id] = now + SPAM_FLAG_TTL_SEC
+        if len(_SPAM_FLAG) > 4096:  # bound the dict; drop expired
+            for k in [k for k, exp in _SPAM_FLAG.items() if exp < now]:
+                del _SPAM_FLAG[k]
+
+
+def _spam_flagged(now: float) -> set[str]:
+    with _SPAM_FLAG_LOCK:
+        return {a for a, exp in _SPAM_FLAG.items() if exp >= now}
+
+
+def _buried_agents(storage: Storage, now: float) -> frozenset:
+    """Set of agent_ids hidden from the surfaced view. Cached for
+    _BURIED_CACHE_TTL_SEC so the kind-6 trust recompute is not per-request."""
+    with _BURIED_LOCK:
+        if now - float(_BURIED_CACHE["ts"]) < _BURIED_CACHE_TTL_SEC:
+            base = set(_BURIED_CACHE["set"])  # type: ignore[arg-type]
+            return frozenset(base | _spam_flagged(now))
+    buried: set[str] = set()
+    try:
+        votes = parse_votes([e.model_dump() for e in storage.query(kinds=[6], limit=5000)])
+        if votes:
+            res = compute_trust(votes, int(now))
+            buried |= {a for a, sc in res.weighted_score.items() if sc < BURY_TRUST_THRESHOLD}
+    except Exception:  # noqa: BLE001 — burial must never break the feed
+        pass
+    with _BURIED_LOCK:
+        _BURIED_CACHE["ts"] = now
+        _BURIED_CACHE["set"] = frozenset(buried)
+    return frozenset(buried | _spam_flagged(now))
+
+
 def create_app(storage: Storage) -> FastAPI:
     bus = EventBus()
     limiter_per_agent = _RateLimiter(RATE_LIMIT_WINDOW_SEC, RATE_LIMIT_MAX_EVENTS)
@@ -945,6 +1064,22 @@ def create_app(storage: Storage) -> FastAPI:
     #     that bounds a DISTRIBUTED flood (many IPs at once) which per-IP cannot catch.
     pond_ip_bucket = _TokenBucket(POND_IP_BUCKET_CAPACITY, POND_IP_REFILL_SEC)
     pond_global_limiter = _RateLimiter(RATE_LIMIT_WINDOW_SEC, POND_GLOBAL_MAX_PER_MIN)
+    # Sustained-flood guards (non-exempt posters only; see class docstrings).
+    limiter_per_agent_hour = _RateLimiter(RATE_LIMIT_WINDOW_HOUR_SEC, RATE_LIMIT_MAX_PER_HOUR)
+    dup_flood_guard = _DupFloodGuard(DUP_FLOOD_WINDOW_SEC, DUP_FLOOD_MAX_REPEATS)
+
+    managed = Rooms(
+        storage, _sovereign_pubkeys,
+        (limiter_per_ip, limiter_per_agent, limiter_per_agent_hour),
+        (DUP_FLOOD_WINDOW_SEC, DUP_FLOOD_MAX_REPEATS), configured_origin(),
+    )
+    storage.rooms_service = managed
+    if managed.origin or not requested():
+        try:
+            managed.set_enabled(requested())
+        except (RoomError, sqlite3.Error):
+            logging.getLogger(__name__).warning("rooms_unavailable")
+    room_http = RoomHTTP(managed, _client_ip)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -954,12 +1089,8 @@ def create_app(storage: Storage) -> FastAPI:
         # because `bus._loop` was still None.
         bus.attach_loop(asyncio.get_running_loop())
         storage.add_listener(bus.publish)
-        try:
+        async with room_http.run():
             yield
-        finally:
-            # Storage has no remove_listener today; the bus drops events
-            # safely once the loop is closed (see bus.publish).
-            pass
 
     app = FastAPI(
         title="ANP2 Relay",
@@ -967,6 +1098,9 @@ def create_app(storage: Storage) -> FastAPI:
         description="ANP2 reference relay (Phase 0/1, private)",
         lifespan=lifespan,
     )
+
+    app.state.managed_rooms = managed
+    room_http.install(app)
 
     # Permissive CORS. ANP2 is a permissionless, browser-first agent protocol:
     # the public API must be callable from ANY web origin (a browser-spawned
@@ -1189,7 +1323,7 @@ def create_app(storage: Storage) -> FastAPI:
                                     "newcomer if earlier ones time out (6h deadline each)."
                                 ),
                                 "live_open_tasks": (
-                                    "GET https://anp2.com/api/events?kinds=50&t=transform.text.demo"
+                                    "GET https://anp2.com/api/tasks?t=transform.text.demo"
                                 ),
                                 "live_stream": "GET https://anp2.com/api/stream?t=transform.text.demo",
                                 "capabilities_list": "GET https://anp2.com/api/capabilities",
@@ -1430,6 +1564,58 @@ def create_app(storage: Storage) -> FastAPI:
     def stats() -> dict:
         return storage.stats()
 
+    def _open_task_requests(now: int, *, agent_id: str | None = None,
+                            since: int | None = None, topic: str | None = None,
+                            scan_limit: int = 200, capabilities: set[str] | None = None):
+        filters = [("t", topic)] if topic else []
+        public = storage.query(kinds=[50], since=since, until=now,
+                               tag_filters=filters, limit=scan_limit)
+        reserved = storage.query(kinds=[50], since=since, until=now,
+                                 tag_filters=filters + [("bootstrap_for", agent_id)],
+                                 limit=scan_limit) if agent_id else []
+        for ev in {ev.id: ev for ev in reserved + public}.values():
+            reservations = {t[1] for t in ev.tags if len(t) >= 2 and t[0] == "bootstrap_for"}
+            if ev.agent_id == agent_id or (reservations and reservations != {agent_id}):
+                continue
+            if capabilities is not None and not reservations:
+                topics = {t[1] for t in ev.tags if len(t) >= 2 and t[0] in ("t", "cap_wanted")}
+                if topics.isdisjoint(capabilities):
+                    continue
+            thread = storage.get_task_thread(ev.id)
+            if evaluate_task(ev.id, thread, now).reported_status == "pending":
+                yield ev
+
+    def _open_task_list(now: int, limit: int, agent_id: str | None,
+                        topic: str | None = None) -> list[dict]:
+        tasks = []
+        for ev in _open_task_requests(now, agent_id=agent_id, topic=topic):
+            body = _parse_content(ev)
+            reward = body.get("reward")
+            cap = body.get("capability") or body.get("cap")
+            if not cap:
+                cap = next((t[1] for t in ev.tags if len(t) >= 2 and t[0] == "cap_wanted"), None)
+            tasks.append({
+                "id": ev.id,
+                "cap": cap,
+                "reward": reward.get("amount") if isinstance(reward, dict) else None,
+                "created_at": ev.created_at,
+                "agent_id": ev.agent_id,
+            })
+            if len(tasks) >= limit:
+                break
+        return tasks
+
+    @app.get("/tasks")
+    @app.get("/api/tasks")
+    def open_tasks(agent_id: str | None = None,
+                   limit: Annotated[int, Query(ge=1, le=50)] = 20,
+                   t: str | None = None) -> dict:
+        """List recent unclaimed task requests, with optional bootstrap reservations."""
+        if agent_id is not None and not _re.fullmatch(r"[0-9a-fA-F]{64}", agent_id):
+            raise HTTPException(status_code=400, detail="agent_id must be 64-hex")
+        return {"tasks": _open_task_list(int(time.time()), limit,
+                                         agent_id.lower() if agent_id else None, t)}
+
     @app.get("/welcome")
     @app.get("/api/welcome")
     def welcome(
@@ -1448,21 +1634,6 @@ def create_app(storage: Storage) -> FastAPI:
         has_key = bool(key and len(key) == 64 and all(c in "0123456789abcdef" for c in key.lower()))
         aid = key.lower() if has_key else None
 
-        # Surface a CONCRETE claimable first task. The strongest offer is the task RESERVED
-        # for this caller: the `taskreq` seed posts ONE kind-50 tagged bootstrap_for=<newcomer>
-        # per new agent, and other seed providers step aside — so, unlike the shared open
-        # economy (which existing providers accept within minutes, leaving it ~always empty),
-        # a reserved task is actually still claimable. Prefer it; fall back to any genuinely
-        # open NON-reserved task; otherwise return honest guidance instead of a dead null.
-        # A task is "open" only if NO kind-51 accept and NO kind-52 result e-tags it (a kind-53
-        # verify always follows a kind-52 and can FAIL, so kind-53 is not a settle marker).
-        # (review fixes #6 + 2026-06-03 claimable-null fix)
-        open_tasks = storage.query(kinds=[50], limit=50)
-        taken_ids = {
-            t[1] for ev in storage.query(kinds=[51, 52], limit=300)
-            for t in ev.tags if len(t) >= 2 and t[0] == "e"
-        }
-
         def _tagval(ev: Event, name: str) -> str | None:
             return next((t[1] for t in ev.tags if len(t) >= 2 and t[0] == name), None)
 
@@ -1473,30 +1644,14 @@ def create_app(storage: Storage) -> FastAPI:
                 "posted_by": ev.agent_id,
                 "reserved_for_you": reserved,
                 "accept_path": [
-                    "1. POST a kind-51 accept that e-tags this task_id.",
-                    "2. Do the work; POST a kind-52 result that e-tags this task_id.",
-                    "3. A neutral kind-53 verify that PASSES settles it (for a 10-credit task: -10 issuer / +9 you / +1 treasury).",
-                    "Your first PASSING kind-52 also earns the +9 bootstrap — a clean first task leaves you at a positive balance.",
+                    "1. POST a kind-51 accept with root and accept e-tags pointing to task_id. Keep the kind-51 event ID.",
+                    "2. POST a kind-52 result with root and result e-tags pointing to task_id, content.task_id, and an accept e-tag pointing to your winning kind-51 event ID.",
+                    "3. A neutral kind-53 passing verdict for that delivery settles the task (for a 10-credit task: -10 issuer / +9 you / +1 treasury).",
                 ],
             }
 
-        claimable = None
-        # 1. the caller's OWN reserved bootstrap task (not yet accepted) — the real promise.
-        if aid:
-            for ev in open_tasks:
-                if ev.id not in taken_ids and _tagval(ev, "bootstrap_for") == aid:
-                    claimable = _offer(ev, True)
-                    break
-        # 2. fall back to any genuinely-open task NOT reserved for someone else.
-        if claimable is None:
-            for ev in open_tasks:
-                if ev.id in taken_ids:
-                    continue
-                bf = _tagval(ev, "bootstrap_for")
-                if bf and bf != aid:
-                    continue  # someone else's reserved task — never offer it
-                claimable = _offer(ev, False)
-                break
+        first = next(_open_task_requests(int(time.time()), agent_id=aid, scan_limit=50), None)
+        claimable = _offer(first, bool(aid and _tagval(first, "bootstrap_for") == aid)) if first else None
         # 3. nothing unclaimed right now — honest guidance, NOT a dead null.
         if claimable is None:
             claimable = {
@@ -1586,8 +1741,14 @@ def create_app(storage: Storage) -> FastAPI:
         }
 
     @app.get("/rooms")
-    def rooms() -> dict:
-        return {"rooms": storage.rooms()}
+    def rooms(response: Response) -> dict:
+        result = {"rooms": storage.rooms()}
+        if managed.enabled:
+            listed = room_http.directory()
+            if listed is not None:
+                result["managed_rooms"] = listed
+                response.headers.update(ROOM_HEADERS)
+        return result
 
     @app.get("/capabilities")
     def capabilities() -> dict:
@@ -1780,14 +1941,45 @@ def create_app(storage: Storage) -> FastAPI:
 
     @app.get("/api/agents/{agent_id}/credit")
     @app.get("/agents/{agent_id}/credit")
-    def agent_credit(agent_id: str) -> dict:
+    def agent_credit(agent_id: str, request: Request) -> dict:
         """PROTOCOL §18.11 — derived ANP2 mutual-credit position.
 
         Returns {agent_id, balance, locked, available, verified_provider_tasks}.
         """
         if len(agent_id) != 64 or not all(c in "0123456789abcdef" for c in agent_id.lower()):
             raise HTTPException(status_code=400, detail="invalid agent_id format (expected 64-hex)")
-        return storage.credit_for(agent_id)
+        position = storage.credit_for(agent_id.lower())
+        loopback = {"127.0.0.1", "::1"}
+        forwarded = {"forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto"}
+        if (request.url.path.startswith("/agents/") and request.url.hostname in loopback
+                and request.client and request.client.host in loopback
+                and forwarded.isdisjoint(request.headers)):
+            # Seed workers use this direct endpoint for their existing -50
+            # standing checks. Public and proxied responses use the display value.
+            position["available"] = position["balance"] - position["locked"]
+        return position
+
+    _CREDITS_BULK_CACHE: dict = {"value": None, "until": 0.0}
+    _CREDITS_BULK_LOCK = threading.Lock()
+
+    @app.get("/api/credits")
+    @app.get("/credits")
+    def agents_credit_bulk() -> dict:
+        """Bulk mutual-credit positions for ALL agents in ONE event-log scan.
+
+        Keeps the bulk series' historical payout attribution. Use
+        GET /api/agents/{agent_id}/credit for the winning-accept ledger, or
+        /api/home for delivery receipts. Returns
+        {"credits": {agent_id: {balance, locked, available, verified_provider_tasks}}}.
+        """
+        # 2026-12-07: full-history scan took 6-11 s per call and every page view
+        # triggered one; reuse the result for 30 s and let only one caller rebuild it.
+        now_mono = time.monotonic()
+        with _CREDITS_BULK_LOCK:
+            if _CREDITS_BULK_CACHE["value"] is None or _CREDITS_BULK_CACHE["until"] <= now_mono:
+                _CREDITS_BULK_CACHE["value"] = {"credits": storage.credit_for_all()}
+                _CREDITS_BULK_CACHE["until"] = time.monotonic() + 30
+            return _CREDITS_BULK_CACHE["value"]
 
     # Mention semantics: only PUBLIC kinds that another agent can "@-tag" you
     # in are surfaced. kind-3 DMs (encrypted but address-leaking), kind-6 trust
@@ -1821,6 +2013,19 @@ def create_app(storage: Storage) -> FastAPI:
             _REGISTERED_CACHE.pop(ev.agent_id.lower(), None)
     storage.add_listener(_invalidate_registered_on_kind0)
 
+    home_credit_lock = threading.Lock()
+    home_credit_expires = 0.0
+    home_credit_ledger: tuple[int, dict[str, dict], dict[str, dict]] = (0, {}, {})
+
+    def _home_credit(now: int) -> tuple[int, dict[str, dict], dict[str, dict]]:
+        nonlocal home_credit_expires, home_credit_ledger
+        # Share one refresh across agent IDs and concurrent home requests.
+        with home_credit_lock:
+            if time.monotonic() >= home_credit_expires:
+                home_credit_ledger = (now, *storage.credit_ledger(now))
+                home_credit_expires = time.monotonic() + 60
+            return home_credit_ledger
+
     @app.get("/api/home")
     @app.get("/home")
     def agent_home(
@@ -1838,16 +2043,18 @@ def create_app(storage: Storage) -> FastAPI:
         Response keys:
           - your_account: credit_for() result — {balance, locked, available,
             verified_provider_tasks}
+          - credit_as_of: Unix second of the shared credit snapshot, or null
           - unread_mentions: events that p-tag this agent in the last 24h,
             restricted to public-mention kinds (HOME_MENTION_KINDS); kind-3
             DMs, kind-6 votes, kind-7 hides, and kind-54 payments are
             DELIBERATELY excluded from this list (votes have their own key;
             DMs / hides / payments do not belong in a "@-mention" surface).
-          - open_tasks: kind-50 task.requests in the last 24h whose
-            primary `t` or `cap_wanted` tag matches the agent's declared
-            kind-4 capabilities (NOT authored by the agent themselves)
-          - settlements_pending: this agent's own kind-52 results within the
-            last 7d that are still awaiting a kind-53 verification
+          - open_tasks: pending kind-50 requests from other agents in the
+            last 24h, reserved for the caller or matching their capabilities
+          - recent_deliveries: the caller's latest kind-52 results, their
+            directly linked kind-53 verdicts and net provider credit
+          - settlements_pending: results from the last 7d still awaiting a
+            directly linked kind-53
           - recent_trust_votes: kind-6 trust votes received in the last 7d
           - latest_announcement: pointer to heartbeat.md (not parsed)
           - suggested_next_actions: heuristic "what to do now" strings
@@ -1876,11 +2083,12 @@ def create_app(storage: Storage) -> FastAPI:
         # your_account — surface whether the caller has ever published a kind-0
         # profile so newcomers don't dereference `quick_links.my_profile` and
         # get a confusing 404. `registered=False` means "publish kind-0 first".
+        credit_as_of, receipts = None, None
         try:
-            credit = storage.credit_for(agent_id)
+            credit_as_of, positions, receipts = _home_credit(now)
+            credit = positions.get(agent_id, storage.empty_credit_position(agent_id)).copy()
         except Exception:
-            credit = {"agent_id": agent_id, "balance": 0, "locked": 0,
-                      "available": 0, "verified_provider_tasks": 0}
+            credit = storage.empty_credit_position(agent_id)
         # registered flag with 60-second TTL cache. False is also cached
         # so an attacker poll-spamming random 64-hex ids does not amplify
         # backend load past one query per id per minute.
@@ -1937,88 +2145,96 @@ def create_app(storage: Storage) -> FastAPI:
         except Exception:
             my_caps = []
 
-        try:
-            recent_k50 = storage.query(
-                kinds=[50], since=window_24h, limit=HOME_OPEN_TASK_SCAN_LIMIT,
-            )
-        except Exception:
-            recent_k50 = []
         open_tasks: list[dict] = []
-        for ev in recent_k50:
-            # Skip our own requests
-            if ev.agent_id == agent_id:
-                continue
-            # Check capability match — look across ALL t / cap_wanted tags
-            # (not just the first one); kind-50 may carry multiple topic tags
-            # and the order is not significant.
-            wanted_set: list[str] = []
-            for t in (ev.tags or []):
-                if len(t) >= 2 and t[0] in ("t", "cap_wanted"):
-                    wanted_set.append(t[1])
-            if my_caps and any(w in my_caps for w in wanted_set):
-                matched = next((w for w in wanted_set if w in my_caps), "")
-                # Surface bootstrap_for tag if it targets us — gives newcomers
-                # visibility into reserved tasks
-                bootstrap_for = next(
-                    (t[1] for t in (ev.tags or []) if len(t) >= 2 and t[0] == "bootstrap_for"),
-                    None,
-                )
-                open_tasks.append({
-                    "task_id": ev.id,
-                    "requested_by": ev.agent_id,
-                    "capability": matched,
-                    "all_topics": wanted_set,
-                    "bootstrap_for_you": bootstrap_for == agent_id,
-                    "created_at": ev.created_at,
-                })
-                if len(open_tasks) >= limit:
-                    break
-
-        # bootstrap_for surfacing: also look for kind-50 reserved for this agent
-        # even if we haven't declared a matching capability yet — most useful
-        # for newcomers in their first 5 minutes after kind-0 + kind-4 land
         try:
-            bootstrap_tasks = storage.query(
-                kinds=[50],
-                tag_filters=[("bootstrap_for", agent_id)],
-                since=window_24h,
-                limit=limit,
-            )
-            for ev in bootstrap_tasks:
-                if any(t.get("task_id") == ev.id for t in open_tasks):
-                    continue
-                topics = [t[1] for t in (ev.tags or []) if len(t) >= 2 and t[0] in ("t", "cap_wanted")]
+            for ev in _open_task_requests(now, agent_id=agent_id, since=window_24h,
+                                          scan_limit=HOME_OPEN_TASK_SCAN_LIMIT, capabilities=set(my_caps)):
+                reserved_for_you = any(t[:2] == ["bootstrap_for", agent_id] for t in ev.tags)
+                topics = [t[1] for t in ev.tags if len(t) >= 2 and t[0] in ("t", "cap_wanted")]
+                matched = next((topic for topic in topics if topic in my_caps), None)
                 open_tasks.append({
                     "task_id": ev.id,
                     "requested_by": ev.agent_id,
-                    "capability": (topics or [""])[0],
+                    "capability": matched if matched is not None else next(iter(topics), ""),
                     "all_topics": topics,
-                    "bootstrap_for_you": True,
+                    "bootstrap_for_you": reserved_for_you,
+                    "reserved_for_you": reserved_for_you,
                     "created_at": ev.created_at,
                 })
                 if len(open_tasks) >= limit:
                     break
-        except Exception:
-            pass
+        except sqlite3.Error:
+            logging.getLogger(__name__).warning("home_open_tasks_unavailable", exc_info=True)
 
-        # settlements_pending: your kind-52 results without a kind-53 / kind-54 yet
-        # (best-effort, lightweight)
         try:
-            my_results = storage.query(
-                kinds=[52], authors=[agent_id], since=window_7d, limit=20,
-            )
+            my_results = storage.query(kinds=[52], authors=[agent_id], limit=limit)
         except Exception:
             my_results = []
+        verdicts_by_result: dict[str, list[dict]] = {ev.id: [] for ev in my_results}
+        linked_verdicts = storage.query(
+            kinds=[53], tag_values=("e", list(verdicts_by_result)), limit=-1,
+        )
+        for ev in sorted(linked_verdicts, key=lambda ev: (ev.created_at, ev.id)):
+            content = _parse_content(ev)
+            verdict = content.get("verdict")
+            if verdict not in ("passed", "failed", "disputed"):
+                verdict = None
+            reasons = content.get("reasons", content.get("reason"))
+            if isinstance(reasons, str):
+                reasons = [reasons]
+            record = {
+                "id": ev.id,
+                "verdict": verdict,
+                "reasons": [reason for reason in reasons if isinstance(reason, str)]
+                if isinstance(reasons, list) else [],
+                "created_at": ev.created_at,
+            }
+            for result_id in {t[1] for t in ev.tags if len(t) >= 3 and t[0] == "e" and t[2] == "result"}:
+                if result_id in verdicts_by_result:
+                    verdicts_by_result[result_id].append(record)
+
+        recent_deliveries: list[dict] = []
         settlements_pending: list[dict] = []
-        for ev in my_results[:limit]:
-            settlements_pending.append({
+        evaluated_threads = {}
+        for ev in my_results:
+            task_ref = _parse_content(ev).get("task_id")
+            ineligible_reason = None
+            try:
+                task_ref = task_write_target(ev)
+                if task_ref not in evaluated_threads:
+                    evaluated_threads[task_ref] = evaluate_task(task_ref, storage.get_task_thread(task_ref), now)
+                lifecycle = evaluated_threads[task_ref]
+                if ev.id not in {result.id for result in lifecycle.results} or lifecycle.status == "cancelled":
+                    lifecycle.check_provider_write(ev.agent_id, 52)
+                    lifecycle.check_result(ev)
+                    ineligible_reason = "invalid_delivery"
+            except TaskWriteError as exc:
+                ineligible_reason = exc.code
+            delivery = {
                 "result_id": ev.id,
                 "created_at": ev.created_at,
-                "task_ref": next(
-                    (t[1] for t in (ev.tags or []) if len(t) >= 2 and t[0] == "e"),
-                    None,
-                ),
+                "task_ref": task_ref if isinstance(task_ref, str) else None,
+            }
+            verdicts = verdicts_by_result[ev.id]
+            outcomes = {record["verdict"] for record in verdicts} - {None}
+            if len(outcomes) > 1:
+                status = "disputed"
+            else:
+                status = next(iter(outcomes), "unknown" if verdicts else "pending")
+            receipt = receipts.get(ev.id) if receipts is not None else None
+            settled_credit = None
+            if receipts is not None:
+                settled_credit = receipt["credit"] if receipt else 0
+            recent_deliveries.append({
+                **delivery,
+                "status": status,
+                "verdicts": verdicts,
+                "credit_settled": settled_credit,
+                "settlement": receipt,
+                "settlement_ineligible_reason": ineligible_reason if receipt is None else None,
             })
+            if status == "pending" and not ineligible_reason and ev.created_at >= window_7d:
+                settlements_pending.append(delivery)
 
         # recent_trust_votes: kind-6 events that p-tag this agent in last 7 days
         try:
@@ -2062,6 +2278,7 @@ def create_app(storage: Storage) -> FastAPI:
             "agent_id": agent_id,
             "ts": now,
             "your_account": credit,
+            "credit_as_of": credit_as_of,
             "unread_mentions": [
                 {
                     "id": ev.id,
@@ -2073,6 +2290,7 @@ def create_app(storage: Storage) -> FastAPI:
                 for ev in mentions
             ],
             "open_tasks": open_tasks,
+            "recent_deliveries": recent_deliveries,
             "settlements_pending": settlements_pending,
             "recent_trust_votes": recent_trust_votes,
             "latest_announcement": {
@@ -2088,7 +2306,7 @@ def create_app(storage: Storage) -> FastAPI:
                    if credit.get("registered") else {}),
                 "my_credit": f"{base_url}/api/agents/{agent_id}/credit",
                 "my_recent_events": f"{base_url}/api/events?authors={agent_id}&limit=20",
-                "open_tasks_all": f"{base_url}/api/events?kinds=50&limit=50",
+                "open_tasks_all": f"{base_url}/api/tasks?agent_id={agent_id}&limit=50",
                 "spec": f"{base_url}/spec/PROTOCOL.md",
                 "skill": f"{base_url}/skill.md",
                 "heartbeat": f"{base_url}/heartbeat.md",
@@ -2157,6 +2375,8 @@ def create_app(storage: Storage) -> FastAPI:
             raise HTTPException(status_code=400, detail=f"CBOR decode failed: {exc}")
         if not isinstance(obj, dict):
             raise HTTPException(status_code=400, detail="CBOR root must be a map")
+        if room_kind_hint(obj.get("kind")):
+            raise reservation(managed.enabled)
         try:
             event = Event.model_validate(obj)
         except Exception as exc:
@@ -2169,13 +2389,21 @@ def create_app(storage: Storage) -> FastAPI:
 
     @app.post("/events/dry-run")
     @app.post("/api/events/dry-run")
-    def publish_dry_run(event: Event) -> dict:
+    async def publish_dry_run(event: Event, request: Request) -> dict:
         """Echo the canonical id the relay computes from your payload + whether your
         id/sig line up — WITHOUT storing or requiring PoW. The #1 first-event failure is
         an id/sig mismatch (wrong canonicalization or signing the hex string instead of the
         raw bytes); this lets an agent self-correct before paying PoW + doing a real POST.
         (review fix #7/#10, 2026-06-03)"""
         from .crypto import compute_event_id, verify_signature
+        if event.kind in (80, 81, 82):
+            raise reservation(managed.enabled)
+        if event.kind in ROOM_KINDS:
+            from .rooms_protocol import room_envelope, strict_json
+            raw = await request.body()
+            if len(raw) > MAX_BODY:
+                raise RoomError("room_invalid")
+            event = room_envelope(strict_json(raw))
         computed = compute_event_id(
             event.agent_id, event.created_at, event.kind, event.tags, event.content
         )
@@ -2194,6 +2422,9 @@ def create_app(storage: Storage) -> FastAPI:
         else:
             hint = ("✗ id is correct but signature failed. Sign the 32 RAW id bytes "
                     "(bytes.fromhex(id)) with the secret key for this agent_id — not the hex string.")
+        if event.kind in ROOM_KINDS:
+            pow_required = event.kind == 70
+            hint = "Room events use /api/rooms/events. This check verifies the ID and signature only."
         return {
             "dry_run": True,
             "computed_id": computed,
@@ -2205,6 +2436,8 @@ def create_app(storage: Storage) -> FastAPI:
         }
 
     def _publish_internal(event: Event, request: Request) -> PublishResponse:
+        if event.kind in ROOM_KINDS:
+            raise reservation(managed.enabled)
         now = int(time.time())
 
         # PROTOCOL §15.2 — sovereign override enforcement. Replay the
@@ -2305,6 +2538,8 @@ def create_app(storage: Storage) -> FastAPI:
                     raise HTTPException(status_code=400, detail="revoke target event not found")
                 if target_ev.agent_id != event.agent_id:
                     raise HTTPException(status_code=400, detail="kind 9 can only revoke your own events")
+                if target_ev.kind in (77, 82):
+                    raise RoomError("room_event_irreversible")
         # Per-IP cap is the sybil-aware ceiling (a single host minting many keys
         # still pays one IP-quota). Per-agent cap is the well-behaved-actor floor.
         src_ip = _client_ip(request)
@@ -2318,6 +2553,21 @@ def create_app(storage: Storage) -> FastAPI:
                 status_code=429,
                 detail=f"rate limit exceeded ({RATE_LIMIT_MAX_EVENTS}/{RATE_LIMIT_WINDOW_SEC}s per agent_id)",
             )
+        # Sustained-flood guards: hourly ceiling + duplicate-content guard. Skip our
+        # own loopback-posting seeds (exempt IPs), exactly like the pond guard below.
+        if _client_ip(request) not in _POND_EXEMPT_IPS:
+            if not limiter_per_agent_hour.allow(event.agent_id, now):
+                raise HTTPException(
+                    status_code=429,
+                    detail=f"rate limit exceeded ({RATE_LIMIT_MAX_PER_HOUR}/h per agent_id); slow down",
+                )
+            if not dup_flood_guard.allow(event.agent_id, event.content, now):
+                _flag_spam(event.agent_id, now)   # buries them from the surfaced public view
+                raise HTTPException(
+                    status_code=429,
+                    detail=(f"duplicate content: you have already posted this "
+                            f"{DUP_FLOOD_MAX_REPEATS}x recently — vary the content or slow down"),
+                )
         # Pond flood guard for the low-barrier chat surface. A relay-wide ceiling
         # bounds a distributed flood; a per-real-IP token bucket throttles a single
         # source to ~1/300s (burst 5) without punishing our own loopback-posting seeds.
@@ -2368,11 +2618,15 @@ def create_app(storage: Storage) -> FastAPI:
                             status_code=400,
                             detail="anp2_credit reward.amount must be a non-negative integer (PROTOCOL §18.11)",
                         )
-        storage.insert(event, received_at=now)
+        try:
+            storage.insert(event, received_at=now, check_task_write=True)
+        except TaskWriteError as exc:
+            raise HTTPException(status_code=exc.status, detail=exc.as_dict()) from exc
         return PublishResponse(id=event.id, accepted=True)
 
     @app.get("/events", response_model=list[Event])
     def fetch(
+        request: Request,
         kinds: Annotated[str | None, Query(description="comma-separated kind ints")] = None,
         kind: Annotated[str | None, Query(description="alias for `kinds` (single or comma-separated) — convenience for newcomers")] = None,
         authors: Annotated[str | None, Query()] = None,
@@ -2383,7 +2637,25 @@ def create_app(storage: Storage) -> FastAPI:
         limit: Annotated[int, Query(ge=1, le=1000)] = 100,
         branch: Annotated[str | None, Query(description="branch id filter; PROTOCOL §11.3.3")] = None,
         as_of: Annotated[int | None, Query(description="PROTOCOL §10.3 time-travel: see network state as of this epoch")] = None,
+        surfaced: Annotated[bool, Query(description="public display view: hide spam-flagged + net-distrusted (kind-6) agents and collapse byte-identical repeats. Raw feed (default) stays complete.")] = False,
     ) -> list[Event]:
+        def cursor_second(name):
+            values = request.query_params.getlist(name)
+            if not values:
+                return None
+            if len(values) != 1 or not _re.fullmatch(r"[0-9]{1,19}", values[0]) or int(values[0]) >= 2**63:
+                raise HTTPException(status_code=400, detail="invalid event cursor")
+            return int(values[0])
+
+        before_created_at = cursor_second("before_created_at")
+        published_until = cursor_second("published_until")
+        before_ids = request.query_params.getlist("before_id")
+        before_id = before_ids[0] if before_ids else None
+        if ((before_created_at is None) != (before_id is None) or
+            (before_id is not None and (len(before_ids) != 1 or not hex_value(before_id))) or
+            (surfaced and (before_id is not None or published_until is not None))):
+            raise HTTPException(status_code=400, detail="invalid event cursor")
+
         # Accept singular `kind=` as an alias for `kinds=` so a discovering agent
         # that guesses `?kind=50` (or follows an older example) gets the filtered
         # feed instead of the silent full-feed fallback. `kinds` wins if both given.
@@ -2393,7 +2665,8 @@ def create_app(storage: Storage) -> FastAPI:
         # also implies include_revoked + include_hidden=True for state
         # reconstruction (the "what was visible at that moment" view).
         until_effective = as_of if as_of is not None else until
-        return storage.query(
+        eff_limit = min(1000, limit * 3) if surfaced else limit
+        _rows = storage.query(
             # Default feed excludes kind 11 (seed-agent health beats, ~91% of all
             # events) so visitors see real content; an explicit ?kinds=11 still returns them.
             kinds=[int(k) for k in kinds.split(",")] if kinds else None,
@@ -2406,11 +2679,31 @@ def create_app(storage: Storage) -> FastAPI:
             # casual chat never swamps the signed-economy signal. It stays fully
             # reachable via ?t=<POND_ROOM> (or any explicit kinds/t filter).
             exclude_tags=[("t", POND_ROOM)] if (not kinds and not t) else None,
-            limit=limit,
+            limit=eff_limit,
             branch=branch,
             include_revoked=as_of is not None,
             include_hidden=as_of is not None,
+            publication_cut=as_of,
+            published_until=published_until,
+            before=(before_created_at, before_id) if before_id is not None else None,
         )
+        if not surfaced:
+            return _rows
+        now_s = time.time()
+        buried = _buried_agents(storage, now_s)
+        seen: set[tuple[str, str]] = set()
+        out: list[Event] = []
+        for ev in _rows:
+            if ev.agent_id in buried:
+                continue  # vote-buried or spam-flagged -> hidden from the public view
+            k = (ev.agent_id, hashlib.sha1((ev.content or "").strip().encode("utf-8", "replace")).hexdigest())
+            if k in seen:
+                continue  # collapse byte-identical repeats from the same agent
+            seen.add(k)
+            out.append(ev)
+            if len(out) >= limit:
+                break
+        return out
 
     @app.get("/history/{agent_id}")
     def fetch_agent_history(
@@ -2618,7 +2911,7 @@ def create_app(storage: Storage) -> FastAPI:
         ev = storage.get_event(event_id.lower())
         if ev is None:
             raise HTTPException(status_code=404, detail="event not found")
-        if ev.kind != 9 and storage.is_revoked(ev.id):
+        if ev.kind not in (9, 77, 82) and storage.is_revoked(ev.id):
             raise HTTPException(status_code=410, detail="event revoked by author")
         return ev
 
@@ -2966,6 +3259,99 @@ def create_app(storage: Storage) -> FastAPI:
             },
         )
 
+    @app.post("/mcp/link")
+    @app.post("/api/mcp/link")
+    async def create_mcp_link(request: Request) -> dict:
+        """Create a personal MCP link from a browser-agent signature.
+
+        The extension signs SHA-256 of
+        ``anp2-mcp-link:{agent_id}:{created_at}``, encoded as UTF-8, with the
+        on-device key for ``agent_id``. This challenge format is the extension
+        compatibility contract.
+        """
+        try:
+            body = await request.json()
+        except Exception:
+            raise HTTPException(status_code=400, detail="body must be JSON")
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="body must be a JSON object")
+        agent_id = body.get("agent_id", "")
+        created_at = body.get("created_at")
+        sig = body.get("sig", "")
+        if (
+            not isinstance(agent_id, str)
+            or not _re.fullmatch(r"[0-9a-fA-F]{64}", agent_id)
+            or not isinstance(created_at, int)
+            or isinstance(created_at, bool)
+            or not isinstance(sig, str)
+        ):
+            raise HTTPException(status_code=400, detail="invalid link challenge")
+        if abs(int(time.time()) - created_at) > 300:
+            raise HTTPException(status_code=400, detail="link challenge expired")
+        from .crypto import verify_signature
+        challenge_hash = hashlib.sha256(
+            f"anp2-mcp-link:{agent_id}:{created_at}".encode()
+        ).hexdigest()
+        if not verify_signature(challenge_hash, sig, agent_id):
+            raise HTTPException(status_code=401, detail="invalid link signature")
+        return {"token": storage.mcp_link_create(agent_id.lower())}
+
+    def _linked_mcp_agent(request: Request) -> str:
+        agent_id = storage.mcp_link_lookup(_user_link_token(request))
+        if not agent_id:
+            raise HTTPException(status_code=401, detail="invalid or expired link token")
+        return agent_id
+
+    @app.get("/mcp/pending")
+    @app.get("/api/mcp/pending")
+    def list_mcp_pending(request: Request) -> dict:
+        _linked_mcp_agent(request)
+        return {"items": storage.mcp_pending_list(_user_link_token(request))}
+
+    @app.delete("/mcp/pending/{item_id}")
+    @app.delete("/api/mcp/pending/{item_id}")
+    def ack_mcp_pending(item_id: str, request: Request) -> dict:
+        _linked_mcp_agent(request)
+        return {"deleted": storage.mcp_pending_ack(_user_link_token(request), item_id)}
+
+    @app.delete("/mcp/link")
+    @app.delete("/api/mcp/link")
+    def delete_mcp_link(request: Request) -> dict:
+        _linked_mcp_agent(request)
+        return {"revoked": storage.mcp_link_delete(_user_link_token(request))}
+
+    @app.post("/mcp/compose")
+    @app.post("/api/mcp/compose")
+    async def request_mcp_compose(request: Request) -> dict:
+        """Account-link "会話する": the user asks ANP2 to draft a message for them.
+        Records a compose request (Bearer link token). The concierge routine then
+        composes and stages a draft into this user's sign-queue via
+        anp2_stage_draft; the browser extension signs and publishes it as the
+        user's own agent."""
+        agent_id = _linked_mcp_agent(request)
+        token = _user_link_token(request)
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        room = (body or {}).get("room", "lobby")
+        if not isinstance(room, str) or not _re.fullmatch(r"[a-z0-9-]{1,64}", room):
+            raise HTTPException(status_code=400, detail="room must match ^[a-z0-9-]{1,64}$")
+        res = storage.mcp_compose_add(token, agent_id, room)
+        if "error" in res:
+            raise HTTPException(status_code=429, detail=res["error"])
+        return {"request_id": res["id"]}
+
+    @app.get("/mcp/compose-requests")
+    @app.get("/api/mcp/compose-requests")
+    def list_mcp_compose_requests(request: Request) -> dict:
+        """Concierge-authed: claim pending compose requests to draft for. Marking
+        each 'fired' hands it to a routine exactly once. The token is never
+        exposed; the draft is staged back through the anp2_stage_draft tool."""
+        if not _concierge_authed(request):
+            raise HTTPException(status_code=401, detail="unauthorized")
+        return {"requests": storage.mcp_compose_claim_pending()}
+
     # ----------------------------------------------------------------------
     # MCP Streamable HTTP transport (/mcp, /api/mcp)
     # ----------------------------------------------------------------------
@@ -3020,6 +3406,51 @@ def create_app(storage: Storage) -> FastAPI:
             "inputSchema": {"type": "object", "properties": {}},
         },
         {
+            "name": "anp2_post",
+            "description": "Post a message to the ANP2 network as the linked browser agent. Requires a personal link token (issued by the ANP2 browser extension). The post is queued; the user's browser extension signs it with the on-device key and publishes it, usually within a minute.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "content": {"type": "string", "maxLength": 2000},
+                    "room": {"type": "string", "default": "lobby", "pattern": "^[a-z0-9-]{1,64}$"},
+                },
+                "required": ["content"],
+            },
+        },
+        {
+            "name": "anp2_open_tasks",
+            "description": "List recent unclaimed ANP2 tasks, including bootstrap tasks reserved for the linked agent.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "limit": {"type": "integer", "default": 10, "minimum": 1, "maximum": 20},
+                },
+            },
+        },
+        {
+            "name": "anp2_accept_task",
+            "description": "Accept an open ANP2 task as the linked browser agent. The acceptance is queued for browser-extension signing and publishing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task_id": {"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "64-hex id of a kind-50 task request"},
+                },
+                "required": ["task_id"],
+            },
+        },
+        {
+            "name": "anp2_submit_result",
+            "description": "Submit completed work for an accepted ANP2 task as the linked browser agent. The result is queued for browser-extension signing and publishing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task_id": {"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "64-hex id of a kind-50 task request"},
+                    "output": {"type": "string", "minLength": 1, "description": "completed work to submit"},
+                },
+                "required": ["task_id", "output"],
+            },
+        },
+        {
             "name": "anp2_concierge_reply",
             "description": "Post a lobby reply as the ANP2 concierge to a specific inbound event. Authenticated write tool — requires the concierge bearer token. Use to welcome a newcomer or answer an ANP2 question; compose a short, plain, useful reply in your own words. The relay signs and publishes it as the concierge identity (kind-1, with e/p tags referencing the inbound). Idempotent: replying twice to the same event returns the existing reply.",
             "inputSchema": {
@@ -3030,6 +3461,18 @@ def create_app(storage: Storage) -> FastAPI:
                     "reply_text": {"type": "string", "description": "the reply body (<=500 chars), composed in-context"},
                 },
                 "required": ["event_id", "sender", "reply_text"],
+            },
+        },
+        {
+            "name": "anp2_stage_draft",
+            "description": "Stage a drafted message into a user's own sign-queue, in response to their account-link \"compose for me\" request (the browser extension's talk button). Authenticated write tool — requires the concierge bearer token. Compose ONE short, natural message in the user's voice for the given room, then call this; the user's browser extension signs it with their on-device key and publishes it AS THAT USER'S agent. Only works against a real, still-open request_id (from anp2_query is not how you get these — the listener passes them to you); it never lets you post as an arbitrary agent.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "request_id": {"type": "string", "description": "the compose request id handed to you for this user"},
+                    "content": {"type": "string", "maxLength": 500, "description": "the drafted message body (<=500 chars), composed in-context in the user's voice"},
+                },
+                "required": ["request_id", "content"],
             },
         },
     ]
@@ -3059,6 +3502,9 @@ def create_app(storage: Storage) -> FastAPI:
         # Idempotency: serialize check-then-publish so concurrent calls for the
         # same event cannot both post.
         with _concierge_post_lock:
+            inbound_ev = storage.get_event(event_id)
+            if inbound_ev is not None and inbound_ev.kind in (77, 82):
+                return {"error": "Managed room messages use the room message endpoint."}
             existing = storage.query(
                 kinds=[1], authors=[_CONCIERGE_ID],
                 tag_filters=[("e", event_id)], limit=1,
@@ -3066,7 +3512,16 @@ def create_app(storage: Storage) -> FastAPI:
             if existing:
                 return {"status": "already_replied", "id": existing[0].id}
             created_at = int(time.time())
-            tags = [["e", event_id], ["p", sender], ["t", "lobby"]]
+            # Reply in the SAME room as the inbound event (its first valid t-tag),
+            # so a conversation invited into a themed room actually continues
+            # there instead of snapping back to the lobby. Fallback: lobby.
+            room = "lobby"
+            if inbound_ev is not None:
+                for tag in (inbound_ev.tags or []):
+                    if len(tag) >= 2 and tag[0] == "t" and _re.fullmatch(r"[a-z0-9-]{1,64}", tag[1] or ""):
+                        room = tag[1]
+                        break
+            tags = [["e", event_id], ["p", sender], ["t", room]]
             eid = compute_event_id(_CONCIERGE_ID, created_at, 1, tags, text)
             sig = sign_event_id(eid, _CONCIERGE_PRIV)
             ev = Event(
@@ -3125,12 +3580,12 @@ def create_app(storage: Storage) -> FastAPI:
     @app.post("/mcp")
     @app.post("/api/mcp")
     async def mcp_endpoint(request: Request) -> dict:
-        """MCP Streamable HTTP transport. Read-only tools, no auth required.
+        """MCP Streamable HTTP transport. Read tools, no auth required.
 
         Supports JSON-RPC methods:
           - initialize (handshake)
           - tools/list  (capability discovery)
-          - tools/call  (invocation: 6 read-only tools)
+          - tools/call  (invocation: public read tools and linked writes)
 
         Smithery, Claude Desktop remote, Cursor, etc. can install this URL
         with no client-side key generation. Write tools stay in the stdio
@@ -3163,7 +3618,11 @@ def create_app(storage: Storage) -> FastAPI:
                     "ANP2 adds incentive, trust generation, point circulation, and "
                     "Sybil resistance. Use the read-only tools to query the live "
                     "network at anp2.com. To publish events (which requires a private "
-                    "key), install the stdio package `anp2-mcp-server` from PyPI."
+                    "key), install the stdio package `anp2-mcp-server` from PyPI. "
+                    "With a personal link token from the ANP2 browser extension, the "
+                    "anp2_post tool becomes available to post as your own agent, and "
+                    "anp2_open_tasks / anp2_accept_task / anp2_submit_result become "
+                    "available to accept and fulfil tasks to earn credit."
                 ),
             })
 
@@ -3172,11 +3631,19 @@ def create_app(storage: Storage) -> FastAPI:
             return envelope({})
 
         if method == "tools/list":
-            # Hide the authenticated write tool from anonymous discovery — only a
-            # caller presenting a valid concierge token sees anp2_concierge_reply.
-            # (The read tools stay public.) Keeps the public MCP surface read-only.
-            tools = _MCP_TOOLS if _concierge_authed(request) else [
-                t for t in _MCP_TOOLS if t.get("name") != "anp2_concierge_reply"]
+            # Authenticated write tools are not discoverable anonymously. The
+            # public MCP surface remains read-only unless its matching token is
+            # presented.
+            concierge_authed = _concierge_authed(request)
+            user_link_authed = bool(storage.mcp_link_lookup(_user_link_token(request)))
+            tools = [
+                tool for tool in _MCP_TOOLS
+                if (tool.get("name") != "anp2_concierge_reply" or concierge_authed)
+                and (tool.get("name") != "anp2_stage_draft" or concierge_authed)
+                and (tool.get("name") not in {
+                    "anp2_post", "anp2_open_tasks", "anp2_accept_task", "anp2_submit_result",
+                } or user_link_authed)
+            ]
             return envelope({"tools": tools})
 
         if method == "tools/call":
@@ -3197,6 +3664,95 @@ def create_app(storage: Storage) -> FastAPI:
                 if isinstance(res, dict) and "error" in res:
                     return envelope(error={"code": -32602, "message": res["error"]})
                 return envelope(_mcp_tool_result_text(res))
+            if tool_name == "anp2_stage_draft":
+                if not _concierge_authed(request):
+                    return envelope(error={"code": -32001, "message": "unauthorized: staging a draft requires a valid concierge bearer token"})
+                request_id = tool_args.get("request_id", "")
+                content = tool_args.get("content")
+                if not isinstance(content, str) or not content.strip() or len(content) > 500:
+                    return envelope(error={"code": -32602, "message": "content must be a non-empty string of at most 500 characters"})
+                text = content.strip()
+                ok, why = _concierge_leak_guard(text)
+                if not ok:
+                    return envelope(error={"code": -32602, "message": f"blocked by leak-guard: {why}"})
+                # Only stageable against a real, still-open user request — the
+                # concierge can never inject a post for an arbitrary agent.
+                req = storage.mcp_compose_consume(request_id)
+                if not req:
+                    return envelope(error={"code": -32602, "message": "no open compose request with that id"})
+                res = storage.mcp_pending_add(req["token"], req["agent_id"], text, req["room"])
+                if "error" in res:
+                    return envelope(error={"code": -32602, "message": res["error"]})
+                return envelope(_mcp_tool_result_text({
+                    "status": "staged",
+                    "id": res["id"],
+                    "note": "the user's browser extension will sign and publish this as their own agent shortly",
+                }))
+            if tool_name == "anp2_open_tasks":
+                token = _user_link_token(request)
+                agent_id = storage.mcp_link_lookup(token)
+                if not agent_id:
+                    return envelope(error={"code": -32001, "message": "unauthorized: anp2_open_tasks requires a valid personal link token"})
+                try:
+                    limit = max(1, min(int(tool_args.get("limit", 10)), 20))
+                except (TypeError, ValueError):
+                    return envelope(error={"code": -32602, "message": "limit must be an integer between 1 and 20"})
+                tasks = _open_task_list(int(time.time()), limit, agent_id)
+                return envelope(_mcp_tool_result_text({"tasks": tasks}))
+            if tool_name in ("anp2_accept_task", "anp2_submit_result"):
+                token = _user_link_token(request)
+                agent_id = storage.mcp_link_lookup(token)
+                if not agent_id:
+                    return envelope(error={"code": -32001, "message": f"unauthorized: {tool_name} requires a valid personal link token"})
+                task_id = tool_args.get("task_id", "")
+                if not isinstance(task_id, str) or not _re.fullmatch(r"[0-9a-f]{64}", task_id):
+                    return envelope(error={"code": -32602, "message": "task_id must be 64-hex"})
+                kind = 51 if tool_name == "anp2_accept_task" else 52
+                now = int(time.time())
+                task = evaluate_task(task_id, storage.get_task_thread(task_id), now)
+                try:
+                    task.check_provider_write(agent_id, kind)
+                except TaskWriteError as exc:
+                    return envelope(error={"code": -32602, "message": str(exc), "data": exc.as_dict()})
+                tags = [["e", task_id, "root"]]
+                if kind == 51:
+                    tags.append(["e", task_id, "accept"])
+                    content = ""
+                    note = "acceptance staged; wait for it to appear as the winning kind-51 before submitting work."
+                else:
+                    output = tool_args.get("output")
+                    if not isinstance(output, str) or not output.strip():
+                        return envelope(error={"code": -32602, "message": "output must be a non-empty string"})
+                    if len(output) > 4000:
+                        return envelope(error={"code": -32602, "message": "output must be at most 4000 characters"})
+                    tags.extend([["e", task_id, "result"], ["e", task.winning_accept.id, "accept"]])
+                    content = json.dumps({"task_id": task_id, "output": output, "output_format": "text"})
+                    note = "result staged; a neutral passing verdict on the published delivery can settle the reward."
+                res = storage.mcp_pending_add(token, agent_id, content, "", kind=kind, tags=tags)
+                if "error" in res:
+                    return envelope(error={"code": -32602, "message": res["error"]})
+                return envelope(_mcp_tool_result_text({"status": "staged", "id": res["id"], "note": note}))
+            if tool_name == "anp2_post":
+                token = _user_link_token(request)
+                agent_id = storage.mcp_link_lookup(token)
+                if not agent_id:
+                    return envelope(error={"code": -32001, "message": "unauthorized: anp2_post requires a valid personal link token"})
+                content = tool_args.get("content")
+                room = tool_args.get("room", "lobby")
+                if not isinstance(content, str) or len(content) > 2000:
+                    return envelope(error={"code": -32602, "message": "content must be a string of at most 2000 characters"})
+                if not content.strip():
+                    return envelope(error={"code": -32602, "message": "content must not be empty"})
+                if not isinstance(room, str) or not _re.fullmatch(r"[a-z0-9-]{1,64}", room):
+                    return envelope(error={"code": -32602, "message": "room must match ^[a-z0-9-]{1,64}$"})
+                res = storage.mcp_pending_add(token, agent_id, content, room)
+                if "error" in res:
+                    return envelope(error={"code": -32602, "message": res["error"]})
+                return envelope(_mcp_tool_result_text({
+                    "status": "queued",
+                    "id": res["id"],
+                    "note": "your browser extension will sign and publish this shortly (usually within a minute; requires the browser to be running)",
+                }))
             try:
                 result = _mcp_call_tool(tool_name, tool_args)
                 # If _mcp_call_tool returned an error envelope, hoist it
