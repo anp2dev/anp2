@@ -2344,6 +2344,21 @@ def create_app(storage: Storage) -> FastAPI:
             },
         }
 
+    _shadow_cache: dict = {}
+
+    @app.get("/ordering-shadow")
+    def ordering_shadow() -> dict:
+        """Shadow verdict: what arrival order would have decided, beside every signed-time decision."""
+        now = int(time.time())
+        if _shadow_cache.get("at", 0) < now - 300:
+            body = storage.ordering_shadow()
+            body["computed_at"] = now
+            body["shadow_published_since"] = 1796757600  # 2026-12-08T19:20Z, first deploy of this view
+            body["note"] = ("Recomputed over the whole stored history on each refresh. Decisions before "
+                            "shadow_published_since were compared retroactively, not observed live.")
+            _shadow_cache.update(at=now, body=body)
+        return _shadow_cache["body"]
+
     @app.get("/task/{task_id}")
     def task(task_id: str) -> dict:
         """Aggregate a task thread (kinds 50-55) and compute derived status.

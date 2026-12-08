@@ -1704,6 +1704,70 @@ class Storage:
         finally:
             conn.close()
 
+    def ordering_shadow(self) -> dict:
+        """Compare the signed-time rules with what arrival order would decide.
+
+        Two races are decided by the signer's created_at: a requester cancel
+        against the winning accept, and a delivery against the request deadline.
+        Each decision is recomputed by received_at; disagreements are listed.
+        """
+        with self.connection() as conn:
+            rows = conn.execute(
+                "SELECT id, kind, agent_id, created_at, received_at, tags_json, content "
+                "FROM events WHERE kind IN (50, 51, 52, 55)").fetchall()
+        requests: dict[str, tuple] = {}
+        by_task: dict[str, dict[int, list]] = {}
+        first_seen = None
+        for r in rows:
+            first_seen = r["received_at"] if first_seen is None else min(first_seen, r["received_at"])
+            if r["kind"] == 50:
+                requests[r["id"]] = (r["agent_id"], r["content"])
+                continue
+            try:
+                tags = json.loads(r["tags_json"] or "[]")
+            except ValueError:
+                continue
+            root = next((t[1] for t in tags if len(t) >= 3 and t[0] == "e" and t[2] == "root"), None)
+            if root:
+                by_task.setdefault(root, {}).setdefault(r["kind"], []).append(
+                    (r["id"], r["agent_id"], r["created_at"], r["received_at"]))
+        cancel_pairs = deadline_checks = 0
+        disagreements = []
+        for task_id, (requester, content) in requests.items():
+            thread = by_task.get(task_id, {})
+            accepts = sorted(thread.get(51, []), key=lambda e: (e[2], e[0]))
+            for cancel in thread.get(55, []):
+                if not accepts or cancel[1] != requester:
+                    continue
+                accept = accepts[0]
+                cancel_pairs += 1
+                signed = "cancel" if cancel[2] < accept[2] else "accept"
+                arrived = "cancel" if cancel[3] < accept[3] else "accept"
+                if signed != arrived:
+                    disagreements.append({"race": "cancel_vs_accept", "task_id": task_id,
+                                          "signed_order_winner": signed, "arrival_order_winner": arrived})
+            try:
+                constraints = json.loads(content or "{}").get("constraints") or {}
+                deadline = int(constraints.get("deadline_unix")) if isinstance(constraints, dict) and constraints.get("deadline_unix") is not None else None
+            except (ValueError, TypeError, AttributeError):
+                deadline = None
+            if deadline is None:
+                continue
+            for delivery in thread.get(52, []):
+                deadline_checks += 1
+                signed = delivery[2] <= deadline
+                arrived = delivery[3] <= deadline
+                if signed != arrived:
+                    disagreements.append({"race": "delivery_vs_deadline", "task_id": task_id,
+                                          "delivery_id": delivery[0],
+                                          "signed_order_winner": "on_time" if signed else "late",
+                                          "arrival_order_winner": "on_time" if arrived else "late",
+                                          "arrival_minus_deadline_seconds": delivery[3] - deadline})
+        return {"rule_in_force": "signed created_at decides both races",
+                "decisions_compared": {"cancel_vs_accept": cancel_pairs, "delivery_vs_deadline": deadline_checks},
+                "disagreements": len(disagreements), "disagreement_rows": disagreements[:200],
+                "history_from_received_at": first_seen}
+
     def get_task_thread(self, task_id: str) -> list[Event]:
         """Return all events belonging to a task thread, sorted chronologically.
 
