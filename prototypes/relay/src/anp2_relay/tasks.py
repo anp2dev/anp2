@@ -206,10 +206,46 @@ class TaskEvaluation:
                     status = "refunded"
         return status
 
+    @property
+    def settlement(self) -> dict:
+        """Say whether the reward can settle and, if not, what blocks it and whose move it is.
+
+        An empty payments list reads as "nothing owed"; a passed verdict that cannot
+        settle must instead read as a blocked debt with an owner and an age.
+        """
+        now = int(time.time())
+        if self.passed:
+            return {"state": "settles", "reason": "a neutral passing verdict links the eligible delivery"}
+        if self.status != "completed":
+            return {"state": "not_payable_now", "reason": f"task status is {self.status}"}
+        requester_id = self.request.agent_id if self.request else None
+        provider_id = self.provider_id
+        result_ids = {r.id for r in self.results}
+        for verify in self.verifies:
+            if _content(verify).get("verdict") != "passed":
+                continue
+            linked = {t[1] for t in verify.tags if len(t) >= 3 and t[0] == "e" and t[2] == "result"}
+            if verify.agent_id in {requester_id, provider_id}:
+                reason = "the passing verdict was signed by the requester or the provider, not a neutral verifier"
+            elif not linked:
+                reason = 'the passing verdict has no ["e", "<delivery id>", "result"] tag'
+            elif not linked & result_ids:
+                reason = "the passing verdict does not reference the eligible delivery by its full event ID"
+            else:
+                continue
+            return {"state": "blocked", "reason": reason, "verdict_id": verify.id,
+                    "owner": verify.agent_id, "since": verify.created_at,
+                    "age_seconds": max(0, now - verify.created_at)}
+        since = min(r.created_at for r in self.results) if self.results else None
+        return {"state": "awaiting_verdict", "reason": "the eligible delivery has no neutral verdict yet",
+                "owner": "any neutral verifier", "since": since,
+                "age_seconds": max(0, now - since) if since else None}
+
     def as_dict(self) -> dict:
         return {
             "task_id": self.task_id,
             "status": self.reported_status,
+            "settlement": self.settlement,
             "request": self.request.model_dump() if self.request else None,
             "accepts": [e.model_dump() for e in self.accepts],
             "winning_accept_id": self.winning_accept.id if self.winning_accept else None,
