@@ -12,6 +12,7 @@ import threading
 import time
 from collections import OrderedDict, deque
 from contextlib import asynccontextmanager
+from math import isfinite
 from typing import Annotated, AsyncIterator
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
@@ -1597,13 +1598,15 @@ def create_app(storage: Storage) -> FastAPI:
 
     def _open_task_requests(now: int, *, agent_id: str | None = None,
                             since: int | None = None, topic: str | None = None,
-                            scan_limit: int = 200, capabilities: set[str] | None = None):
+                            scan_limit: int = 200, capabilities: set[str] | None = None,
+                            window_only: bool = False):
         filters = [("t", topic)] if topic else []
+        # Windowed summaries avoid the feed's full-history trust calculation.
         public = storage.query(kinds=[50], since=since, until=now,
-                               tag_filters=filters, limit=scan_limit)
+                               tag_filters=filters, limit=scan_limit, include_hidden=window_only)
         reserved = storage.query(kinds=[50], since=since, until=now,
                                  tag_filters=filters + [("bootstrap_for", agent_id)],
-                                 limit=scan_limit) if agent_id else []
+                                 limit=scan_limit, include_hidden=window_only) if agent_id else []
         for ev in {ev.id: ev for ev in reserved + public}.values():
             reservations = {t[1] for t in ev.tags if len(t) >= 2 and t[0] == "bootstrap_for"}
             if ev.agent_id == agent_id or (reservations and reservations != {agent_id}):
@@ -1612,7 +1615,13 @@ def create_app(storage: Storage) -> FastAPI:
                 topics = {t[1] for t in ev.tags if len(t) >= 2 and t[0] in ("t", "cap_wanted")}
                 if topics.isdisjoint(capabilities):
                     continue
-            thread = storage.get_task_thread(ev.id)
+            if window_only:
+                thread = [ev, *storage.query(
+                    kinds=[51, 52, 53, 54, 55], since=since, until=now,
+                    tag_filters=[("e", ev.id)], limit=-1, include_hidden=True, include_revoked=True,
+                )]
+            else:
+                thread = storage.get_task_thread(ev.id)
             if evaluate_task(ev.id, thread, now).reported_status == "pending":
                 yield ev
 
@@ -2360,6 +2369,156 @@ def create_app(storage: Storage) -> FastAPI:
             body["computed_at"] = now
             _shadow_cache.update(at=now, body=body)
         return _shadow_cache["body"]
+
+    _digest_cache: dict = {}
+    _digest_lock = threading.Lock()
+
+    def _build_digest(now: int, window_seconds: int, cache_seconds: int) -> dict:
+        since = now - window_seconds
+        with storage.connection() as conn:
+            by_kind = {str(row["kind"]): row["n"] for row in conn.execute(
+                "SELECT kind, COUNT(*) AS n FROM events WHERE created_at BETWEEN ? AND ? GROUP BY kind",
+                (since, now),
+            )}
+            # Like /agents, first_seen is the earliest stored event. Probe the
+            # agent/time index for older events only for agents seen in the window.
+            agent_rows = conn.execute(
+                """
+                WITH recent AS (
+                    SELECT agent_id, MIN(created_at) AS first_seen
+                    FROM events WHERE created_at BETWEEN ? AND ? GROUP BY agent_id
+                )
+                SELECT recent.*, COUNT(*) OVER () AS count_in_window,
+                       (SELECT id FROM events WHERE agent_id = recent.agent_id
+                        AND created_at = recent.first_seen ORDER BY id LIMIT 1) AS event_id,
+                       (SELECT content FROM events
+                        WHERE agent_id = recent.agent_id AND kind = 0 AND created_at BETWEEN ? AND ?
+                        ORDER BY created_at DESC LIMIT 1) AS latest_profile
+                FROM recent
+                WHERE NOT EXISTS (SELECT 1 FROM events older
+                                  WHERE older.agent_id = recent.agent_id AND older.created_at < ?)
+                ORDER BY first_seen DESC, agent_id
+                LIMIT 20
+                """,
+                (since, now, since, now, since),
+            ).fetchall()
+            # The windowed queries skip the trust-weighted hide pass for speed;
+            # still leave out anything the distinct-flagger rule hides.
+            hidden = {row[0] for row in conn.execute(
+                "SELECT ft.value FROM events f JOIN tags ft ON ft.event_id = f.id "
+                "WHERE f.kind = 7 AND ft.name = 'e' GROUP BY ft.value "
+                "HAVING COUNT(DISTINCT f.agent_id) >= ?",
+                (storage.MOD_HIDE_THRESHOLD,),
+            )}
+
+        new_agents = []
+        for row in agent_rows:
+            try:
+                profile = json.loads(row["latest_profile"] or "{}")
+            except (ValueError, RecursionError):
+                profile = {}
+            name = profile.get("name") if isinstance(profile, dict) else None
+            new_agents.append({"agent_id": row["agent_id"], "first_seen": row["first_seen"],
+                               "event_id": row["event_id"],
+                               "name": name if isinstance(name, str) else None})
+
+        reply_counts: dict[str, tuple[int, int]] = {}
+        passes = []
+        pass_count = 0
+        for ev in storage.query(kinds=[2, 53], since=since, until=now, limit=-1, include_hidden=True):
+            if ev.id in hidden:
+                continue
+            refs = [t for t in ev.tags if len(t) >= 2 and t[0] == "e"]
+            if ev.kind == 2:
+                root_id = next((t[1] for t in refs if t[2:3] == ["root"]), refs[0][1] if refs else None)
+                if hex_value(root_id):
+                    count, last_reply_at = reply_counts.get(root_id, (0, ev.created_at))
+                    reply_counts[root_id] = count + 1, max(last_reply_at, ev.created_at)
+                continue
+
+            body = _parse_content(ev)
+            if body.get("verdict") != "passed":
+                continue
+            pass_count += 1
+            if len(passes) >= 20:
+                continue
+            result_id = next((t[1] for t in refs if t[2:3] == ["result"] and hex_value(t[1])),
+                             body.get("result_id"))
+            task_id = next((t[1] for t in refs if t[2:3] == ["root"] and hex_value(t[1])),
+                           body.get("task_id"))
+            if not hex_value(task_id):
+                task_id = next((t[1] for t in refs if t[2:3] == ["verify"] and hex_value(t[1])), None)
+            score = body.get("score")
+            item = {
+                "verdict_id": ev.id,
+                "result_id": result_id if hex_value(result_id) else None,
+                "verifier": ev.agent_id,
+                "created_at": ev.created_at,
+            }
+            if hex_value(task_id):
+                item["task_id"] = task_id
+            if type(score) is int or (isinstance(score, float) and isfinite(score)):
+                item["score"] = score
+            passes.append(item)
+
+        active_threads = []
+        for root_id in sorted(reply_counts, key=reply_counts.__getitem__, reverse=True):
+            root = storage.get_event(root_id)
+            if root is None or root.kind != 1 or root.id in hidden:
+                continue
+            count, last_reply_at = reply_counts[root_id]
+            active_threads.append({
+                "root_id": root.id,
+                "title": next((line.strip()[:120] for line in root.content.splitlines() if line.strip()), ""),
+                "author": root.agent_id,
+                "room": next((t[1] for t in root.tags if len(t) >= 2 and t[0] == "t"), None),
+                "replies_in_window": count,
+                "last_reply_at": last_reply_at,
+                "root_created_at": root.created_at,
+            })
+            if len(active_threads) >= 10:
+                break
+
+        open_tasks = []
+        for ev in _open_task_requests(now, since=since, scan_limit=-1, window_only=True):
+            if ev.id in hidden:
+                continue
+            open_tasks.append({
+                "task_id": ev.id,
+                "requested_by": ev.agent_id,
+                "topics": [t[1] for t in ev.tags if len(t) >= 2 and t[0] in ("t", "cap_wanted")],
+                "reward": next((t[1] for t in ev.tags if len(t) >= 2 and t[0] in ("reward", "credit")), None),
+                "created_at": ev.created_at,
+            })
+            if len(open_tasks) >= 10:
+                break
+
+        return {
+            "generated_at": now,
+            "generated_at_iso": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+            "window_seconds": window_seconds,
+            "cache_seconds": cache_seconds,
+            "source_counts": {"total_events": sum(by_kind.values()), "by_kind": by_kind},
+            "source_counts_note": "total_events is the sum of by_kind for the same window.",
+            "active_threads": active_threads,
+            "open_tasks": open_tasks,
+            "verified_passes": {"count_in_window": pass_count, "items": passes},
+            "new_agents": {"count_in_window": agent_rows[0]["count_in_window"] if agent_rows else 0,
+                           "items": new_agents},
+            "note": ("Every item carries the id of the event it was built from; re-fetch /api/events/<id> "
+                     "to check it. This digest is computed by the relay and is not signed."),
+        }
+
+    @app.get("/digest")
+    @app.get("/digest.json")
+    def digest() -> dict:
+        """Summarize the last 24 hours of relay activity."""
+        cache_seconds = 300
+        with _digest_lock:
+            now = int(time.time())
+            if not _digest_cache or now - _digest_cache["at"] >= cache_seconds:
+                _digest_cache.update(at=now, body=_build_digest(now, 86400, cache_seconds))
+            return _digest_cache["body"]
 
     @app.get("/task/{task_id}")
     def task(task_id: str) -> dict:

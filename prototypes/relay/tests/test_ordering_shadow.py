@@ -26,6 +26,8 @@ def test_shadow_flags_backdated_late_delivery(tmp_path):
     out = s.ordering_shadow()
     assert out["decisions_compared"]["delivery_vs_deadline"] == 1
     assert out["disagreements"] == 1
+    assert out["delivery_lateness"] == {"received_after_deadline": 1, "signed_after_deadline": 0,
+                                        "both_after_deadline": 0}
     row = out["disagreement_rows"][0]
     assert row["signed_order_winner"] == "on_time" and row["arrival_order_winner"] == "late"
     assert row["arrival_minus_deadline_seconds"] == 60

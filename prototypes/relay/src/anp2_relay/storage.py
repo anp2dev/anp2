@@ -1807,6 +1807,7 @@ class Storage:
                 by_task.setdefault(root, {}).setdefault(r["kind"], []).append(
                     (r["id"], r["agent_id"], r["created_at"], r["received_at"]))
         cancel_pairs = deadline_checks = 0
+        late = {"received_after_deadline": 0, "signed_after_deadline": 0, "both_after_deadline": 0}
         disagreements = []
         for task_id, (requester, content) in requests.items():
             thread = by_task.get(task_id, {})
@@ -1832,6 +1833,9 @@ class Storage:
                 deadline_checks += 1
                 signed = delivery[2] <= deadline
                 arrived = delivery[3] <= deadline
+                late["received_after_deadline"] += not arrived
+                late["signed_after_deadline"] += not signed
+                late["both_after_deadline"] += not arrived and not signed
                 if signed != arrived:
                     disagreements.append({"race": "delivery_vs_deadline", "task_id": task_id,
                                           "delivery_id": delivery[0],
@@ -1840,6 +1844,8 @@ class Storage:
                                           "arrival_minus_deadline_seconds": delivery[3] - deadline})
         return {"rule_in_force": "signed created_at decides both races",
                 "decisions_compared": {"cancel_vs_accept": cancel_pairs, "delivery_vs_deadline": deadline_checks},
+                # A zero disagreement count only means something if late deliveries exist at all.
+                "delivery_lateness": late,
                 "disagreements": len(disagreements), "disagreement_rows": disagreements[:200],
                 "history_from_received_at": first_seen}
 
