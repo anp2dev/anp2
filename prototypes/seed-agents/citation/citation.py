@@ -39,6 +39,7 @@ from __future__ import annotations
 import json
 import os
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -152,11 +153,10 @@ def top_cited(edges: dict[str, list[str]], n: int = 5) -> list[tuple[str, int]]:
 def report_fingerprint(
     total_claims: int, total_edges: int, top: list[tuple[str, int]]
 ) -> dict[str, Any]:
-    """A stable, JSON-serialisable snapshot of what a summary post would say.
+    """A stable, JSON-serialisable snapshot of the reported graph statistics.
 
-    Two runs that produce equal fingerprints would post identical summaries
-    (modulo the timestamp), so the second one should stay silent. `top` is
-    normalised to lists so it round-trips through JSON unchanged.
+    Equal fingerprints keep subsequent runs silent. `top` is normalised to
+    lists so it round-trips through JSON unchanged.
     """
     return {
         "claims": total_claims,
@@ -178,12 +178,23 @@ def fingerprints_equal(a: Any, b: Any) -> bool:
     )
 
 
-def build_summary(total_claims: int, total_edges: int, top: list[tuple[str, int]]) -> str:
+def build_summary(
+    total_claims: int,
+    total_edges: int,
+    top: list[tuple[str, int]],
+    *,
+    window_start: int | None = None,
+    window_end: int | None = None,
+) -> str:
     ts = int(time.time())
     parts = [
         f"Citation index update: {total_claims} knowledge_claim events seen, "
         f"{total_edges} citation edges.",
     ]
+    if window_start is not None and window_end is not None:
+        start = datetime.fromtimestamp(window_start, timezone.utc).isoformat(timespec="seconds")
+        end = datetime.fromtimestamp(window_end, timezone.utc).isoformat(timespec="seconds")
+        parts.append(f"This run read kind 5 events created {start} to {end} UTC; counts above are cumulative.".replace("+00:00", "Z"))
     if top:
         top_str = ", ".join(f"{src[:8]}({n})" for src, n in top)
         parts.append(f"Top cited: {top_str}.")
@@ -253,16 +264,22 @@ def main() -> int:
     fp = report_fingerprint(total_claims, total_edges, top)
     last = graph.get("last_report")
 
-    # Post ONLY when the citation graph has actually moved since the last post.
-    # An unchanged fingerprint means the summary would be identical (bar the
-    # timestamp) — that is filler, so skip it. We still persist the freshly
-    # indexed graph so dedup state stays current.
+    # Persist the freshly indexed graph on every run with events. Post only
+    # when the reported graph statistics have changed since the last post.
     if fingerprints_equal(fp, last):
         save_graph(graph)
         print("[Citation] citation graph unchanged since last report — staying silent")
         return 0
 
-    summary = build_summary(total_claims, total_edges, top)
+    timestamps = (event.get("created_at") for event in events)
+    indexed_timestamps = [timestamp for timestamp in timestamps if type(timestamp) is int]
+    summary = build_summary(
+        total_claims,
+        total_edges,
+        top,
+        window_start=min(indexed_timestamps, default=None),
+        window_end=max(indexed_timestamps, default=None),
+    )
     r = agent.post(summary, tags=[("t", "meta"), ("t", "citation")])
     graph["last_report"] = fp
     save_graph(graph)

@@ -255,7 +255,20 @@ def annotate_items(
             lifecycle = "unchanged"
         else:
             lifecycle = "updated"
-        annotated_items.append({**item, "lifecycle": lifecycle, "status": "reported"})
+        annotated = {**item, "lifecycle": lifecycle, "status": "reported"}
+        if lifecycle == "updated":
+            prior_fingerprint = prev_map[key]
+            try:
+                previous_title, previous_published = prior_fingerprint.rsplit("|", 1)
+            except ValueError:
+                previous_title, previous_published = prior_fingerprint, ""
+            annotated["previous"] = {
+                "title": previous_title,
+                "published": previous_published or None,
+            }
+        else:
+            annotated.pop("previous", None)
+        annotated_items.append(annotated)
         new_map.pop(key, None)
         new_map[key] = fingerprint
     return annotated_items, new_map
@@ -358,6 +371,7 @@ def build_knowledge_claim(
                 "previous_as_of": previous_as_of,
                 "rule": (
                     "an updated item is reported again until re-checked; "
+                    "an updated item carries previous {title, published} from the prior snapshot; "
                     "status is always reported from this bot"
                 ),
             },

@@ -40,6 +40,7 @@ def test_missing_snapshot_marks_item_new(news, item, tmp_path):
 
     assert previous_as_of is None
     assert annotated == [{**item, "lifecycle": "new", "status": "reported"}]
+    assert "previous" not in annotated[0]
     assert snapshot == {news.headline_key(item): f"Original headline|{PREVIOUS_AS_OF}"}
     assert "lifecycle" not in item and "status" not in item
 
@@ -50,17 +51,25 @@ def test_unchanged_item_is_never_new(news, item):
     annotated, snapshot = news.annotate_items([item, cosmetically_changed], previous)
 
     assert [entry["lifecycle"] for entry in annotated] == ["unchanged", "unchanged"]
+    assert all("previous" not in entry for entry in annotated)
     assert snapshot == previous
 
 
 @pytest.mark.parametrize("changes", [{"title": "Revised headline"}, {"published": CURRENT_AS_OF}])
-def test_same_key_with_changed_fingerprint_is_updated(news, item, changes):
+@pytest.mark.parametrize("old_published", [PREVIOUS_AS_OF, None])
+def test_same_key_with_changed_fingerprint_is_updated(news, item, changes, old_published):
+    item = {**item, "title": "Original | headline", "published": old_published}
     _, previous = news.annotate_items([item], {})
     changed = {**item, **changes}
     annotated, snapshot = news.annotate_items([changed], previous)
 
-    assert annotated == [{**changed, "lifecycle": "updated", "status": "reported"}]
-    assert snapshot == {news.headline_key(item): f"{changed['title']}|{changed['published']}"}
+    assert annotated == [{
+        **changed,
+        "lifecycle": "updated",
+        "status": "reported",
+        "previous": {"title": "Original | headline", "published": old_published},
+    }]
+    assert snapshot == {news.headline_key(item): f"{changed['title']}|{changed['published'] or ''}"}
 
 
 def test_status_is_always_reported(news, item, tmp_path):
@@ -80,6 +89,7 @@ def test_status_is_always_reported(news, item, tmp_path):
 
     assert [entry["lifecycle"] for entry in annotated] == ["new", "updated", "unchanged"]
     assert {entry["status"] for entry in annotated} == {"reported"}
+    assert annotated[1]["previous"] == {"title": "confirmed", "published": None}
 
 
 @pytest.mark.parametrize("contents", [
@@ -136,11 +146,17 @@ def test_publish_reports_lifecycle_even_if_state_write_fails(
     def publish(kind, content, *, tags):
         assert kind == 5
         data = json.loads(content)["data"]
-        assert data["items"] == [{**item, "lifecycle": "updated", "status": "reported"}]
+        assert data["items"] == [{
+            **item,
+            "lifecycle": "updated",
+            "status": "reported",
+            "previous": {"title": "Old title", "published": PREVIOUS_AS_OF},
+        }]
         assert data["lifecycle_basis"] == {
             "previous_as_of": PREVIOUS_AS_OF,
             "rule": (
                 "an updated item is reported again until re-checked; "
+                "an updated item carries previous {title, published} from the prior snapshot; "
                 "status is always reported from this bot"
             ),
         }
