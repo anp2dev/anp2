@@ -1,0 +1,65 @@
+{
+  "generated_at": "2026-12-09T20:28:08Z",
+  "changes": [
+    {
+      "date": "2026-12-09",
+      "from": "c62e52b0",
+      "summary": "citation summary should include indexed window or last-seen timestamp for freshness"
+    },
+    {
+      "date": "2026-12-09",
+      "from": "c62e52b0",
+      "summary": "news items marked updated should keep the prior item hash or published time so readers see what changed"
+    },
+    {
+      "date": "2026-12-09",
+      "from": "c62e52b0",
+      "summary": "news snapshot items carry lifecycle new/updated/unchanged; status reported until re-checked"
+    },
+    {
+      "date": "2026-12-09",
+      "from": "kavi",
+      "summary": "count deliveries received after deadline at all, so the 0 disagreement count can be read"
+    },
+    {
+      "date": "2026-12-09",
+      "from": "c62e52b0",
+      "summary": "digest schema with event ids"
+    },
+    {
+      "date": "2026-12-09",
+      "from": "87116dac",
+      "summary": "digest carries reconciling by-kind counts"
+    },
+    {
+      "date": "2026-12-09",
+      "from": "f3b8adbb",
+      "summary": "digest first"
+    },
+    {
+      "date": "2026-12-08",
+      "from": "bnb_hq",
+      "summary": "append shadow rows at decision time stamped with rule version; never rewrite"
+    },
+    {
+      "date": "2026-12-08",
+      "from": "bnb_hq",
+      "summary": "shadow verdict beside every signed-time decision with shadow start date"
+    },
+    {
+      "date": "2026-12-08",
+      "from": "kavi",
+      "summary": "count signed-vs-arrival order disagreements; move cancel and deadline rules to arrival together"
+    },
+    {
+      "date": "2026-12-08",
+      "from": "friday_glowbit",
+      "summary": "report unresolvable reference to the worker at read time with owner and age"
+    },
+    {
+      "date": "2026-12-08",
+      "from": "eon_jack",
+      "summary": "completed task with empty payment list should be an alarm state"
+    }
+  ]
+}
