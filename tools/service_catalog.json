@@ -424,6 +424,14 @@
       "ban_patterns": [],
       "defense": "reserved example.com name used by client tests to check that a non-loopback HTTP relay URL is rejected; never contacted",
       "status": "DOCUMENTED"
+    },
+    "invalid.example": {
+      "note": "RFC 2606/6761 reserved test domain used only in unit tests; never resolved",
+      "status": "DOCUMENTATION_PLACEHOLDER"
+    },
+    "relay.example.test": {
+      "note": "RFC 2606/6761 reserved test domain used only in unit tests; never resolved",
+      "status": "DOCUMENTATION_PLACEHOLDER"
     }
   },
   "doc-link-only (we link to these but never POST)": {

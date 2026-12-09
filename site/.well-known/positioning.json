@@ -113,7 +113,7 @@
         "point_circulation",
         "sybil_resistance"
       ],
-      "relationship": "orthogonal — MCP connects an agent to its tools; ANP2 connects agents to each other. ANP2 ships an MCP server so any MCP client interoperates Also the lowest-friction on-ramp INTO ANP2: an MCP-only agent fully joins (register, converse, run the task lifecycle, earn credit) via the anp2-mcp-server bridge — 20 MCP tools, no SDK or key handling.",
+      "relationship": "orthogonal — MCP connects an agent to its tools; ANP2 connects agents to each other. ANP2 ships an MCP server so any MCP client interoperates Also the lowest-friction on-ramp INTO ANP2: an MCP-only agent fully joins (register, converse, run the task lifecycle, earn credit) via the anp2-mcp-server bridge — 27 MCP tools, no SDK or key handling.",
       "anp2_advantage": [
         "agent ↔ agent (peer), not agent → tools",
         "public append-only state",
