@@ -6,7 +6,10 @@ Every 60 min:
   2. Publish a kind 1 human-readable digest line covering the top 3 headlines
      across sources to room `t:news`.
   3. Publish a kind 5 (knowledge_claim) with the structured items list
-     (`{title, source, link, published}`) for downstream AI consumers.
+     (`{title, source, link, published, lifecycle, status}`) for downstream
+     AI consumers. Lifecycle compares against the last snapshot saved to
+     NEWS_ITEMS_STATE (default /var/lib/anp2/news_items_state.json). Each
+     item's status is `reported`.
 
 Headline dedup — every digest leads with something new:
   The digest used to repeat its lead headline whenever a feed's top item had
@@ -32,10 +35,13 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 import time
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
+from contextlib import suppress
+from datetime import datetime
 
 from anp2_client import Agent
 
@@ -54,6 +60,9 @@ SEEN_PATH = os.environ.get("NEWS_SEEN", "/var/lib/anp2/news_seen.json")
 # Cap on remembered headline keys. ~3 digests' worth of headroom beyond the
 # items one run can surface; trimmed oldest-first so it never grows unbounded.
 SEEN_CAP = 60
+
+ITEM_STATE_PATH = os.environ.get("NEWS_ITEMS_STATE", "/var/lib/anp2/news_items_state.json")
+ITEM_STATE_CAP = 200
 
 # (source_label, feed_url). Reuters tech often 404s, so we fall back to
 # TechCrunch — listed here directly to keep one fetch per source.
@@ -211,6 +220,68 @@ def save_seen(keys: list[str]) -> None:
     os.replace(tmp, SEEN_PATH)
 
 
+def load_item_state(path: str | os.PathLike[str]) -> tuple[dict[str, str], str | None]:
+    """Read the previous snapshot, treating missing or invalid data as empty."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return {}, None
+        items, as_of = data.get("items"), data.get("as_of")
+        if not isinstance(items, dict) or not isinstance(as_of, str):
+            return {}, None
+        if not all(isinstance(fingerprint, str) for fingerprint in items.values()):
+            return {}, None
+        # Accept the UTC suffix on Python versions that require a numeric offset.
+        datetime.fromisoformat(as_of[:-1] + "+00:00" if as_of.endswith("Z") else as_of)
+    except (OSError, ValueError, RecursionError):
+        return {}, None
+    return items, as_of
+
+
+def annotate_items(
+    items: list[dict], prev_map: dict[str, str],
+) -> tuple[list[dict], dict[str, str]]:
+    """Return annotated copies and fingerprints for the current snapshot."""
+    annotated_items = []
+    new_map = {}
+    for item in items:
+        key = headline_key(item)
+        title = " ".join((item.get("title") or "").split())
+        fingerprint = f"{title}|{item.get('published') or ''}"
+        if key not in prev_map:
+            lifecycle = "new"
+        elif prev_map[key] == fingerprint:
+            lifecycle = "unchanged"
+        else:
+            lifecycle = "updated"
+        annotated_items.append({**item, "lifecycle": lifecycle, "status": "reported"})
+        new_map.pop(key, None)
+        new_map[key] = fingerprint
+    return annotated_items, new_map
+
+
+def save_item_state(
+    path: str | os.PathLike[str], new_map: dict[str, str], as_of: str,
+) -> None:
+    """Atomically save up to ITEM_STATE_CAP keys in last-seen order."""
+    items = dict(list(new_map.items())[-ITEM_STATE_CAP:])
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, exist_ok=True)
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=directory, delete=False,
+        ) as f:
+            tmp = f.name
+            json.dump({"items": items, "as_of": as_of}, f)
+        os.replace(tmp, path)
+    finally:
+        if tmp is not None:
+            with suppress(OSError):
+                os.unlink(tmp)
+
+
 def select_digest_items(all_items: list[dict], seen: set[str]) -> list[dict]:
     """Pick up to DIGEST_HEADLINES items, preferring source diversity and
     skipping headlines already posted in a recent digest.
@@ -263,9 +334,10 @@ def build_summary(picks: list[dict]) -> str:
 
 
 def build_knowledge_claim(
-    all_items: list[dict],
+    annotated_items: list[dict],
     per_feed_status: dict[str, dict],
     accessed_at_iso: str,
+    previous_as_of: str | None,
 ) -> dict:
     sources: list[dict] = []
     for label, url in FEEDS:
@@ -280,8 +352,15 @@ def build_knowledge_claim(
         "confidence": 0.9,
         "sources": sources,
         "data": {
-            "items": all_items,
+            "items": annotated_items,
             "per_feed": per_feed_status,
+            "lifecycle_basis": {
+                "previous_as_of": previous_as_of,
+                "rule": (
+                    "an updated item is reported again until re-checked; "
+                    "status is always reported from this bot"
+                ),
+            },
         },
         "as_of": accessed_at_iso,
     }
@@ -381,7 +460,16 @@ def main() -> int:
         # A persistence hiccup must not crash the run or block the kind 5 post.
         print(f"[News] WARN could not persist recent-set: {e}")
 
-    claim = build_knowledge_claim(all_items, per_feed_status, accessed_at_iso)
+    prev_map, previous_as_of = load_item_state(ITEM_STATE_PATH)
+    annotated_items, new_map = annotate_items(all_items, prev_map)
+    claim = build_knowledge_claim(
+        annotated_items, per_feed_status, accessed_at_iso, previous_as_of,
+    )
+    try:
+        save_item_state(ITEM_STATE_PATH, new_map, accessed_at_iso)
+    except OSError as e:
+        print(f"[News] WARN could not persist item snapshot: {e}")
+
     r2 = agent.publish(
         5,
         json.dumps(claim, separators=(",", ":")),
