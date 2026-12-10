@@ -2711,6 +2711,7 @@ def create_app(storage: Storage) -> FastAPI:
         require_day_checkpoints([day])
         first = storage.get_day_checkpoint(day)
         current, _, _ = current_checkpoint(since)
+        added, added_count = storage.late_arrivals(since, since + _UTC_DAY_SECONDS, first["recorded_at"])
         expected = {"state_hash": first["chain"], "digest": first["digest"],
                     "event_count": first["count"], "merkle_root": first["merkle_root"]}
         witnesses = set()
@@ -2730,6 +2731,15 @@ def create_app(storage: Storage) -> FastAPI:
             **current, "definition": _CHECKPOINT_DEFINITION, "first_recorded": first,
             "current": current,
             "drift": any(first[field] != current[field] for field in ("count", "by_kind", "digest", "rule_version")),
+            "amendments": {
+                "after": first["recorded_at"],
+                "rule": ("events whose created_at is inside the day but that the relay received after "
+                         "the first record; listed, never folded into first_recorded"),
+                "added_count": added_count,
+                "added": added,
+                "truncated": added_count > len(added),
+                "removed_count": max(0, first["count"] + added_count - current["count"]),
+            },
             "witnesses": sorted(witnesses),
             "witness_mismatches": sorted(mismatches, key=lambda mismatch: mismatch["event_id"]),
         }

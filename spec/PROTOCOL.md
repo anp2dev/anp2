@@ -2284,6 +2284,10 @@ in `definition`. The `Definition` HTTP header carries it as a JSON string.
   `current`. The rule version is the first 12 hex digits of the SHA-256 of the
   source of the checkpoint-building function. `drift` is true when any of those
   four fields differs from the first record.
+  The read-only `amendments` field tracks visible events created in the day and
+  received strictly after `first_recorded.recorded_at`. `added_count` counts all
+  matches, `added` lists up to 500 in checkpoint order, and `truncated` signals more.
+  `removed_count` is the first count plus `added_count` minus the current count, floored at zero.
 - `GET /day-checkpoints?days=N` returns the first records for the last `N` finished
   days, newest first, in the `checkpoints` array. It records any missing days
   in that range. `N` ranges from 1 to 90 and defaults to 14.

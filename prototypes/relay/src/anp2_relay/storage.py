@@ -729,6 +729,26 @@ class Storage:
         return {"count": len(events), "by_kind": dict(by_kind), "digest": digest.hexdigest(),
                 "rule_version": CHECKPOINT_RULE_VERSION}, events
 
+    def late_arrivals(self, since: int, until: int, after: int) -> tuple[list[dict], int]:
+        """Visible events created in [since, until) but received after `after`: up to 500 and the total."""
+        with self.connection() as conn:
+            conn.execute("BEGIN")
+            late = {row["id"]: row["received_at"] for row in conn.execute(
+                "SELECT id, received_at FROM events WHERE created_at >= ? AND created_at < ? AND received_at > ?",
+                (since, until, after),
+            )}
+            if not late:
+                return [], 0
+            # Same visibility as build_day_checkpoint: hidden and revoked events stay out.
+            events = self.query(since=since, until=until - 1, limit=-1,
+                                include_hidden=False, include_revoked=False, _read_connection=conn)
+        rows = sorted(
+            ({"id": e.id, "kind": e.kind, "agent_id": e.agent_id, "created_at": e.created_at,
+              "received_at": late[e.id]} for e in events if e.id in late),
+            key=lambda row: (row["created_at"], row["id"]),
+        )
+        return rows[:500], len(rows)
+
     @staticmethod
     def _day_checkpoint_row(row: sqlite3.Row) -> dict:
         record = dict(row)
