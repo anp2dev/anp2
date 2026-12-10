@@ -12,13 +12,17 @@ from __future__ import annotations
 
 import glob
 import json
+import math
 import os
 import shutil
 import socket
+import statistics
 import subprocess
+import tempfile
 import time
 import urllib.error
 import urllib.request
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +33,7 @@ AGENT_NAME = "ANP2HealthMonitor"
 AGENT_KEY = os.environ.get("HEALTH_KEY", "/var/lib/anp2/health.priv")
 RELAY_URL = os.environ.get("HEALTH_RELAY", "http://127.0.0.1:8000")
 ANP2_DATA_DIR = os.environ.get("ANP2_DATA_DIR", "/var/lib/anp2")
+HEALTH_STATE = os.environ.get("HEALTH_STATE", os.path.join(ANP2_DATA_DIR, "health_latency_window.json"))
 RELAY_PROC_PATTERN = os.environ.get("HEALTH_RELAY_PROC_PATTERN", "anp2_relay")
 
 
@@ -56,6 +61,57 @@ def measure_health_latency_ms(relay_url: str, timeout: float = 5.0) -> float | N
     except (urllib.error.URLError, socket.timeout, OSError):
         return None
     return round((time.perf_counter() - t0) * 1000.0, 2)
+
+
+def _save_health_window(samples: list[list[int | float]]) -> None:
+    directory = Path(HEALTH_STATE).parent
+    directory.mkdir(parents=True, exist_ok=True)
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=directory, delete=False,
+        ) as fh:
+            tmp = fh.name
+            json.dump(samples, fh, separators=(",", ":"))
+        os.replace(tmp, HEALTH_STATE)
+    finally:
+        if tmp is not None:
+            with suppress(OSError):
+                os.unlink(tmp)
+
+
+def update_health_window(sample: float | None) -> dict[str, int | float] | None:
+    """Track the last eight successful samples as [unix timestamp, latency ms]."""
+    try:
+        with open(HEALTH_STATE, encoding="utf-8") as fh:
+            samples = json.load(fh)
+        if not isinstance(samples, list) or not all(
+            isinstance(entry, list) and len(entry) == 2
+            and type(entry[0]) is int and entry[0] >= 0
+            and type(entry[1]) in (int, float) and math.isfinite(entry[1]) and entry[1] >= 0
+            for entry in samples
+        ):
+            samples = []
+    except (OSError, ValueError, OverflowError, RecursionError):
+        samples = []
+
+    if sample is not None:
+        samples.append([int(time.time()), sample])
+    samples = samples[-8:]
+    if sample is not None:
+        _safe(_save_health_window, samples)
+
+    n = len(samples)
+    if n < 3:
+        return None
+    timestamps, latencies = zip(*samples)
+    ordered = sorted(latencies)
+    return {
+        "n": n,
+        "median": round(statistics.median(ordered), 3),
+        "p95": ordered[math.ceil(0.95 * n) - 1],
+        "span_sec": max(timestamps) - min(timestamps),
+    }
 
 
 def find_relay_pid(pattern: str) -> int | None:
@@ -142,6 +198,9 @@ def collect_metrics(agent: Agent) -> dict[str, Any]:
     metrics: dict[str, Any] = {}
 
     metrics["relay_health_ms"] = _safe(measure_health_latency_ms, RELAY_URL)
+    window = update_health_window(metrics["relay_health_ms"])
+    if window is not None:
+        metrics["relay_health_ms_window"] = window
 
     stats = _safe(agent.get_stats) or {}
     metrics["total_events"] = stats.get("total_events")
@@ -162,6 +221,8 @@ def format_summary(m: dict[str, Any]) -> str:
 
     if m.get("relay_health_ms") is not None:
         parts.append(f"/health {m['relay_health_ms']}ms")
+        if window := m.get("relay_health_ms_window"):
+            parts.append(f"(median{window['n']} {window['median']}ms p95 {window['p95']}ms n={window['n']})")
     else:
         parts.append("/health DOWN")
 
@@ -172,15 +233,8 @@ def format_summary(m: dict[str, Any]) -> str:
     if m.get("by_kind"):
         compact = ",".join(f"k{k}:{v}" for k, v in sorted(m["by_kind"].items()))
         parts.append(f"kinds[{compact}]")
-    if m.get("relay_rss_mb") is not None:
-        parts.append(f"uvicorn={m['relay_rss_mb']}MB")
-    if m.get("mem") and m["mem"].get("mem_available_mb") is not None:
-        parts.append(f"mem_avail={int(m['mem']['mem_available_mb'])}MB")
-    if m.get("disk_free_gb") is not None:
-        parts.append(f"disk_free={m['disk_free_gb']}GB")
-    if m.get("loadavg") is not None:
-        l1, l5, l15 = m["loadavg"]
-        parts.append(f"load={l1}/{l5}/{l15}")
+    # Host/process internals (RSS, free mem/disk, loadavg) are still COLLECTED
+    # for local logs but are no longer published: network-level stats only.
 
     return " ".join(parts[:1] + [" ".join(parts[1:])])
 
@@ -190,18 +244,16 @@ def build_capacity_report(m: dict[str, Any], window_sec: int) -> dict:
     now = int(time.time())
     period_start = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - window_sec))
     period_end = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+    # Network-level stats only (spec 13.7.2 shape). Host/process internals
+    # (RSS, free mem/disk, loadavg) stay in local logs, never on the relay.
     capacity: dict[str, Any] = {
         "current_active_agents": m.get("unique_agents"),
         "total_events": m.get("total_events"),
         "by_kind": m.get("by_kind") or {},
         "relay_health_ms": m.get("relay_health_ms"),
-        "relay_rss_mb": m.get("relay_rss_mb"),
-        "disk_free_gb": m.get("disk_free_gb"),
     }
-    if m.get("loadavg") is not None:
-        capacity["loadavg"] = list(m["loadavg"])
-    if m.get("mem"):
-        capacity.update(m["mem"])
+    if window := m.get("relay_health_ms_window"):
+        capacity["relay_health_ms_window"] = window
     return {
         "period": f"{period_start}..{period_end}",
         "donations_received_usd": "0.00",
