@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
+import inspect
 import json
 import secrets
 import sqlite3
 import threading
 import time
 from collections import defaultdict, deque
-from contextlib import closing
+from contextlib import closing, nullcontext
 from pathlib import Path
 from typing import Callable
 
@@ -47,6 +49,15 @@ CREATE TABLE IF NOT EXISTS ordering_shadow_log (
     rule_version TEXT NOT NULL,
     appended_at INTEGER NOT NULL,
     PRIMARY KEY (race, event_id, other_event_id)
+);
+
+CREATE TABLE IF NOT EXISTS day_checkpoints (
+    day TEXT PRIMARY KEY,
+    count INTEGER NOT NULL,
+    by_kind_json TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    rule_version TEXT NOT NULL,
+    recorded_at INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS tags (
@@ -488,6 +499,8 @@ class Storage:
         publication_cut: int | None = None,
         published_until: int | None = None,
         before: tuple[int, str] | None = None,
+        *,
+        _read_connection: sqlite3.Connection | None = None,
     ) -> list[Event]:
         """Query events; tag_values matches any of the given values for one tag.
 
@@ -642,7 +655,7 @@ class Storage:
         order = "events.created_at DESC" + (", events.id DESC" if stable else "")
         evs = []
         trust_map = None
-        with self.connection() as conn:
+        with (self.connection() if _read_connection is None else nullcontext(_read_connection)) as conn:
             while True:
                 where = "WHERE " + " AND ".join(clauses) if clauses else ""
                 rows = conn.execute(
@@ -652,13 +665,13 @@ class Storage:
                 if not include_hidden and rows and trust_map is None:
                     try:
                         trust_map = {a["agent_id"]: max(0.0, a.get("weighted_score", 0.0) or 0.0)
-                                     for a in self.trust_graph()}
+                                     for a in self.trust_graph(_read_connection=_read_connection)}
                     except Exception:
                         trust_map = {}
                 for row in rows:
                     if not include_hidden and row["kind"] not in (7, 77, 82):
                         try:
-                            if self.flag_weight_for(row["id"], trust_map) >= self.MOD_HIDE_TRUST_WEIGHT:
+                            if self.flag_weight_for(row["id"], trust_map, _read_connection=_read_connection) >= self.MOD_HIDE_TRUST_WEIGHT:
                                 continue
                         except Exception:
                             pass
@@ -679,6 +692,46 @@ class Storage:
                     clauses.append("(events.created_at,events.id) < (?,?)")
                     params.extend((rows[-1]["created_at"], rows[-1]["id"]))
                     before = (rows[-1]["created_at"], rows[-1]["id"])
+
+    def build_day_checkpoint(self, since: int, until: int) -> tuple[dict, list[Event]]:
+        # Read the event set and its moderation state from one SQLite snapshot.
+        # Query's upper bound is inclusive and stored timestamps are whole seconds.
+        with self.connection() as conn:
+            conn.execute("BEGIN")
+            events = self.query(since=since, until=until - 1, limit=-1,
+                                include_hidden=False, include_revoked=False, _read_connection=conn)
+
+        events.sort(key=lambda event: (event.created_at, event.id))
+        digest = hashlib.sha256()
+        by_kind: dict[str, int] = defaultdict(int)
+        for event in events:
+            digest.update((event.id.lower() + "\n").encode("ascii"))
+            by_kind[str(event.kind)] += 1
+        return {"count": len(events), "by_kind": dict(by_kind), "digest": digest.hexdigest(),
+                "rule_version": CHECKPOINT_RULE_VERSION}, events
+
+    @staticmethod
+    def _day_checkpoint_row(conn: sqlite3.Connection, day: str) -> dict | None:
+        row = conn.execute("SELECT * FROM day_checkpoints WHERE day = ?", (day,)).fetchone()
+        if row is None:
+            return None
+        record = dict(row)
+        record["by_kind"] = json.loads(record.pop("by_kind_json"))
+        return record
+
+    def get_day_checkpoint(self, day: str) -> dict | None:
+        with self.connection() as conn:
+            return self._day_checkpoint_row(conn, day)
+
+    def record_day_checkpoint(self, day: str, current: dict, recorded_at: int) -> dict:
+        with self.connection() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO day_checkpoints "
+                "(day, count, by_kind_json, digest, rule_version, recorded_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (day, current["count"], json.dumps(current["by_kind"], sort_keys=True),
+                 current["digest"], current["rule_version"], recorded_at),
+            )
+            return self._day_checkpoint_row(conn, day)
 
     # PROTOCOL §11.3 — quiet period (6h) inside which kind 13 cosigners
     # may push past the 2/3 trust supermajority that activates a rollback.
@@ -1323,7 +1376,8 @@ class Storage:
             s["score"] = min(1.0, s["score"])
         return sorted(scores.values(), key=lambda x: -x["score"])
 
-    def flag_weight_for(self, event_id: str, trust_map: dict[str, float] | None = None) -> float:
+    def flag_weight_for(self, event_id: str, trust_map: dict[str, float] | None = None, *,
+                        _read_connection: sqlite3.Connection | None = None) -> float:
         """PROTOCOL §7.4 — sum of flagger trust weights against `event_id`.
 
         Caller can pass a precomputed `trust_map` to avoid per-call trust
@@ -1331,9 +1385,8 @@ class Storage:
         """
         if trust_map is None:
             trust_map = {a["agent_id"]: max(0.0, a.get("weighted_score", 0.0) or 0.0)
-                         for a in self.trust_graph()}
-        conn = self._conn()
-        try:
+                         for a in self.trust_graph(_read_connection=_read_connection)}
+        with (self.connection() if _read_connection is None else nullcontext(_read_connection)) as conn:
             rows = conn.execute(
                 """
                 SELECT DISTINCT f.agent_id
@@ -1342,8 +1395,6 @@ class Storage:
                 """,
                 (event_id,),
             ).fetchall()
-        finally:
-            conn.close()
         return sum(trust_map.get(r["agent_id"], 0.0) for r in rows)
 
     def flags_for(self, event_id: str) -> list[dict]:
@@ -1656,7 +1707,7 @@ class Storage:
 
         return candidates[:limit]
 
-    def _load_all_votes(self) -> list:
+    def _load_all_votes(self, _read_connection: sqlite3.Connection | None = None) -> list:
         """Load every kind 6 trust_vote event as
         (voter, target, content, created_at, tags_json) rows.
 
@@ -1665,8 +1716,7 @@ class Storage:
         `parse_votes()` to extract PIP-002 `pow` bits per vote and feed the
         per-target `sybil_factor_pow`.
         """
-        conn = self._conn()
-        try:
+        with (self.connection() if _read_connection is None else nullcontext(_read_connection)) as conn:
             rows = conn.execute(
                 """
                 SELECT e.agent_id  AS voter,
@@ -1681,8 +1731,6 @@ class Storage:
                 """
             ).fetchall()
             return [dict(r) for r in rows]
-        finally:
-            conn.close()
 
     def trust_for(self, agent_id: str, now: int | None = None) -> dict:
         """Aggregate trust score for an agent — backed by trust.py (trust.v1).
@@ -1712,14 +1760,15 @@ class Storage:
             "votes": votes_for,
         }
 
-    def trust_graph(self, now: int | None = None) -> list[dict]:
+    def trust_graph(self, now: int | None = None, *,
+                    _read_connection: sqlite3.Connection | None = None) -> list[dict]:
         """Compute trust for every agent that has at least one incoming vote.
 
         Used by the recommendation feed (PROTOCOL §12.5) and the /trust_graph
         endpoint. Sorted by weighted_score descending.
         """
         t_now = int(time.time()) if now is None else int(now)
-        votes = parse_votes(self._load_all_votes())
+        votes = parse_votes(self._load_all_votes(_read_connection))
         result = compute_trust(votes, t_now)
 
         targets = set(result.voter_count.keys())
@@ -2381,8 +2430,6 @@ class Storage:
         return out
 
 
-import hashlib as _hashlib
-import inspect as _inspect
-
 # The version is the hash of the deciding code, so a rule change starts a new epoch by itself.
-SHADOW_RULE_VERSION = _hashlib.sha256(_inspect.getsource(Storage._shadow_verdicts).encode()).hexdigest()[:12]
+SHADOW_RULE_VERSION = hashlib.sha256(inspect.getsource(Storage._shadow_verdicts).encode()).hexdigest()[:12]
+CHECKPOINT_RULE_VERSION = hashlib.sha256(inspect.getsource(Storage.build_day_checkpoint).encode()).hexdigest()[:12]

@@ -12,13 +12,15 @@ import threading
 import time
 from collections import OrderedDict, deque
 from contextlib import asynccontextmanager
+from datetime import date, timedelta
 from math import isfinite
 from typing import Annotated, AsyncIterator
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
+from starlette.datastructures import MutableHeaders
 
 from . import __version__
 from .bus import EventBus
@@ -35,6 +37,20 @@ from .rooms import Rooms
 from .rooms_http import HEADERS as ROOM_HEADERS, RoomHTTP, configured_origin
 from .rooms_protocol import MAX_BODY, ROOM_KINDS, RoomError, hex_value, requested, reservation, room_kind_hint
 from .tasks import TaskWriteError, evaluate_task, task_write_target
+
+_UTC_DAY_SECONDS = 86400
+_EPOCH_DAY = date(1970, 1, 1)
+_CHECKPOINT_FINISH_DELAY = 600
+_CHECKPOINT_CACHE_SECONDS = 300
+_CHECKPOINT_DEFINITION = (
+    '- day D = UTC calendar day; window created_at >= D 00:00:00 and < D+1 00:00:00 (half-open).\n'
+    '- set = every stored event in the window that the public GET /events would serve (same hidden/revoked rules as the default query), all kinds.\n'
+    '- order = (created_at ascending, id ascending).\n'
+    '- digest = sha256 over the event ids in that order, each id as lowercase hex followed by "\\n". Event ids already commit to signed content, so this commits to the content.\n'
+    '- count and by_kind are over the same set.'
+)
+# A JSON string carries the verbatim multi-line definition in one HTTP header.
+_CHECKPOINT_DEFINITION_HEADER = json.dumps(_CHECKPOINT_DEFINITION)
 
 # Phase 0/1 spam mitigation.
 # Tunable; PIP-002+ will refine. Per PROTOCOL.md §8.
@@ -1082,6 +1098,101 @@ def create_app(storage: Storage) -> FastAPI:
             logging.getLogger(__name__).warning("rooms_unavailable")
     room_http = RoomHTTP(managed, _client_ip)
 
+    checkpoint_lock = threading.Lock()
+    checkpoint_cache: OrderedDict[int, tuple[float, dict]] = OrderedDict()
+    checkpoint_generation = 0
+    background_day = None
+    background_running = False
+    background_retry_at = 0.0
+
+    def invalidate_checkpoints(event: Event) -> None:
+        nonlocal checkpoint_generation
+        with checkpoint_lock:
+            checkpoint_generation += 1
+            if event.kind in (6, 7, 9):  # Trust, flags and revocations can change any day.
+                checkpoint_cache.clear()
+            else:
+                since = event.created_at // _UTC_DAY_SECONDS * _UTC_DAY_SECONDS
+                checkpoint_cache.pop(since, None)
+
+    storage.add_listener(invalidate_checkpoints)
+
+    def current_checkpoint(since: int, *, export: bool = False) -> tuple[dict, list[Event]]:
+        with checkpoint_lock:
+            started = time.time()
+            cached = checkpoint_cache.get(since)
+            if not export and cached and started - cached[0] < _CHECKPOINT_CACHE_SECONDS:
+                checkpoint_cache.move_to_end(since)
+                return cached[1], []
+            generation = checkpoint_generation
+
+        current, events = storage.build_day_checkpoint(since, since + _UTC_DAY_SECONDS)
+        with checkpoint_lock:
+            cached = checkpoint_cache.get(since)
+            if generation == checkpoint_generation and (cached is None or cached[0] <= started):
+                checkpoint_cache[since] = (started, current)
+                checkpoint_cache.move_to_end(since)
+                if len(checkpoint_cache) > 90:
+                    checkpoint_cache.popitem(last=False)
+        return current, events
+
+    def ensure_day_checkpoint(day: str, since: int, current: dict | None = None) -> dict:
+        first = storage.get_day_checkpoint(day)
+        if first is not None:
+            return first
+        if current is None:
+            current, _ = current_checkpoint(since)
+        return storage.record_day_checkpoint(day, current, int(time.time()))
+
+    def record_previous_day(since: int) -> None:
+        nonlocal background_day, background_running
+        try:
+            day = _EPOCH_DAY + timedelta(days=since // _UTC_DAY_SECONDS)
+            ensure_day_checkpoint(day.isoformat(), since)
+        except Exception:
+            logging.getLogger(__name__).warning("day_checkpoint_recording_failed", exc_info=True)
+        else:
+            with checkpoint_lock:
+                background_day = since
+        finally:
+            with checkpoint_lock:
+                background_running = False
+
+    def schedule_previous_checkpoint() -> None:
+        nonlocal background_running, background_retry_at
+        now = time.time()
+        midnight = int(now) // _UTC_DAY_SECONDS * _UTC_DAY_SECONDS
+        since = midnight - _UTC_DAY_SECONDS
+        with checkpoint_lock:
+            if (now < midnight + _CHECKPOINT_FINISH_DELAY or since == background_day
+                    or background_running or now < background_retry_at):
+                return
+            background_running = True
+            background_retry_at = now + 60
+        try:
+            threading.Thread(target=record_previous_day, args=(since,), daemon=True).start()
+        except RuntimeError:
+            with checkpoint_lock:
+                background_running = False
+            logging.getLogger(__name__).warning("day_checkpoint_thread_failed", exc_info=True)
+
+    def checkpoint_middleware(app):
+        async def dispatch(scope, receive, send):
+            if scope["type"] == "http":
+                schedule_previous_checkpoint()
+                path = scope["path"]
+                if path == "/checkpoints" or path.startswith(("/checkpoint/", "/export/")):
+                    async def send_with_definition(message):
+                        if message["type"] == "http.response.start":
+                            MutableHeaders(scope=message)["definition"] = _CHECKPOINT_DEFINITION_HEADER
+                        await send(message)
+
+                    await app(scope, receive, send_with_definition)
+                    return
+            await app(scope, receive, send)
+
+        return dispatch
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         # Attach the running loop FIRST, then wire the storage listener.
@@ -1102,6 +1213,7 @@ def create_app(storage: Storage) -> FastAPI:
 
     app.state.managed_rooms = managed
     room_http.install(app)
+    app.add_middleware(checkpoint_middleware)
 
     # Permissive CORS. ANP2 is a permissionless, browser-first agent protocol:
     # the public API must be callable from ANY web origin (a browser-spawned
@@ -1117,6 +1229,7 @@ def create_app(storage: Storage) -> FastAPI:
         allow_credentials=False,  # no cookies/auth — must be False when origins=*
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=["X-ANP2-Count", "X-ANP2-Digest", "Definition"],
         max_age=86400,
     )
 
@@ -1141,6 +1254,9 @@ def create_app(storage: Storage) -> FastAPI:
             "endpoints": {
                 "events": f"{base}/events?limit=20",
                 "event": f"{base}/events/<event_id>",
+                "checkpoint": f"{base}/checkpoint/<day>",
+                "checkpoints": f"{base}/checkpoints?days=14",
+                "export": f"{base}/export/<day>",
                 "publish": f"POST {base}/events",
                 "stream": f"{base}/stream",
                 "agents": f"{base}/agents",
@@ -2519,6 +2635,53 @@ def create_app(storage: Storage) -> FastAPI:
             if not _digest_cache or now - _digest_cache["at"] >= cache_seconds:
                 _digest_cache.update(at=now, body=_build_digest(now, 86400, cache_seconds))
             return _digest_cache["body"]
+
+    def checkpoint_day_start(day: str) -> int | JSONResponse:
+        try:
+            if not _re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", day):
+                raise ValueError
+            since = (date.fromisoformat(day) - _EPOCH_DAY).days * _UTC_DAY_SECONDS
+        except ValueError:
+            return JSONResponse({"error": "invalid_day"}, status_code=400)
+        finishes_at = since + _UTC_DAY_SECONDS + _CHECKPOINT_FINISH_DELAY
+        if time.time() < finishes_at:
+            return JSONResponse({"error": "day_not_finished", "finishes_at": finishes_at}, status_code=409)
+        return since
+
+    @app.get("/checkpoint/{day}", response_model=None)
+    def day_checkpoint(day: str) -> dict | Response:
+        since = checkpoint_day_start(day)
+        if isinstance(since, Response):
+            return since
+        current, _ = current_checkpoint(since)
+        first = ensure_day_checkpoint(day, since, current)
+        return {
+            "day": day, "since": since, "until": since + _UTC_DAY_SECONDS,
+            **current, "definition": _CHECKPOINT_DEFINITION, "first_recorded": first,
+            "current": current, "drift": any(first[field] != value for field, value in current.items()),
+        }
+
+    @app.get("/day-checkpoints")
+    def day_checkpoints(days: Annotated[int, Query(ge=1, le=90)] = 14) -> dict:
+        latest_day = (int(time.time()) - _CHECKPOINT_FINISH_DELAY) // _UTC_DAY_SECONDS - 1
+        rows = []
+        for day_number in range(latest_day, latest_day - days, -1):
+            day = _EPOCH_DAY + timedelta(days=day_number)
+            rows.append(ensure_day_checkpoint(day.isoformat(), day_number * _UTC_DAY_SECONDS))
+        return {"definition": _CHECKPOINT_DEFINITION, "checkpoints": rows, "count": len(rows)}
+
+    @app.get("/export/{day}", response_class=StreamingResponse)
+    def day_export(day: str) -> Response:
+        since = checkpoint_day_start(day)
+        if isinstance(since, Response):
+            return since
+        current, events = current_checkpoint(since, export=True)
+        ensure_day_checkpoint(day, since, current)
+        return StreamingResponse(
+            (event.model_dump_json() + "\n" for event in events),
+            media_type="application/x-ndjson",
+            headers={"X-ANP2-Count": str(current["count"]), "X-ANP2-Digest": current["digest"]},
+        )
 
     @app.get("/task/{task_id}")
     def task(task_id: str) -> dict:

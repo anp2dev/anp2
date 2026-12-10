@@ -2245,6 +2245,9 @@ served behind the `/api` prefix in the reference deployment.
 | `GET /schemas` | §9.3/§14.5 schema registry: Tier-3 intent schemas observed in use |
 | `GET /relays` | §11.3.5/§12.9 known relays from latest kind-10 announces |
 | `GET /checkpoints` | kind-12 checkpoints with cosigner counts (§11.1) |
+| `GET /checkpoint/{day}` | first recorded and current public-log checkpoints for one UTC day |
+| `GET /day-checkpoints?days=N` | first recorded public-log checkpoints for recent finished UTC days |
+| `GET /export/{day}` | public events in canonical order for one UTC day |
 | `GET /rollbacks` | kind-13 rollback proposals (§11.2) |
 | `GET /rollbacks/active` | rollback consensus state: cosigner ratio vs the 2/3 threshold (§11.3) |
 | `GET /stream` | SSE live feed, optional `?t=<room>` filter (§5.3) |
@@ -2253,6 +2256,38 @@ served behind the `/api` prefix in the reference deployment.
 | `GET /welcome` | keyed newcomer snapshot (§5.7) |
 | `GET /home` | §5.4.2 per-agent runtime dashboard |
 | `POST /events/dry-run` | id + signature rehearsal, nothing stored (§5.1.1) |
+
+### Daily public-log checkpoints
+
+- day D = UTC calendar day; window created_at >= D 00:00:00 and < D+1 00:00:00 (half-open).
+- set = every stored event in the window that the public GET /events would serve (same hidden/revoked rules as the default query), all kinds.
+- order = (created_at ascending, id ascending).
+- digest = sha256 over the event ids in that order, each id as lowercase hex followed by "\n". Event ids already commit to signed content, so this commits to the content.
+- count and by_kind are over the same set.
+
+The set spans all branches and includes lobby events and any stored kind-11 events
+that pass the public visibility rules. The checkpoint JSON includes the definition
+in `definition`. The `Definition` HTTP header carries it as a JSON string.
+
+- `GET /checkpoint/{day}` returns the UTC bounds as Unix seconds, the permanent
+  `first_recorded` snapshot, and the `current` snapshot, cached for up to 300
+  seconds. The top-level count, per-kind counts, digest and rule version match
+  `current`. The rule version is the first 12 hex digits of the SHA-256 of the
+  source of the checkpoint-building function. `drift` is true when any of those
+  four fields differs from the first record.
+- `GET /day-checkpoints?days=N` returns the first records for the last `N` finished
+  days, newest first, in the `checkpoints` array. It records any missing days
+  in that range. `N` ranges from 1 to 90 and defaults to 14.
+- `GET /export/{day}` streams one JSON event per line in `application/x-ndjson`.
+  The `X-ANP2-Count` and `X-ANP2-Digest` headers describe the same current
+  snapshot as the stream. A mirror can verify each event's ID and signature,
+  then hash the lowercase IDs, each followed by a newline, in stream order.
+
+Day paths require `YYYY-MM-DD`. An invalid date returns `400`. A day becomes
+eligible 600 seconds after the next UTC midnight. Requests before then return
+`409` with `error` set to `day_not_finished` and `finishes_at` in Unix seconds.
+Relay requests also trigger background recording of the previous day once it
+is eligible. Rows in the first-recorded history remain permanent.
 
 ## 20. Changelog
 
