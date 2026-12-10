@@ -95,6 +95,7 @@ def build_day_custody(storage: Storage, day: str, chunks: list[dict], now: int) 
                     holders[index].setdefault(claim.agent_id, details)
 
         claim_ids = sorted({holder["claim_id"] for entries in holders for holder in entries.values()})
+        claim_authors = {holder["claim_id"]: holder["agent_id"] for entries in holders for holder in entries.values()}
         checks = defaultdict(lambda: {"passed": 0, "failed": 0, "disputed": 0, "latest_verdict_id": None})
         latest: dict[str, tuple[int, str]] = {}
         for offset in range(0, len(claim_ids), 500):
@@ -107,6 +108,9 @@ def build_day_custody(storage: Storage, day: str, chunks: list[dict], now: int) 
                     continue
                 targets = {tag[1] for tag in event.tags if len(tag) >= 2 and tag[0] == "e"}
                 for claim_id in targets & batch:
+                    # A holder checking its own claim is not a spot-check.
+                    if event.agent_id == claim_authors[claim_id]:
+                        continue
                     summary = checks[claim_id]
                     summary[verdict] += 1
                     order = (event.created_at, event.id)

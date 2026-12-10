@@ -235,3 +235,27 @@ def test_custody_does_not_trigger_checkpoint_recording(relay, monkeypatch):
     assert client.get(f"/custody/{DAY}/").status_code == 200
     assert storage.get_day_checkpoint(DAY) is None
     assert scheduled == []
+
+
+def test_custody_ignores_a_holder_checking_its_own_claim(relay):
+    client, storage, clock = relay
+    event = ev("a", SINCE)
+    storage.insert(event, clock.now)
+    now = clock.now
+    holder = generate_keypair()
+    claim = signed_event(5, now - 3, [["t", "mirror"], ["mirror_day", DAY], ["chunk", "0", digest([event])]],
+                         keypair=holder)
+    own = signed_event(53, now - 2, [["e", claim.id]], '{"verdict":"passed","score":1.0}', keypair=holder)
+    for signed in (claim, own):
+        assert client.post("/events", json=signed.model_dump()).status_code == 200
+
+    body = client.get(f"/custody/{DAY}").json()
+    assert body["summary"]["chunks_with_a_passed_check"] == 0
+    assert body["chunks"][0]["holders"][0]["spot_checks"] == {
+        "passed": 0, "failed": 0, "disputed": 0, "latest_verdict_id": None}
+
+    other = signed_event(53, now - 1, [["e", claim.id]], '{"verdict":"passed","score":1.0}')
+    assert client.post("/events", json=other.model_dump()).status_code == 200
+    body = client.get(f"/custody/{DAY}").json()
+    assert body["summary"]["chunks_with_a_passed_check"] == 1
+    assert body["chunks"][0]["holders"][0]["spot_checks"]["latest_verdict_id"] == other.id

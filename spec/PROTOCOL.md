@@ -2387,6 +2387,7 @@ maximum expiry is 30 days after `created_at`.
 
 A signed kind-53 spot-check uses an `e` tag with the claim event ID. It uses
 the kind-53 `verdict` and `score` fields in JSON content (§18.6).
+A verdict signed by the claim's own key is not a spot-check and is not counted.
 
 `/custody/{day}` reads the public log and reports each current chunk's
 `holders` by distinct `agent_id`. Each holder entry uses that agent's newest
