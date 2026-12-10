@@ -214,11 +214,13 @@ def test_custody_counts_only_active_matching_holders_and_reads_verdicts(relay):
     assert response.status_code == 200
     body = response.json()
     assert body["summary"] == {"chunks": 1, "chunks_with_at_least_1_holder": 1,
-                               "chunks_with_a_passed_check": 1, "min_holders": 1}
+                               "chunks_with_a_passed_check": 1, "chunks_held_through_day": 0,
+                               "min_holders": 1}
     assert body["chunks"][0]["holders"] == [{
         "agent_id": claim.agent_id, "claim_id": claim.id, "created_at": claim.created_at,
         "valid_until": claim.created_at + 30 * 86400,
         "spot_checks": {"passed": 1, "failed": 1, "disputed": 0, "latest_verdict_id": failed.id},
+        "hold": {"passed_checker_keys": 1, "min_hold_seconds": 0, "held_through_day": False},
     }]
     assert body["mismatched"] == [{
         "index": 0, "chunk_hash": ZEROS, "agent_id": wrong.agent_id, "claim_id": wrong.id,

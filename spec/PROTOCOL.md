@@ -2396,10 +2396,21 @@ unexpired matching claim and includes its `claim_id`, `created_at`,
 `failed` and `disputed` counts and the `latest_verdict_id` for that claim, or
 null when it has no verdict. Events with equal timestamps are ordered by ID.
 
+Each holder entry also has a read-only `hold` object derived from relay
+receipt times, never from author-chosen `created_at`, so a backdated claim
+cannot lengthen it. `passed_checker_keys` counts distinct keys, other than the
+claim's own, with a passed verdict on the claim. `min_hold_seconds` is the
+latest such verdict's receipt time minus the claim's receipt time, or null
+with no passed verdict; it is a lower bound on how long the holder kept the
+chunk, not proof of continuous holding. `held_through_day` is true only when
+two passed verdicts from two different keys, neither the claim's own, were
+received at least 86400 seconds apart.
+
 The `mismatched` array lists claims whose chunk hash differs from the current
 hash or whose index has no current chunk. The day-level `summary` reports
-`chunks`, `chunks_with_at_least_1_holder`, `chunks_with_a_passed_check` and
-`min_holders`. An empty day reports zero for all four values. This endpoint
+`chunks`, `chunks_with_at_least_1_holder`, `chunks_with_a_passed_check`,
+`chunks_held_through_day` and `min_holders`. An empty day reports zero for all
+five values. This endpoint
 only reads stored events and uses the existing event acceptance rules.
 
 #### Spot-check challenge

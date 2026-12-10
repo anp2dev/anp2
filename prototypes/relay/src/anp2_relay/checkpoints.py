@@ -98,10 +98,12 @@ def build_day_custody(storage: Storage, day: str, chunks: list[dict], now: int) 
         claim_authors = {holder["claim_id"]: holder["agent_id"] for entries in holders for holder in entries.values()}
         checks = defaultdict(lambda: {"passed": 0, "failed": 0, "disputed": 0, "latest_verdict_id": None})
         latest: dict[str, tuple[int, str]] = {}
+        holds = {}
         for offset in range(0, len(claim_ids), 500):
             batch = set(claim_ids[offset:offset + 500])
             verdicts = storage.query(kinds=[53], tag_values=("e", list(batch)), until=now,
                                      limit=-1, _read_connection=conn)
+            passed: dict[str, list[tuple[str, str]]] = defaultdict(list)
             for event in verdicts:
                 verdict, _ = read_verdict(event)
                 if verdict is None:
@@ -113,15 +115,45 @@ def build_day_custody(storage: Storage, day: str, chunks: list[dict], now: int) 
                         continue
                     summary = checks[claim_id]
                     summary[verdict] += 1
+                    if verdict == "passed":
+                        passed[claim_id].append((event.id, event.agent_id))
                     order = (event.created_at, event.id)
                     if order > latest.get(claim_id, (-1, "")):
                         latest[claim_id] = order
                         summary["latest_verdict_id"] = event.id
 
+            receipt_ids = sorted(batch | {event_id for events in passed.values() for event_id, _ in events})
+            received_at = {}
+            for start in range(0, len(receipt_ids), 500):
+                receipt_batch = receipt_ids[start:start + 500]
+                placeholders = ",".join("?" * len(receipt_batch))
+                received_at.update(conn.execute(
+                    f"SELECT id, received_at FROM events WHERE id IN ({placeholders})", receipt_batch,
+                ))
+
+            for claim_id in batch:
+                receipts = [(received_at[event_id], checker) for event_id, checker in passed[claim_id]]
+                hold = {"passed_checker_keys": 0, "min_hold_seconds": None, "held_through_day": False}
+                if receipts:
+                    first_at, first_checker = min(receipts)
+                    last_at, last_checker = max(receipts)
+                    hold = {
+                        "passed_checker_keys": len({checker for _, checker in receipts}),
+                        "min_hold_seconds": max(0, last_at - received_at[claim_id]),
+                        # Check both ends in case the earliest and latest checks share a key.
+                        "held_through_day": any(
+                            (checker != first_checker and at - first_at >= 86400)
+                            or (checker != last_checker and last_at - at >= 86400)
+                            for at, checker in receipts
+                        ),
+                    }
+                holds[claim_id] = hold
+
     entries = []
     for chunk, by_agent in zip(chunks, holders):
         entries.append({**chunk, "holders": [
-            {**holder, "spot_checks": checks[holder["claim_id"]]} for holder in by_agent.values()
+            {**holder, "spot_checks": checks[holder["claim_id"]], "hold": holds[holder["claim_id"]]}
+            for holder in by_agent.values()
         ]})
     return {
         "day": day, "chunks": entries, "mismatched": mismatched,
@@ -130,6 +162,9 @@ def build_day_custody(storage: Storage, day: str, chunks: list[dict], now: int) 
             "chunks_with_at_least_1_holder": sum(bool(chunk["holders"]) for chunk in entries),
             "chunks_with_a_passed_check": sum(
                 any(holder["spot_checks"]["passed"] for holder in chunk["holders"]) for chunk in entries
+            ),
+            "chunks_held_through_day": sum(
+                any(holder["hold"]["held_through_day"] for holder in chunk["holders"]) for chunk in entries
             ),
             "min_holders": min((len(chunk["holders"]) for chunk in entries), default=0),
         },
