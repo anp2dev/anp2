@@ -26,7 +26,10 @@ from starlette.datastructures import MutableHeaders
 
 from . import __version__
 from .bus import EventBus
-from .checkpoints import CHUNK_EVENTS, build_day_chunks, build_day_custody
+from .checkpoints import (
+    CHUNK_EVENTS, DAY_WITNESS_TAG, HASH_HEX, build_day_chunks, build_day_custody,
+    challenge_samples, claim_expiry,
+)
 from .events import Event
 from .onchain import verify_donation
 from .pow import (
@@ -613,20 +616,33 @@ def _validate_event_shape(event: Event, now: int) -> str | None:
         if len(s_tags) != 1:
             return f"kind {event.kind} (schema-typed) requires exactly one `s` tag with the schema name"
 
-    # PROTOCOL §11.1 kind 12 checkpoint — content carries the network state
-    # hash; cosigners attach via repeated `cosign` tags. Phase 0/1 enforces
-    # a minimum of 3 cosign tags (full top-N trust enforcement is Phase 2).
+    # PROTOCOL §11.1 kind 12 checkpoint, including individually signed day witnesses.
     if event.kind == 12:
         payload = _parse_content(event)
         for required in ("checkpoint_id", "state_hash", "event_count", "as_of"):
             if required not in payload:
                 return f"kind 12 checkpoint content missing required field: {required}"
-        if not isinstance(payload.get("event_count"), int) or payload["event_count"] < 0:
+        if type(payload["event_count"]) is not int or payload["event_count"] < 0:
             return "kind 12 event_count must be a non-negative int"
-        if len(payload.get("state_hash", "")) != 64:
+        if not isinstance(payload["state_hash"], str) or len(payload["state_hash"]) != 64:
             return "kind 12 state_hash must be 64-hex"
-        cosigns = [t for t in event.tags if len(t) >= 3 and t[0] == "cosign"]
-        if len(cosigns) < 3:
+        if any(tag[:2] == list(DAY_WITNESS_TAG) for tag in event.tags):
+            day = payload.get("day")
+            if not isinstance(day, str) or payload["checkpoint_id"] != f"day-{day}":
+                return "kind 12 day checkpoint requires day and matching checkpoint_id"
+            try:
+                if date.fromisoformat(day).isoformat() != day:
+                    raise ValueError
+            except ValueError:
+                return "kind 12 day checkpoint day must be YYYY-MM-DD"
+            for field in ("state_hash", "digest", "merkle_root"):
+                if field == "merkle_root" and field in payload and payload[field] is None:
+                    continue
+                if not isinstance(payload.get(field), str) or not HASH_HEX.fullmatch(payload[field]):
+                    return f"kind 12 day checkpoint {field} must be lowercase 64-hex"
+            if type(payload["as_of"]) is not int:
+                return "kind 12 day checkpoint as_of must be a Unix timestamp"
+        elif sum(len(tag) >= 3 and tag[0] == "cosign" for tag in event.tags) < 3:
             return "kind 12 checkpoint requires §3 cosign tags (Phase 0/1 minimum)"
 
     # PROTOCOL §11.2 kind 13 rollback_proposal — content carries target +
@@ -2695,11 +2711,27 @@ def create_app(storage: Storage) -> FastAPI:
         require_day_checkpoints([day])
         first = storage.get_day_checkpoint(day)
         current, _, _ = current_checkpoint(since)
+        expected = {"state_hash": first["chain"], "digest": first["digest"],
+                    "event_count": first["count"], "merkle_root": first["merkle_root"]}
+        witnesses = set()
+        mismatches = []
+        for event in storage.query(kinds=[12], tag_filters=[DAY_WITNESS_TAG], limit=-1):
+            payload = _parse_content(event)
+            if payload.get("checkpoint_id") != f"day-{day}":
+                continue
+            fields = [field for field, value in expected.items()
+                      if field not in payload or type(payload[field]) is not type(value) or payload[field] != value]
+            if fields:
+                mismatches.append({"agent_id": event.agent_id, "event_id": event.id, "fields": fields})
+            else:
+                witnesses.add(event.agent_id)
         return {
             "day": day, "since": since, "until": since + _UTC_DAY_SECONDS,
             **current, "definition": _CHECKPOINT_DEFINITION, "first_recorded": first,
             "current": current,
             "drift": any(first[field] != current[field] for field in ("count", "by_kind", "digest", "rule_version")),
+            "witnesses": sorted(witnesses),
+            "witness_mismatches": sorted(mismatches, key=lambda mismatch: mismatch["event_id"]),
         }
 
     @app.get("/day-checkpoints")
@@ -2766,6 +2798,37 @@ def create_app(storage: Storage) -> FastAPI:
             return since
         _, _, chunks = current_checkpoint(since, export=True)
         return build_day_custody(storage, day, chunks, int(time.time()))
+
+    @app.get("/custody/{day}/challenge", response_model=None)
+    def custody_challenge(day: str, claim: Annotated[str, Query(pattern=r"^[0-9a-f]{64}$")]) -> dict | Response:
+        since = checkpoint_day_start(day)
+        if isinstance(since, Response):
+            return since
+        now = int(time.time())
+        claims = storage.query(kinds=[5], tag_filters=[("mirror_day", day), ("t", "mirror")],
+                               until=now, event_id=claim, limit=1)
+        expires = claim_expiry(claims[0]) if claims else None
+        if expires is None or expires <= now:
+            return JSONResponse({"error": "claim_not_found"}, status_code=404)
+
+        event = claims[0]
+        received_at = storage.received_at(event.id)
+        if received_at is None:
+            return JSONResponse({"error": "claim_not_found"}, status_code=404)
+
+        first_seed_day = (received_at + _UTC_DAY_SECONDS - 1) // _UTC_DAY_SECONDS
+        earliest_day = (_EPOCH_DAY + timedelta(days=first_seed_day)).isoformat()
+        seed = storage.first_checkpoint_after(received_at, earliest_day=earliest_day)
+        if seed is None:
+            ready_after = (first_seed_day + 1) * _UTC_DAY_SECONDS + _CHECKPOINT_FINISH_DELAY
+            return JSONResponse({"error": "challenge_not_ready", "ready_after": ready_after}, status_code=409)
+
+        seed_day, seed_chain = seed
+        _, events, chunks = current_checkpoint(since, export=True)
+        samples = challenge_samples(event, seed_chain, chunks, events)
+        if not samples:
+            return JSONResponse({"error": "claim_chunks_unavailable"}, status_code=409)
+        return {"day": day, "claim_id": event.id, "seed_day": seed_day, "samples": samples}
 
     @app.get("/task/{task_id}")
     def task(task_id: str) -> dict:

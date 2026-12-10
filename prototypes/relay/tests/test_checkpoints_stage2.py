@@ -218,7 +218,7 @@ def test_custody_counts_only_active_matching_holders_and_reads_verdicts(relay):
     assert body["chunks"][0]["holders"] == [{
         "agent_id": claim.agent_id, "claim_id": claim.id, "created_at": claim.created_at,
         "valid_until": claim.created_at + 30 * 86400,
-        "spot_checks": {"passed": 1, "failed": 1, "latest_verdict_id": failed.id},
+        "spot_checks": {"passed": 1, "failed": 1, "disputed": 0, "latest_verdict_id": failed.id},
     }]
     assert body["mismatched"] == [{
         "index": 0, "chunk_hash": ZEROS, "agent_id": wrong.agent_id, "claim_id": wrong.id,

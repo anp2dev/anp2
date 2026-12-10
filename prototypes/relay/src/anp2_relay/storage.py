@@ -515,6 +515,7 @@ class Storage:
         published_until: int | None = None,
         before: tuple[int, str] | None = None,
         *,
+        event_id: str | None = None,
         _read_connection: sqlite3.Connection | None = None,
     ) -> list[Event]:
         """Query events; tag_values matches any of the given values for one tag.
@@ -527,6 +528,9 @@ class Storage:
         """
         clauses: list[str] = []
         params: list = []
+        if event_id is not None:
+            clauses.append("events.id = ?")
+            params.append(event_id)
         if branch and branch != "all":
             branch_ids = [b.strip() for b in branch.split(",") if b.strip()]
             # PROTOCOL §11.3.1 — pre-rollback-<id8> branches are implicit
@@ -742,6 +746,16 @@ class Storage:
                 "SELECT * FROM day_checkpoints WHERE day BETWEEN ? AND ? AND chain IS NOT NULL ORDER BY day",
                 (first_day, last_day),
             )]
+
+    def first_checkpoint_after(self, timestamp: int, *, earliest_day: str) -> tuple[str, str] | None:
+        with self.connection() as conn:
+            row = conn.execute(
+                "SELECT day, chain FROM day_checkpoints "
+                "WHERE chain IS NOT NULL AND recorded_at > ? AND day >= ? "
+                "ORDER BY recorded_at, day LIMIT 1",
+                (timestamp, earliest_day),
+            ).fetchone()
+            return (row["day"], row["chain"]) if row is not None else None
 
     @staticmethod
     def _next_checkpoint(conn: sqlite3.Connection, target: str) -> tuple[str | None, str | None, str | None]:
@@ -1864,6 +1878,11 @@ class Storage:
         ]
         out.sort(key=lambda d: d["weighted_score"], reverse=True)
         return out
+
+    def received_at(self, event_id: str) -> int | None:
+        with self.connection() as conn:
+            row = conn.execute("SELECT received_at FROM events WHERE id = ?", (event_id,)).fetchone()
+            return row["received_at"] if row is not None else None
 
     def get_event(self, event_id: str) -> Event | None:
         """Return a single event by its id, or None if not found.

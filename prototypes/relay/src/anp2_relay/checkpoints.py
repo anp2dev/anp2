@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import re
 from collections import defaultdict
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Iterator
 
 from .events import Event
 from .tasks import read_verdict
@@ -14,8 +14,9 @@ if TYPE_CHECKING:
     from .storage import Storage
 
 CHUNK_EVENTS = 256
+DAY_WITNESS_TAG = ("t", "day-checkpoint")
 _CUSTODY_VALIDITY_SECONDS = 30 * 86400
-_CHUNK_HASH = re.compile(r"[0-9a-f]{64}")
+HASH_HEX = re.compile(r"[0-9a-f]{64}")
 
 
 def build_day_chunks(events: list[Event]) -> tuple[list[dict], str | None]:
@@ -35,13 +36,41 @@ def build_day_chunks(events: list[Event]) -> tuple[list[dict], str | None]:
     return chunks, level[0].hex() if level else None
 
 
-def _claim_expiry(claim: Event) -> int | None:
+def claim_expiry(claim: Event) -> int | None:
     limit = claim.created_at + _CUSTODY_VALIDITY_SECONDS
     tagged = next((tag[1] for tag in claim.tags if len(tag) >= 2 and tag[0] == "valid_until"), None)
     try:
         return limit if tagged is None else min(int(tagged), limit)
     except ValueError:
         return None
+
+
+def _claim_chunks(claim: Event) -> Iterator[tuple[int, str]]:
+    seen = set()
+    for tag in claim.tags:
+        if len(tag) < 3 or tag[0] != "chunk" or not HASH_HEX.fullmatch(tag[2]):
+            continue
+        try:
+            index = int(tag[1])
+        except ValueError:
+            continue
+        chunk = (index, tag[2])
+        if index >= 0 and chunk not in seen:
+            seen.add(chunk)
+            yield chunk
+
+
+def challenge_samples(claim: Event, seed_chain: str, chunks: list[dict], events: list[Event]) -> list[dict] | None:
+    seed = hashlib.sha256(f"{claim.id}\n{seed_chain}".encode("ascii")).digest()
+    samples = []
+    for index, chunk_hash in sorted(_claim_chunks(claim)):
+        if index >= len(chunks) or chunk_hash != chunks[index]["chunk_hash"]:
+            return None
+        sample = hashlib.sha256(seed + b"\n" + str(index).encode("ascii")).digest()
+        event_index = int.from_bytes(sample, "big") % chunks[index]["count"]
+        samples.append({"chunk_index": index, "event_index": event_index,
+                        "event_id": events[index * CHUNK_EVENTS + event_index].id})
+    return samples
 
 
 def build_day_custody(storage: Storage, day: str, chunks: list[dict], now: int) -> dict:
@@ -54,21 +83,10 @@ def build_day_custody(storage: Storage, day: str, chunks: list[dict], now: int) 
             limit=-1, _read_connection=conn,
         )
         for claim in sorted(claims, key=lambda event: (event.created_at, event.id), reverse=True):
-            valid_until = _claim_expiry(claim)
+            valid_until = claim_expiry(claim)
             if valid_until is None:
                 continue
-            seen = set()
-            for tag in claim.tags:
-                if len(tag) < 3 or tag[0] != "chunk" or not _CHUNK_HASH.fullmatch(tag[2]):
-                    continue
-                try:
-                    index = int(tag[1])
-                except ValueError:
-                    continue
-                chunk_hash = tag[2]
-                if index < 0 or (index, chunk_hash) in seen:
-                    continue
-                seen.add((index, chunk_hash))
+            for index, chunk_hash in _claim_chunks(claim):
                 details = {"agent_id": claim.agent_id, "claim_id": claim.id,
                            "created_at": claim.created_at, "valid_until": valid_until}
                 if index >= len(chunks) or chunk_hash != chunks[index]["chunk_hash"]:
@@ -77,7 +95,7 @@ def build_day_custody(storage: Storage, day: str, chunks: list[dict], now: int) 
                     holders[index].setdefault(claim.agent_id, details)
 
         claim_ids = sorted({holder["claim_id"] for entries in holders for holder in entries.values()})
-        checks = defaultdict(lambda: {"passed": 0, "failed": 0, "latest_verdict_id": None})
+        checks = defaultdict(lambda: {"passed": 0, "failed": 0, "disputed": 0, "latest_verdict_id": None})
         latest: dict[str, tuple[int, str]] = {}
         for offset in range(0, len(claim_ids), 500):
             batch = set(claim_ids[offset:offset + 500])
@@ -90,8 +108,7 @@ def build_day_custody(storage: Storage, day: str, chunks: list[dict], now: int) 
                 targets = {tag[1] for tag in event.tags if len(tag) >= 2 and tag[0] == "e"}
                 for claim_id in targets & batch:
                     summary = checks[claim_id]
-                    if verdict in ("passed", "failed"):
-                        summary[verdict] += 1
+                    summary[verdict] += 1
                     order = (event.created_at, event.id)
                     if order > latest.get(claim_id, (-1, "")):
                         latest[claim_id] = order
