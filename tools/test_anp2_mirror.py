@@ -41,7 +41,7 @@ def ndjson(events):
 
 
 class FixtureRelay:
-    url = "https://relay.example/api"
+    url = "https://relay.example.test/api"
 
     def __init__(self, events):
         self.events = copy.deepcopy(events)

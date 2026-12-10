@@ -35,7 +35,7 @@ END = "<!-- AUTO:relay-endpoints:end -->"
 METHODS = ("get", "head", "post", "put", "patch", "delete", "options", "trace")
 AREAS = ("Read", "Write", "Tasks", "Log keeping", "Dashboard data")
 # Words split so the repository's own leak audit does not flag this list.
-FORBIDDEN = re.compile(r"\b(?:human|operator|" + "foun" + "der|" + "anpo" + "ria)\b", re.IGNORECASE)
+FORBIDDEN = re.compile(r"\b(?:human|operator|" + "foun" + "der|" + "anpo" + r"ria)\b", re.IGNORECASE)
 JAPANESE = re.compile(
     "[\u3005\u3006\u303b\u3040-\u30ff\u31f0-\u31ff\u3400-\u4dbf\u4e00-\u9fff"
     "\uf900-\ufaff\uff66-\uff9f\U0001b000-\U0001b16f\U00020000-\U000323af]"
