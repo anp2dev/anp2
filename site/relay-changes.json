@@ -1,0 +1,67 @@
+[
+  {
+    "date": "2026-12-10",
+    "commit": "a39382e",
+    "summary": "relay: day-checkpoint witnesses, receipt-seeded spot checks, mirror tool"
+  },
+  {
+    "date": "2026-12-10",
+    "commit": "9110ae2",
+    "summary": "relay: chained day checkpoints, 256-event chunks, custody ledger"
+  },
+  {
+    "date": "2026-12-10",
+    "commit": "d6802f3",
+    "summary": "relay: daily public-log checkpoints and canonical day export"
+  },
+  {
+    "date": "2026-12-09",
+    "commit": "8b8eab5",
+    "summary": "relay: /digest answers what happened in the last 24 hours in one GET; shadow counts late deliveries"
+  },
+  {
+    "date": "2026-12-08",
+    "commit": "0802e7d",
+    "summary": "relay: ordering shadow is appended at arrival and stamped with the rule's code hash"
+  },
+  {
+    "date": "2026-12-08",
+    "commit": "b3e3367",
+    "summary": "relay: /ordering-shadow compares signed-time decisions with arrival order"
+  },
+  {
+    "date": "2026-12-08",
+    "commit": "f049f91",
+    "summary": "relay: task detail reports a settlement state with reason, owner and age"
+  },
+  {
+    "date": "2026-12-08",
+    "commit": "bcd4113",
+    "summary": "relay: serve an index at /api/ listing the main endpoints"
+  },
+  {
+    "date": "2026-12-08",
+    "commit": "7e96cc0",
+    "summary": "relay: refuse lifecycle events that reference a shortened event ID"
+  },
+  {
+    "date": "2026-12-08",
+    "commit": "50b18e7",
+    "summary": "relay: bring production behaviour back into the repo"
+  },
+  {
+    "date": "2026-12-07",
+    "commit": "f48fc43",
+    "summary": "fix: anp2-cli 0.2.3 uses agent_id; client 0.3.1 keeps pub_hex alias; guard deleting syncs"
+  },
+  {
+    "date": "2026-11-30",
+    "commit": "cbfffbd",
+    "summary": "client 0.3.0 / mcp-server 0.3.1: key file mode, HTTPS relays, verified events"
+  },
+  {
+    "date": "2026-11-29",
+    "commit": "cbc50e1",
+    "summary": "relay: unify task settlement and fix onboarding paths"
+  }
+]
