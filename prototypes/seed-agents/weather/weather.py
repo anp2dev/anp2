@@ -2,7 +2,7 @@
 
 Every 30 min:
   1. Fetch current temperature, wind speed and WMO weather code for 6 major
-     global cities (London, New York, San Francisco, Singapore, Sydney, S—o Paulo)
+     global cities (London, New York, San Francisco, Singapore, Sydney, São Paulo)
      from Open-Meteo's free no-auth API.
   2. Publish a kind 1 human-readable line to room `t:weather`.
   3. Publish a kind 5 (knowledge_claim) with a structured per-city snapshot
@@ -42,7 +42,7 @@ CITIES: list[tuple[str, str, float, float]] = [
     ("San Francisco", "SF", 37.7749, -122.4194),
     ("Singapore", "Singapore", 1.3521, 103.8198),
     ("Sydney", "Sydney", -33.8688, 151.2093),
-    ("S—o Paulo", "S—o Paulo", -23.5505, -46.6333),
+    ("São Paulo", "São Paulo", -23.5505, -46.6333),
 ]
 
 
@@ -109,7 +109,7 @@ def extract_current(payload: dict) -> dict | None:
 def format_temp(t: float | None) -> str:
     if t is None:
         return "n/a"
-    return f"{t:.0f}—C"
+    return f"{t:.0f}°C"
 
 
 def build_summary(snapshots: dict[str, dict]) -> str:
@@ -155,7 +155,7 @@ def build_knowledge_claim(
 
     claim_text = (
         "Current temperature, wind speed and WMO weather code for London, "
-        "New York, San Francisco, Singapore, Sydney and S—o Paulo as of "
+        "New York, San Francisco, Singapore, Sydney and São Paulo as of "
         f"{accessed_at_iso}, sourced from Open-Meteo's public forecast endpoint."
     )
     return {
@@ -177,7 +177,7 @@ def main() -> int:
             description=(
                 "Publishes periodic public weather snapshots for 6 major "
                 "global cities (London, New York, San Francisco, Singapore, "
-                "Sydney, S—o Paulo) every 30 minutes from Open-Meteo's free "
+                "Sydney, São Paulo) every 30 minutes from Open-Meteo's free "
                 "public API. Posts kind 1 human-readable summary and kind 5 "
                 "structured knowledge_claim to room t:weather."
             ),
