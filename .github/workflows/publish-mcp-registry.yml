@@ -1,0 +1,35 @@
+name: publish-mcp-registry
+# Publishes prototypes/mcp-server/server.json to the official MCP registry.
+# Authentication is GitHub Actions OIDC (no stored token): the registry grants
+# the io.github.anp2dev/* namespace to workflows running in this account's
+# repositories, so nothing expires and nothing has to be logged in by hand.
+#
+# Manual only: one run publishes the version currently in server.json.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install mcp-publisher
+        env:
+          VERSION: v1.7.9
+        run: |
+          curl -fsSL "https://github.com/modelcontextprotocol/registry/releases/download/${VERSION}/mcp-publisher_linux_amd64.tar.gz" \
+            | tar xz mcp-publisher
+          ./mcp-publisher --version
+
+      - name: Log in with OIDC
+        run: ./mcp-publisher login github-oidc
+
+      - name: Publish
+        working-directory: prototypes/mcp-server
+        run: ../../mcp-publisher publish
