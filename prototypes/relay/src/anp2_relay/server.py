@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import hashlib
 import json
 import os
@@ -14,6 +15,7 @@ from collections import OrderedDict, deque
 from contextlib import asynccontextmanager
 from datetime import date, timedelta
 from math import isfinite
+from time import monotonic
 from typing import Annotated, AsyncIterator
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
@@ -24,6 +26,7 @@ from starlette.datastructures import MutableHeaders
 
 from . import __version__
 from .bus import EventBus
+from .checkpoints import CHUNK_EVENTS, build_day_chunks, build_day_custody
 from .events import Event
 from .onchain import verify_donation
 from .pow import (
@@ -42,6 +45,9 @@ _UTC_DAY_SECONDS = 86400
 _EPOCH_DAY = date(1970, 1, 1)
 _CHECKPOINT_FINISH_DELAY = 600
 _CHECKPOINT_CACHE_SECONDS = 300
+_CHECKPOINT_BACKFILL_DAYS = 96
+_CHECKPOINT_BACKFILL_SECONDS = 2
+_CHECKPOINT_WAIT_SECONDS = 1
 _CHECKPOINT_DEFINITION = (
     '- day D = UTC calendar day; window created_at >= D 00:00:00 and < D+1 00:00:00 (half-open).\n'
     '- set = every stored event in the window that the public GET /events would serve (same hidden/revoked rules as the default query), all kinds.\n'
@@ -1101,9 +1107,10 @@ def create_app(storage: Storage) -> FastAPI:
     checkpoint_lock = threading.Lock()
     checkpoint_cache: OrderedDict[int, tuple[float, dict]] = OrderedDict()
     checkpoint_generation = 0
+    checkpoint_work = threading.Condition()
+    pending_checkpoints: set[str] = set()
     background_day = None
     background_running = False
-    background_retry_at = 0.0
 
     def invalidate_checkpoints(event: Event) -> None:
         nonlocal checkpoint_generation
@@ -1117,16 +1124,18 @@ def create_app(storage: Storage) -> FastAPI:
 
     storage.add_listener(invalidate_checkpoints)
 
-    def current_checkpoint(since: int, *, export: bool = False) -> tuple[dict, list[Event]]:
+    def current_checkpoint(since: int, *, export: bool = False) -> tuple[dict, list[Event], list[dict]]:
         with checkpoint_lock:
             started = time.time()
             cached = checkpoint_cache.get(since)
             if not export and cached and started - cached[0] < _CHECKPOINT_CACHE_SECONDS:
                 checkpoint_cache.move_to_end(since)
-                return cached[1], []
+                return cached[1], [], []
             generation = checkpoint_generation
 
         current, events = storage.build_day_checkpoint(since, since + _UTC_DAY_SECONDS)
+        chunks, root = build_day_chunks(events)
+        current.update(chunk_count=len(chunks), merkle_root=root)
         with checkpoint_lock:
             cached = checkpoint_cache.get(since)
             if generation == checkpoint_generation and (cached is None or cached[0] <= started):
@@ -1134,53 +1143,75 @@ def create_app(storage: Storage) -> FastAPI:
                 checkpoint_cache.move_to_end(since)
                 if len(checkpoint_cache) > 90:
                     checkpoint_cache.popitem(last=False)
-        return current, events
+        return current, events, chunks
 
-    def ensure_day_checkpoint(day: str, since: int, current: dict | None = None) -> dict:
-        first = storage.get_day_checkpoint(day)
-        if first is not None:
-            return first
-        if current is None:
-            current, _ = current_checkpoint(since)
-        return storage.record_day_checkpoint(day, current, int(time.time()))
-
-    def record_previous_day(since: int) -> None:
-        nonlocal background_day, background_running
+    def record_pending_checkpoints() -> None:
+        nonlocal background_running
+        deadline = monotonic() + _CHECKPOINT_BACKFILL_SECONDS
         try:
-            day = _EPOCH_DAY + timedelta(days=since // _UTC_DAY_SECONDS)
-            ensure_day_checkpoint(day.isoformat(), since)
+            for _ in range(_CHECKPOINT_BACKFILL_DAYS):
+                with checkpoint_work:
+                    if not pending_checkpoints or monotonic() >= deadline:
+                        break
+                    target = min(pending_checkpoints)
+                day = storage.next_checkpoint_day(target)
+                if day is not None:
+                    since = (date.fromisoformat(day) - _EPOCH_DAY).days * _UTC_DAY_SECONDS
+                    current, _, _ = current_checkpoint(since)
+                    if storage.record_day_checkpoint(day, current, int(time.time())) is None:
+                        continue
+                if day is None or day == target:
+                    with checkpoint_work:
+                        pending_checkpoints.discard(target)
+                        checkpoint_work.notify_all()
         except Exception:
             logging.getLogger(__name__).warning("day_checkpoint_recording_failed", exc_info=True)
-        else:
-            with checkpoint_lock:
-                background_day = since
         finally:
-            with checkpoint_lock:
+            with checkpoint_work:
                 background_running = False
+                checkpoint_work.notify_all()
+
+    def start_checkpoint_worker() -> None:
+        # The caller holds checkpoint_work. A pass commits one day at a time.
+        nonlocal background_running
+        if pending_checkpoints and not background_running:
+            background_running = True
+            try:
+                threading.Thread(target=record_pending_checkpoints, daemon=True).start()
+            except RuntimeError:
+                background_running = False
+                logging.getLogger(__name__).warning("day_checkpoint_thread_failed", exc_info=True)
+
+    def ensure_day_checkpoints(days: list[str]) -> bool:
+        needed = set(storage.pending_checkpoint_days(days))
+        if not needed:
+            return True
+        with checkpoint_work:
+            pending_checkpoints.update(needed)
+            start_checkpoint_worker()
+            checkpoint_work.wait_for(
+                lambda: not background_running or needed.isdisjoint(pending_checkpoints),
+                timeout=_CHECKPOINT_WAIT_SECONDS,
+            )
+            return needed.isdisjoint(pending_checkpoints)
 
     def schedule_previous_checkpoint() -> None:
-        nonlocal background_running, background_retry_at
+        nonlocal background_day
         now = time.time()
         midnight = int(now) // _UTC_DAY_SECONDS * _UTC_DAY_SECONDS
-        since = midnight - _UTC_DAY_SECONDS
-        with checkpoint_lock:
-            if (now < midnight + _CHECKPOINT_FINISH_DELAY or since == background_day
-                    or background_running or now < background_retry_at):
-                return
-            background_running = True
-            background_retry_at = now + 60
-        try:
-            threading.Thread(target=record_previous_day, args=(since,), daemon=True).start()
-        except RuntimeError:
-            with checkpoint_lock:
-                background_running = False
-            logging.getLogger(__name__).warning("day_checkpoint_thread_failed", exc_info=True)
+        latest_day = midnight // _UTC_DAY_SECONDS - 1
+        with checkpoint_work:
+            if now >= midnight + _CHECKPOINT_FINISH_DELAY and latest_day != background_day:
+                background_day = latest_day
+                pending_checkpoints.add((_EPOCH_DAY + timedelta(days=latest_day)).isoformat())
+            start_checkpoint_worker()
 
     def checkpoint_middleware(app):
         async def dispatch(scope, receive, send):
             if scope["type"] == "http":
-                schedule_previous_checkpoint()
                 path = scope["path"]
+                if path.rstrip("/") != "/chain" and not path.startswith("/custody/") and path != "/custody":
+                    schedule_previous_checkpoint()
                 if path == "/checkpoints" or path.startswith(("/checkpoint/", "/export/")):
                     async def send_with_definition(message):
                         if message["type"] == "http.response.start":
@@ -1229,7 +1260,8 @@ def create_app(storage: Storage) -> FastAPI:
         allow_credentials=False,  # no cookies/auth — must be False when origins=*
         allow_methods=["*"],
         allow_headers=["*"],
-        expose_headers=["X-ANP2-Count", "X-ANP2-Digest", "Definition"],
+        expose_headers=["X-ANP2-Count", "X-ANP2-Digest", "Definition",
+                        "X-ANP2-Chunk-Hash", "X-ANP2-Chunk-Index", "X-ANP2-Merkle-Root"],
         max_age=86400,
     )
 
@@ -2636,11 +2668,14 @@ def create_app(storage: Storage) -> FastAPI:
                 _digest_cache.update(at=now, body=_build_digest(now, 86400, cache_seconds))
             return _digest_cache["body"]
 
+    def parse_checkpoint_day(day: str) -> int:
+        if not _re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", day):
+            raise ValueError
+        return (date.fromisoformat(day) - _EPOCH_DAY).days * _UTC_DAY_SECONDS
+
     def checkpoint_day_start(day: str) -> int | JSONResponse:
         try:
-            if not _re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", day):
-                raise ValueError
-            since = (date.fromisoformat(day) - _EPOCH_DAY).days * _UTC_DAY_SECONDS
+            since = parse_checkpoint_day(day)
         except ValueError:
             return JSONResponse({"error": "invalid_day"}, status_code=400)
         finishes_at = since + _UTC_DAY_SECONDS + _CHECKPOINT_FINISH_DELAY
@@ -2648,40 +2683,89 @@ def create_app(storage: Storage) -> FastAPI:
             return JSONResponse({"error": "day_not_finished", "finishes_at": finishes_at}, status_code=409)
         return since
 
+    def require_day_checkpoints(days: list[str]) -> None:
+        if not ensure_day_checkpoints(days):
+            raise HTTPException(status_code=503, detail="checkpoint_backfill_pending", headers={"Retry-After": "1"})
+
     @app.get("/checkpoint/{day}", response_model=None)
     def day_checkpoint(day: str) -> dict | Response:
         since = checkpoint_day_start(day)
         if isinstance(since, Response):
             return since
-        current, _ = current_checkpoint(since)
-        first = ensure_day_checkpoint(day, since, current)
+        require_day_checkpoints([day])
+        first = storage.get_day_checkpoint(day)
+        current, _, _ = current_checkpoint(since)
         return {
             "day": day, "since": since, "until": since + _UTC_DAY_SECONDS,
             **current, "definition": _CHECKPOINT_DEFINITION, "first_recorded": first,
-            "current": current, "drift": any(first[field] != value for field, value in current.items()),
+            "current": current,
+            "drift": any(first[field] != current[field] for field in ("count", "by_kind", "digest", "rule_version")),
         }
 
     @app.get("/day-checkpoints")
     def day_checkpoints(days: Annotated[int, Query(ge=1, le=90)] = 14) -> dict:
         latest_day = (int(time.time()) - _CHECKPOINT_FINISH_DELAY) // _UTC_DAY_SECONDS - 1
-        rows = []
-        for day_number in range(latest_day, latest_day - days, -1):
-            day = _EPOCH_DAY + timedelta(days=day_number)
-            rows.append(ensure_day_checkpoint(day.isoformat(), day_number * _UTC_DAY_SECONDS))
+        requested_days = [(_EPOCH_DAY + timedelta(days=day)).isoformat()
+                          for day in range(latest_day, latest_day - days, -1)]
+        require_day_checkpoints(requested_days)
+        rows = [storage.get_day_checkpoint(day) for day in requested_days]
         return {"definition": _CHECKPOINT_DEFINITION, "checkpoints": rows, "count": len(rows)}
 
-    @app.get("/export/{day}", response_class=StreamingResponse)
-    def day_export(day: str) -> Response:
+    @app.get("/chain", response_model=None)
+    def day_chain(first_day: Annotated[str, Query(alias="from")],
+                  last_day: Annotated[str, Query(alias="to")]) -> dict | Response:
+        try:
+            start, end = parse_checkpoint_day(first_day), parse_checkpoint_day(last_day)
+        except ValueError:
+            return JSONResponse({"error": "invalid_day"}, status_code=400)
+        if not 0 <= end - start < 366 * _UTC_DAY_SECONDS:
+            return JSONResponse({"error": "invalid_chain_range"}, status_code=400)
+        rows = storage.get_checkpoint_chain(first_day, last_day)
+        return {"from": first_day, "to": last_day, "checkpoints": rows, "count": len(rows)}
+
+    @app.get("/chunks/{day}", response_model=None)
+    def day_chunks(day: str) -> dict | Response:
         since = checkpoint_day_start(day)
         if isinstance(since, Response):
             return since
-        current, events = current_checkpoint(since, export=True)
-        ensure_day_checkpoint(day, since, current)
+        require_day_checkpoints([day])
+        current, _, chunks = current_checkpoint(since, export=True)
+        first = storage.get_day_checkpoint(day)
+        return {
+            "day": day, "chunks": chunks,
+            "merkle_root": {"current": current["merkle_root"], "first_recorded": first["merkle_root"]},
+        }
+
+    @app.get("/export/{day}", response_class=StreamingResponse)
+    def day_export(day: str, chunk: int | None = None) -> Response:
+        since = checkpoint_day_start(day)
+        if isinstance(since, Response):
+            return since
+        current, events, chunks = current_checkpoint(since, export=True)
+        if chunk is not None:
+            if not 0 <= chunk < len(chunks):
+                raise HTTPException(status_code=404, detail="chunk not found")
+            start = chunk * CHUNK_EVENTS
+            data = "".join(event.model_dump_json() + "\n" for event in events[start:start + CHUNK_EVENTS])
+            return Response(
+                gzip.compress(data.encode("utf-8"), mtime=0), media_type="application/gzip",
+                headers={"X-ANP2-Chunk-Hash": chunks[chunk]["chunk_hash"], "X-ANP2-Chunk-Index": str(chunk),
+                         "X-ANP2-Merkle-Root": current["merkle_root"]},
+            )
+        ensure_day_checkpoints([day])
         return StreamingResponse(
             (event.model_dump_json() + "\n" for event in events),
             media_type="application/x-ndjson",
             headers={"X-ANP2-Count": str(current["count"]), "X-ANP2-Digest": current["digest"]},
         )
+
+    @app.get("/custody/{day}", response_model=None)
+    def day_custody(day: str) -> dict | Response:
+        since = checkpoint_day_start(day)
+        if isinstance(since, Response):
+            return since
+        _, _, chunks = current_checkpoint(since, export=True)
+        return build_day_custody(storage, day, chunks, int(time.time()))
 
     @app.get("/task/{task_id}")
     def task(task_id: str) -> dict:

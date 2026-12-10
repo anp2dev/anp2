@@ -21,6 +21,15 @@ def _content(event: Event) -> dict:
     return body if isinstance(body, dict) else {}
 
 
+def read_verdict(event: Event) -> tuple[str | None, int | float | None]:
+    body = _content(event)
+    verdict = body.get("verdict")
+    if verdict not in ("passed", "failed", "disputed"):
+        return None, None
+    score = body.get("score")
+    return verdict, score if isinstance(score, (int, float)) else None
+
+
 def _references(event: Event, target: str, role: str) -> bool:
     return any(tag[:3] == ["e", target, role] for tag in event.tags)
 
@@ -310,16 +319,14 @@ def evaluate_task(task_id: str, thread: list[Event], now: int) -> TaskEvaluation
                               and tag[1] in result_ids}
             if not linked_results:
                 continue
-            body = _content(verify)
-            verdict = body.get("verdict")
-            if verdict not in ("passed", "failed", "disputed"):
+            verdict, score = read_verdict(verify)
+            if verdict is None:
                 continue
             if verdict == "passed":
                 for result_id in linked_results:
                     passing_verdicts_by_result.setdefault(result_id, []).append(verify)
             tally[verdict] = tally.get(verdict, 0) + 1
-            score = body.get("score")
-            if isinstance(score, (int, float)):
+            if score is not None:
                 score_sum += float(score)
                 score_n += 1
 

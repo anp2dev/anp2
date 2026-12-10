@@ -11,9 +11,11 @@ import threading
 import time
 from collections import defaultdict, deque
 from contextlib import closing, nullcontext
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Callable
 
+from .checkpoints import CHUNK_EVENTS
 from .events import Event
 from .rooms_protocol import ROOM_KINDS, requested, reservation
 from .tasks import check_reference_format, evaluate_task, task_write_target
@@ -57,7 +59,12 @@ CREATE TABLE IF NOT EXISTS day_checkpoints (
     by_kind_json TEXT NOT NULL,
     digest TEXT NOT NULL,
     rule_version TEXT NOT NULL,
-    recorded_at INTEGER NOT NULL
+    recorded_at INTEGER NOT NULL,
+    prev_day TEXT,
+    prev_chain TEXT,
+    chain TEXT,
+    chunk_count INTEGER,
+    merkle_root TEXT
 );
 
 CREATE TABLE IF NOT EXISTS tags (
@@ -126,7 +133,7 @@ class Storage:
         return closing(self._conn())
 
     def _init_db(self) -> None:
-        with self._conn() as conn:
+        with self.connection() as conn, conn:
             conn.executescript(SCHEMA)
             try:
                 conn.execute("ALTER TABLE mcp_pending ADD COLUMN acked_at INTEGER")
@@ -146,6 +153,14 @@ class Storage:
                 # New databases receive the column from SCHEMA; existing ones
                 # may already have been migrated.
                 pass
+            conn.execute("BEGIN IMMEDIATE")
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(day_checkpoints)")}
+            for name, sql_type in (("prev_day", "TEXT"), ("prev_chain", "TEXT"), ("chain", "TEXT"),
+                                   ("chunk_count", "INTEGER"), ("merkle_root", "TEXT")):
+                if name not in columns:
+                    conn.execute(f"ALTER TABLE day_checkpoints ADD COLUMN {name} {sql_type}")
+            conn.execute("CREATE INDEX IF NOT EXISTS day_checkpoints_by_chain "
+                         "ON day_checkpoints(day) WHERE chain IS NOT NULL")
 
     def mcp_link_create(self, agent_id: str) -> str:
         """Create and return a fresh MCP link token for an agent.
@@ -711,27 +726,91 @@ class Storage:
                 "rule_version": CHECKPOINT_RULE_VERSION}, events
 
     @staticmethod
-    def _day_checkpoint_row(conn: sqlite3.Connection, day: str) -> dict | None:
-        row = conn.execute("SELECT * FROM day_checkpoints WHERE day = ?", (day,)).fetchone()
-        if row is None:
-            return None
+    def _day_checkpoint_row(row: sqlite3.Row) -> dict:
         record = dict(row)
         record["by_kind"] = json.loads(record.pop("by_kind_json"))
         return record
 
     def get_day_checkpoint(self, day: str) -> dict | None:
         with self.connection() as conn:
-            return self._day_checkpoint_row(conn, day)
+            row = conn.execute("SELECT * FROM day_checkpoints WHERE day = ?", (day,)).fetchone()
+            return self._day_checkpoint_row(row) if row is not None else None
 
-    def record_day_checkpoint(self, day: str, current: dict, recorded_at: int) -> dict:
+    def get_checkpoint_chain(self, first_day: str, last_day: str) -> list[dict]:
         with self.connection() as conn:
-            conn.execute(
-                "INSERT OR IGNORE INTO day_checkpoints "
-                "(day, count, by_kind_json, digest, rule_version, recorded_at) VALUES (?, ?, ?, ?, ?, ?)",
-                (day, current["count"], json.dumps(current["by_kind"], sort_keys=True),
-                 current["digest"], current["rule_version"], recorded_at),
-            )
-            return self._day_checkpoint_row(conn, day)
+            return [self._day_checkpoint_row(row) for row in conn.execute(
+                "SELECT * FROM day_checkpoints WHERE day BETWEEN ? AND ? AND chain IS NOT NULL ORDER BY day",
+                (first_day, last_day),
+            )]
+
+    @staticmethod
+    def _next_checkpoint(conn: sqlite3.Connection, target: str) -> tuple[str | None, str | None, str | None]:
+        tail = conn.execute(
+            "SELECT day, chain FROM day_checkpoints WHERE chain IS NOT NULL ORDER BY day DESC LIMIT 1"
+        ).fetchone()
+        if tail is not None and target > tail["day"]:
+            next_day = date.fromisoformat(tail["day"]) + timedelta(days=1)
+            return next_day.isoformat(), tail["day"], tail["chain"]
+        if tail is None:
+            genesis = conn.execute("SELECT date(MIN(created_at), 'unixepoch') FROM events").fetchone()[0]
+            if genesis is not None and target >= genesis:
+                return genesis, None, "0" * 64
+
+        # Stage 1 also recorded days before genesis. Keep their snapshots unlinked.
+        row = conn.execute("SELECT chunk_count FROM day_checkpoints WHERE day = ?", (target,)).fetchone()
+        return (target if row is None or row["chunk_count"] is None else None), None, None
+
+    def next_checkpoint_day(self, target: str) -> str | None:
+        with self.connection() as conn:
+            conn.execute("BEGIN")
+            return self._next_checkpoint(conn, target)[0]
+
+    def pending_checkpoint_days(self, days: list[str]) -> list[str]:
+        with self.connection() as conn:
+            conn.execute("BEGIN")
+            return [day for day in days if self._next_checkpoint(conn, day)[0] is not None]
+
+    def record_day_checkpoint(self, day: str, current: dict, recorded_at: int) -> dict | None:
+        with self.connection() as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            next_day, prev_day, prev_chain = self._next_checkpoint(conn, day)
+            row = conn.execute("SELECT * FROM day_checkpoints WHERE day = ?", (day,)).fetchone()
+            if next_day is None:
+                return self._day_checkpoint_row(row)
+            if next_day != day:
+                return None
+
+            first = row if row is not None else current
+            count, digest = first["count"], first["digest"]
+            chunk_count = (count + CHUNK_EVENTS - 1) // CHUNK_EVENTS
+            # Only reconstruct an old multi-chunk root if the original IDs still match.
+            merkle_root = None
+            if row is not None and row["chunk_count"] is not None:
+                merkle_root = row["merkle_root"]
+            elif chunk_count == 1:
+                merkle_root = digest
+            elif chunk_count and (count, digest) == (current["count"], current["digest"]):
+                merkle_root = current["merkle_root"]
+            chain = None
+            if prev_chain is not None:
+                chain = hashlib.sha256(f"{prev_chain}\n{day}\n{digest}\n{count}".encode("ascii")).hexdigest()
+
+            if row is None:
+                conn.execute(
+                    "INSERT INTO day_checkpoints "
+                    "(day, count, by_kind_json, digest, rule_version, recorded_at, "
+                    "prev_day, prev_chain, chain, chunk_count, merkle_root) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (day, count, json.dumps(current["by_kind"], sort_keys=True), digest,
+                     current["rule_version"], recorded_at, prev_day, prev_chain, chain, chunk_count, merkle_root),
+                )
+            else:
+                conn.execute(
+                    "UPDATE day_checkpoints SET prev_day = ?, prev_chain = ?, chain = ?, chunk_count = ?, "
+                    "merkle_root = ? WHERE day = ?",
+                    (prev_day, prev_chain, chain, chunk_count, merkle_root, day),
+                )
+            row = conn.execute("SELECT * FROM day_checkpoints WHERE day = ?", (day,)).fetchone()
+            return self._day_checkpoint_row(row)
 
     # PROTOCOL §11.3 — quiet period (6h) inside which kind 13 cosigners
     # may push past the 2/3 trust supermajority that activates a rollback.

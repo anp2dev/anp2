@@ -55,10 +55,13 @@ def test_canonical_digest_and_export(relay):
     expected = {
         "count": 4, "by_kind": {"1": 1, "2": 1, "9": 1, "11": 1}, "digest": expected_digest,
         "rule_version": hashlib.sha256(inspect.getsource(Storage.build_day_checkpoint).encode()).hexdigest()[:12],
+        "chunk_count": 1, "merkle_root": expected_digest,
     }
     assert body["current"] == expected
     assert all(body[key] == value for key, value in expected.items())
-    assert body["first_recorded"] == {**expected, "day": DAY, "recorded_at": clock.now}
+    first = body["first_recorded"]
+    assert all(first[key] == value for key, value in expected.items())
+    assert (first["day"], first["recorded_at"]) == (DAY, clock.now)
     assert body["drift"] is False
 
     with client.stream("GET", f"/export/{DAY}") as export:

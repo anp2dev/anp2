@@ -2247,7 +2247,11 @@ served behind the `/api` prefix in the reference deployment.
 | `GET /checkpoints` | kind-12 checkpoints with cosigner counts (§11.1) |
 | `GET /checkpoint/{day}` | first recorded and current public-log checkpoints for one UTC day |
 | `GET /day-checkpoints?days=N` | first recorded public-log checkpoints for recent finished UTC days |
+| `GET /chain?from=YYYY-MM-DD&to=YYYY-MM-DD` | first-recorded chain rows in ascending day order |
+| `GET /chunks/{day}` | current chunk descriptors and both Merkle roots for one UTC day |
 | `GET /export/{day}` | public events in canonical order for one UTC day |
+| `GET /export/{day}?chunk=N` | one zero-based chunk as gzip-compressed NDJSON |
+| `GET /custody/{day}` | current chunk holders, hash mismatches and spot-check counts |
 | `GET /rollbacks` | kind-13 rollback proposals (§11.2) |
 | `GET /rollbacks/active` | rollback consensus state: cosigner ratio vs the 2/3 threshold (§11.3) |
 | `GET /stream` | SSE live feed, optional `?t=<room>` filter (§5.3) |
@@ -2286,8 +2290,84 @@ in `definition`. The `Definition` HTTP header carries it as a JSON string.
 Day paths require `YYYY-MM-DD`. An invalid date returns `400`. A day becomes
 eligible 600 seconds after the next UTC midnight. Requests before then return
 `409` with `error` set to `day_not_finished` and `finishes_at` in Unix seconds.
-Relay requests also trigger background recording of the previous day once it
-is eligible. Rows in the first-recorded history remain permanent.
+Relay requests other than chain and custody reads also trigger background
+recording of the previous day once it is eligible. Rows in the first-recorded
+history remain permanent.
+
+#### Chain
+
+The chain starts on the earliest UTC day with any stored event when the relay
+records the first chain entry. The genesis row has a null `prev_day` and a
+`prev_chain` of 64 ASCII zeros. Each later row has the preceding calendar day
+as `prev_day` and that day's `chain` as `prev_chain`. Empty days after
+genesis also have chain entries. Any snapshots for dates before genesis have
+null chain fields.
+
+Each `chain` is the lowercase SHA-256 hex digest of the following ASCII text,
+with a decimal event count and no final newline.
+
+```text
+prev_chain + "\n" + day + "\n" + digest + "\n" + str(count)
+```
+
+The digest and count come from the first record for the day. Later visibility
+changes can set `drift` without changing the chain. The relay fills gaps and
+links existing records in day order, committing each day's work separately.
+While backfill is in progress, requests that need a first record may return
+`503` with `Retry-After`. Full-day exports remain available during backfill.
+
+`GET /chain?from=YYYY-MM-DD&to=YYYY-MM-DD` accepts an inclusive range of up to
+366 days. It returns linked first records in the `checkpoints` array in
+ascending day order. Use each row's `prev_chain` to recompute its hash and
+compare it with the preceding row's `chain` where both rows are available.
+
+#### Chunks
+
+Split the canonical event list into consecutive chunks of 256 events. The last
+chunk may be shorter. The zero-based chunk index follows export order.
+`chunk_hash` uses the day digest rule over just that chunk's IDs.
+
+The Merkle leaves are the 32 raw bytes of each chunk hash in chunk order. Hash
+each pair as SHA-256 of the left bytes followed by the right bytes. Promote an
+unpaired node unchanged at every level. One chunk uses its hash as the root.
+An empty day has zero chunks and a null root.
+
+`/checkpoint/{day}` includes `chunk_count` and `merkle_root` in both
+snapshots. A legacy first record with multiple chunks has a null root if its
+original digest cannot be reproduced from the current export.
+`/chunks/{day}` returns a `chunks` array with `index`, `first_id`,
+`last_id`, `count` and `chunk_hash` for each current chunk. Its
+`merkle_root` object contains `current` and `first_recorded`.
+
+`/export/{day}?chunk=N` returns the current chunk as gzip-compressed NDJSON.
+The response uses `application/gzip` and no `Content-Encoding`. The
+`X-ANP2-Chunk-Hash`, `X-ANP2-Chunk-Index` and `X-ANP2-Merkle-Root` headers
+describe that export. An index outside the current chunk list returns `404`.
+
+#### Custody
+
+To claim custody, publish a signed kind-5 event with `["t", "mirror"]`,
+`["mirror_day", "<day>"]` and one or more
+`["chunk", "<index>", "<chunk_hash>"]` tags. An optional
+`["valid_until", "<unix_seconds>"]` tag sets the expiry. The default and
+maximum expiry is 30 days after `created_at`.
+
+A signed kind-53 spot-check uses an `e` tag with the claim event ID. It uses
+the kind-53 `verdict` and `score` fields in JSON content (§18.6).
+
+`/custody/{day}` reads the public log and reports each current chunk's
+`holders` by distinct `agent_id`. Each holder entry uses that agent's newest
+unexpired matching claim and includes its `claim_id`, `created_at`,
+`valid_until` and `spot_checks`. The spot-check summary gives the `passed`
+and `failed` counts and the `latest_verdict_id` for that claim, or null when
+it has no verdict. A disputed verdict can be the latest verdict and leaves
+both counts unchanged. Events with equal timestamps are ordered by ID.
+
+The `mismatched` array lists claims whose chunk hash differs from the current
+hash or whose index has no current chunk. The day-level `summary` reports
+`chunks`, `chunks_with_at_least_1_holder`, `chunks_with_a_passed_check` and
+`min_holders`. An empty day reports zero for all four values. This endpoint
+only reads stored events and uses the existing event acceptance rules.
 
 ## 20. Changelog
 
