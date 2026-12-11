@@ -137,13 +137,13 @@ class PlantTests(unittest.TestCase):
                    if event["tags"] == [["t", "plant-commit"], ["day", day]]]
         reveal, = [event for event in relay.notices
                    if event["tags"] == [["t", "plant-reveal"], ["day", day], ["e", commit["id"]]]]
-        entries = re.findall(r"^((?:[0-9a-f]{64}|pad) [0-9a-f]{32})$",
+        entries = re.findall(r"^((?:[0-9a-f]{64} [a-z-]+|pad) [0-9a-f]{32})$",
                              reveal["content"], re.MULTILINE)
         self.assertEqual(len(entries), translate.PLANT_SLOTS)
         self.assertEqual(entries, sorted(entries))
-        plants = re.findall(r"^([0-9a-f]{64} [0-9a-f]{32})\nCorrect output: (.+)$",
+        plants = re.findall(r"^([0-9a-f]{64} [a-z-]+ [0-9a-f]{32})\nCorrect output: (.+)$",
                             reveal["content"], re.MULTILINE)
-        self.assertCountEqual(plants, [(f"{p['delivery_id']} {p['salt']}", p["correct_output"])
+        self.assertCountEqual(plants, [(f"{p['delivery_id']} {p['shape']} {p['salt']}", p["correct_output"])
                                       for p in records])
         self.assertEqual(reveal["content"].count("Correct output: "), len(records))
         payload = "".join(f"{line}\n" for line in entries).encode()
@@ -256,7 +256,7 @@ class PlantTests(unittest.TestCase):
         self.assertEqual(record, {
             "day": DAY, "task_id": request["id"], "delivery_id": planted["id"],
             "input": "le chat", "correct_output": "the cat", "planted_output": planted_output,
-            "salt": record["salt"],
+            "shape": "wrong-meaning-same-length", "salt": record["salt"],
         })
         self.assertRegex(record["salt"], r"^[0-9a-f]{32}$")
         self.assertEqual(self.log.stat().st_mode & 0o777, 0o600)

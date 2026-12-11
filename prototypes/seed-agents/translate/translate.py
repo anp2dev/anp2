@@ -676,7 +676,7 @@ def _maybe_plant_result(
 
             record = {
                 "day": day, "task_id": request["id"], "input": text,
-                "planted_output": output, "correct_output": correct,
+                "planted_output": output, "correct_output": correct, "shape": "wrong-meaning-same-length",
                 "salt": secrets.token_hex(16),
             }
             with _open_plant_log() as log:
@@ -765,7 +765,8 @@ def _publish_plant_notices(agent: Agent, now: int) -> None:
             if len(records) + len(posts["pads"]) != PLANT_SLOTS:
                 raise ValueError(f"plant records and padding do not match for {day}")
             entries = sorted(
-                [(f"{r['delivery_id']} {r['salt']}\n", r["correct_output"]) for r in records]
+                [(f"{r['delivery_id']} {r.get('shape', 'wrong-meaning-same-length')} {r['salt']}\n", r["correct_output"])
+                 for r in records]
                 + [(f"pad {salt}\n", None) for salt in posts["pads"]]
             )
             if "commit" not in posts:

@@ -149,6 +149,7 @@ def test_publish_reports_lifecycle_even_if_state_write_fails(
     previous = {key: f"Old title|{PREVIOUS_AS_OF}", "l:expired": "Expired|"}
     news.save_item_state(path, previous, PREVIOUS_AS_OF)
     monkeypatch.setattr(news, "ITEM_STATE_PATH", path)
+    monkeypatch.setattr(news, "FIRST_SEEN_PATH", str(tmp_path / "first_seen.json"))
     monkeypatch.setattr(news, "SEEN_PATH", str(tmp_path / "seen.json"))
     monkeypatch.setattr(news, "FEEDS", [("BBC", "https://example.com/rss")])
     monkeypatch.setattr(news, "fetch_feed", lambda url, deadline: (b"feed", None))
@@ -169,12 +170,16 @@ def test_publish_reports_lifecycle_even_if_state_write_fails(
             "lifecycle": "updated",
             "status": "reported",
             "previous": {"title": "Old title", "published": PREVIOUS_AS_OF},
+            "first_seen": None,
         }]
         assert data["lifecycle_basis"] == {
             "previous_as_of": PREVIOUS_AS_OF,
             "rule": (
                 "an updated item is reported again until re-checked; "
                 "an updated item carries previous {title, published} from the prior snapshot; "
+                "first_seen is the as_of of this bot's earliest snapshot holding the item "
+                "(snapshots run about hourly, so it can trail the true appearance by up to an hour; "
+                "null means the item was already present when first_seen tracking began); "
                 "status is always reported from this bot"
             ),
         }
@@ -196,3 +201,15 @@ def test_publish_reports_lifecycle_even_if_state_write_fails(
     )
     agent.publish.assert_called_once()
     assert ("WARN could not persist item snapshot: read only" in capsys.readouterr().out) == write_fails
+
+
+def test_first_seen_marks_new_known_and_pretracking_items(news):
+    a = {"title": "A", "link": "https://x/a", "published": "p1"}
+    b = {"title": "B", "link": "https://x/b", "published": "p2"}
+    prev = {news.headline_key(a): "A|p1"}
+    items = [dict(a), dict(b)]
+    state = news.track_first_seen(items, prev, None, "T1")
+    assert [i["first_seen"] for i in items] == [None, "T1"]
+    items = [dict(a), dict(b, published="p3")]
+    news.track_first_seen(items, prev, state, "T2")
+    assert [i["first_seen"] for i in items] == [None, "T1"]

@@ -6,6 +6,18 @@ import verifier
 
 
 class VerifierReasonTests(unittest.TestCase):
+    def test_short_source_may_collapse_to_one_short_word(self):
+        for source, output in (("maintenant", "now"), ("Malheureusement", "sadly")):
+            with self.subTest(source=source):
+                verdict, reasons = verifier.verify_translation(source, output)
+                self.assertEqual(verdict, "passed", reasons)
+
+    def test_long_source_still_rejects_a_stub(self):
+        verdict, reasons = verifier.verify_translation(
+            "Le chat dort sur le canap\u00e9 pr\u00e8s de la fen\u00eatre", "Cat")
+        self.assertEqual(verdict, "failed")
+        self.assertIn("output too short", " ".join(reasons))
+
     def test_pass_reports_measured_checks(self):
         verdict, reasons = verifier.verify_translation("Le chat", "The cat")
         self.assertEqual(verdict, "passed")

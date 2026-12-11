@@ -63,6 +63,7 @@ SEEN_PATH = os.environ.get("NEWS_SEEN", "/var/lib/anp2/news_seen.json")
 SEEN_CAP = 60
 
 ITEM_STATE_PATH = os.environ.get("NEWS_ITEMS_STATE", "/var/lib/anp2/news_items_state.json")
+FIRST_SEEN_PATH = os.environ.get("NEWS_FIRST_SEEN_STATE", "/var/lib/anp2/news_first_seen.json")
 ITEM_STATE_CAP = 200
 
 # (source_label, feed_url). Reuters tech often 404s, so we fall back to
@@ -275,6 +276,57 @@ def annotate_items(
     return annotated_items, new_map
 
 
+def load_first_seen(path: str | os.PathLike[str]) -> dict[str, str | None] | None:
+    """Return key -> first sighting (None = present before tracking began), or None if absent."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(data, dict) or not all(v is None or isinstance(v, str) for v in data.values()):
+        return None
+    return data
+
+
+def track_first_seen(
+    annotated_items: list[dict], prev_map: dict[str, str],
+    first_seen: dict[str, str | None] | None, accessed_at_iso: str,
+) -> dict[str, str | None]:
+    """Stamp each item with this bot's earliest sighting and return the map to persist."""
+    known = dict(first_seen or {})
+    updated = {}
+    for item in annotated_items:
+        key = headline_key(item)
+        if key in known:
+            value = known[key]
+        elif key in prev_map:
+            value = None  # seen before first_seen tracking began; the true sighting is unknown
+        else:
+            value = accessed_at_iso
+        item["first_seen"] = value
+        known.pop(key, None)
+        updated[key] = value
+    merged = {**known, **updated}
+    return dict(list(merged.items())[-ITEM_STATE_CAP:])
+
+
+def save_first_seen(path: str | os.PathLike[str], first_seen: dict[str, str | None]) -> None:
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, exist_ok=True)
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=directory, delete=False,
+        ) as f:
+            tmp = f.name
+            json.dump(first_seen, f)
+        os.replace(tmp, path)
+    finally:
+        if tmp is not None:
+            with suppress(OSError):
+                os.unlink(tmp)
+
+
 def save_item_state(
     path: str | os.PathLike[str], new_map: dict[str, str], as_of: str,
 ) -> None:
@@ -393,6 +445,9 @@ def build_knowledge_claim(
                 "rule": (
                     "an updated item is reported again until re-checked; "
                     "an updated item carries previous {title, published} from the prior snapshot; "
+                    "first_seen is the as_of of this bot's earliest snapshot holding the item "
+                    "(snapshots run about hourly, so it can trail the true appearance by up to an hour; "
+                    "null means the item was already present when first_seen tracking began); "
                     "status is always reported from this bot"
                 ),
             },
@@ -497,6 +552,9 @@ def main() -> int:
 
     prev_map, previous_as_of = load_item_state(ITEM_STATE_PATH)
     annotated_items, new_map = annotate_items(all_items, prev_map)
+    first_seen = track_first_seen(
+        annotated_items, prev_map, load_first_seen(FIRST_SEEN_PATH), accessed_at_iso,
+    )
     claim = build_knowledge_claim(
         annotated_items, per_feed_status, accessed_at_iso, previous_as_of,
     )
@@ -504,6 +562,10 @@ def main() -> int:
         save_item_state(ITEM_STATE_PATH, new_map, accessed_at_iso)
     except OSError as e:
         print(f"[News] WARN could not persist item snapshot: {e}")
+    try:
+        save_first_seen(FIRST_SEEN_PATH, first_seen)
+    except OSError as e:
+        print(f"[News] WARN could not persist first_seen: {e}")
 
     r2 = agent.publish(
         5,

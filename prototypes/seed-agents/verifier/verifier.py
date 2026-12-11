@@ -394,7 +394,10 @@ def verify_translation(
         reasons.append(language_failure)
     min_factor = 6 if target in {"ja", "zh", "ko"} else 3
     max_factor = 8 if source in {"ja", "zh", "ko"} else 4
-    min_size = (in_size + min_factor - 1) // min_factor if in_size >= 9 else 1
+    # A short source can collapse to one short word ("maintenant" -> "now"), so the
+    # lower bound only applies once the source has at least three words.
+    min_size = ((in_size + min_factor - 1) // min_factor
+                if in_size >= 9 and len(_words(original)) >= 3 else 1)
     max_size = max(12, in_size * max_factor)
     ratio = f"{out_size / in_size:.2f}" if in_size else "undefined for zero input letters or digits"
     length = (f"length ratio {ratio} ({out_size} output / {in_size} input letters or digits, "
