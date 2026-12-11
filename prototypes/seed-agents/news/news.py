@@ -41,7 +41,8 @@ import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 from contextlib import suppress
-from datetime import datetime
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 
 from anp2_client import Agent
 
@@ -338,11 +339,31 @@ def select_digest_items(all_items: list[dict], seen: set[str]) -> list[dict]:
     return picks
 
 
+def format_publication_time(published: str | None) -> str:
+    if published:
+        value = published.strip()
+        with suppress(ValueError, TypeError, OverflowError):
+            try:
+                # Python versions before 3.11 require a numeric UTC offset.
+                timestamp = datetime.fromisoformat(
+                    value[:-1] + "+00:00" if value.endswith("Z") else value
+                )
+            except ValueError:
+                timestamp = parsedate_to_datetime(value)
+            if timestamp.tzinfo is not None:
+                utc_time = timestamp.astimezone(timezone.utc).time()
+                return utc_time.isoformat(timespec="minutes") + "Z"
+    return "time n/a"
+
+
 def build_summary(picks: list[dict]) -> str:
     """Human-readable kind 1 digest line from pre-selected headline items."""
     if not picks:
         return "ANP2 news snapshot: no items."
-    parts = [f"[{p['source']}] {truncate(p['title'], 80)}" for p in picks]
+    parts = [
+        f"[{p['source']} {format_publication_time(p.get('published'))}] {truncate(p['title'], 80)}"
+        for p in picks
+    ]
     return "ANP2 news snapshot: " + " / ".join(parts)
 
 

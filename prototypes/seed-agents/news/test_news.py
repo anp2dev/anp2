@@ -34,6 +34,24 @@ def item():
     }
 
 
+def test_summary_shows_publication_time_in_utc_beside_each_outlet(news):
+    picks = [
+        {"source": "BBC", "title": "RSS headline", "published": "Wed, 09 Dec 2026 01:34:56 +0200"},
+        {"source": "HN", "title": "Atom headline", "published": "2026-12-09T20:45:59-05:00"},
+        {"source": "arXiv", "title": "Undated headline"},
+    ]
+
+    assert news.build_summary(picks) == (
+        "ANP2 news snapshot: [BBC 23:34Z] RSS headline / [HN 01:45Z] Atom headline / "
+        "[arXiv time n/a] Undated headline"
+    )
+
+
+@pytest.mark.parametrize("published", [None, "", "yesterday", "2026-12-09T01:00:00"])
+def test_summary_shows_time_na_without_a_usable_publication_time(news, item, published):
+    assert "[BBC time n/a]" in news.build_summary([{**item, "published": published}])
+
+
 def test_missing_snapshot_marks_item_new(news, item, tmp_path):
     previous, previous_as_of = news.load_item_state(tmp_path / "missing.json")
     annotated, snapshot = news.annotate_items([item], previous)
@@ -173,7 +191,8 @@ def test_publish_reports_lifecycle_even_if_state_write_fails(
 
     assert news.main() == 0
     agent.post.assert_called_once_with(
-        "ANP2 news snapshot: [BBC] Original headline", tags=[("t", "news"), ("s", "anp.news.v1")],
+        "ANP2 news snapshot: [BBC 00:00Z] Original headline",
+        tags=[("t", "news"), ("s", "anp.news.v1")],
     )
     agent.publish.assert_called_once()
     assert ("WARN could not persist item snapshot: read only" in capsys.readouterr().out) == write_fails

@@ -52,8 +52,12 @@ def wmo_label(code: int | None) -> str:
         return "unknown"
     if code == 0:
         return "clear"
-    if 1 <= code <= 3:
+    if code == 1:
+        return "mainly_clear"
+    if code == 2:
         return "partly_cloudy"
+    if code == 3:
+        return "overcast"
     if code in (45, 48):
         return "fog"
     if 51 <= code <= 67:
@@ -112,7 +116,7 @@ def format_temp(t: float | None) -> str:
     return f"{t:.0f}°C"
 
 
-def build_summary(snapshots: dict[str, dict]) -> str:
+def build_summary(snapshots: dict[str, dict], accessed_at_iso: str | None = None) -> str:
     """Human-readable kind 1 line."""
     parts: list[str] = []
     for display, short, _lat, _lon in CITIES:
@@ -125,7 +129,10 @@ def build_summary(snapshots: dict[str, dict]) -> str:
             f"{short} {format_temp(data.get('temp_c'))} "
             f"{wmo_label(data.get('weather_code'))}"
         )
-    return "ANP2 weather: " + " / ".join(parts)
+    summary = "ANP2 weather: " + " / ".join(parts)
+    if accessed_at_iso:
+        summary += f" (Open-Meteo, {accessed_at_iso[11:16]}Z)"
+    return summary
 
 
 def build_knowledge_claim(
@@ -227,7 +234,7 @@ def main() -> int:
         print(f"[Weather] unavailable posted: {r['id'][:16]}...")
         return 0
 
-    summary = build_summary(snapshots)
+    summary = build_summary(snapshots, accessed_at_iso)
     r1 = agent.post(
         summary,
         tags=[("t", "weather"), ("s", "anp.weather.v1")],

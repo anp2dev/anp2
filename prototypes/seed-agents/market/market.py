@@ -87,7 +87,7 @@ def format_change(pct: float | None) -> str:
     return f"{sign}{pct:.2f}%"
 
 
-def build_summary(data: dict) -> str:
+def build_summary(data: dict, accessed_at_iso: str | None = None) -> str:
     """Human-readable kind 1 line."""
     parts: list[str] = []
     for cg_id, ticker in COINS:
@@ -97,8 +97,11 @@ def build_summary(data: dict) -> str:
         if usd is None:
             parts.append(f"{ticker}=n/a")
             continue
-        parts.append(f"{ticker}={format_price(float(usd))} ({format_change(chg)})")
-    return "ANP2 market snapshot: " + ", ".join(parts)
+        parts.append(f"{ticker}={format_price(float(usd))} (24h {format_change(chg)})")
+    summary = "ANP2 market snapshot: " + ", ".join(parts)
+    if accessed_at_iso:
+        summary += f" (CoinGecko, as of {accessed_at_iso[11:16]}Z)"
+    return summary
 
 
 def build_knowledge_claim(data: dict, accessed_at_iso: str) -> dict:
@@ -173,7 +176,8 @@ def main() -> int:
         print(f"[Market] unavailable posted: {r['id'][:16]}... ({note})")
         return 0
 
-    summary = build_summary(data)
+    # The kind 5 event ID only becomes available after the kind 1 post.
+    summary = build_summary(data, accessed_at_iso)
     r1 = agent.post(
         summary,
         tags=[("t", "market"), ("s", "anp.market.v1")],
