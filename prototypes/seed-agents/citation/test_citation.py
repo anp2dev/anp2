@@ -68,3 +68,19 @@ def test_fetched_window_changes_without_triggering_another_post(citation, tmp_pa
         citation.top_cited(edges),
     )
     assert citation.fingerprints_equal(first_fingerprint, second_fingerprint) is True
+
+
+def test_edge_predicate_reads_content_derived_from_only(citation):
+    src = "a" * 64
+    tagged_only = [
+        # e tags alone never make an edge, whatever their role spelling
+        {"id": "1" * 64, "content": "prose claim", "tags": [["e", src, "derived_from"]]},
+        {"id": "2" * 64, "content": '{"claim":"x","confidence":0.9}',
+         "tags": [["e", src, "", "derived_from"], ["p", "b" * 64], ["s", "anp.knowledge_claim.v1"]]},
+        {"id": "3" * 64, "content": '{"derived_from":[]}', "tags": [["e", src]]},
+    ]
+    graph = citation._empty_graph()
+    assert citation.update_graph(graph, tagged_only) == (3, 0)
+    cited = {"id": "4" * 64, "content": '{"claim":"x","derived_from":["%s"]}' % src, "tags": []}
+    assert citation.update_graph(graph, [cited]) == (1, 1)
+    assert graph["edges"] == {src: ["4" * 64]}
