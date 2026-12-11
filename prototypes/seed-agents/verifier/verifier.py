@@ -10,7 +10,7 @@ runs slightly stricter independent checks. Future work: majority-of-verifiers
 aggregation logic.
 
 Verification checks: delivery references, non-empty output, untranslated
-copies and refusal messages, language cues, and length plausibility.
+copies and refusal messages, language cues, length, and French-English word matches.
 
 Verdict: passed/failed with reasons[] explaining why.
 
@@ -41,6 +41,7 @@ REQUEST_LOOKBACK_SEC = 86400  # but pre-fetch kind-50s for the last 24h
 
 CAPABILITY = "verify.result.basic"
 TARGET_CAP = "transform.text.demo"
+TRANSLATION_RULE = "translation-plausibility-v2"
 
 KIND_TASK_REQUEST = 50
 KIND_TASK_RESULT = 52
@@ -93,6 +94,9 @@ def mark_seen(result_id: str) -> None:
 # ---------------------------------------------------------------------------
 # Result-payload helper.
 # ---------------------------------------------------------------------------
+OUTPUT_TEXT_KEYS = ("text", "content", "result", "translation")
+
+
 def extract_output_text(output) -> str:
     """Normalise a kind 52 `output` field to a plain string.
 
@@ -108,7 +112,7 @@ def extract_output_text(output) -> str:
     if isinstance(output, str):
         return output
     if isinstance(output, dict):
-        for key in ("text", "content", "result", "translation"):
+        for key in OUTPUT_TEXT_KEYS:
             v = output.get(key)
             if isinstance(v, str):
                 return v
@@ -158,10 +162,79 @@ LATIN_CUES = {
            "elle", "ils", "je", "merci", "nous", "pour", "sont", "une", "vous"},
     "en": {"and", "are", "for", "from", "hello", "is", "the", "they",
            "this", "thank", "were", "with", "you", "your"},
+    "de": {"danke", "das", "der", "eine", "guten", "hallo", "ich", "ist", "nicht", "und", "wie"},
+    "es": {"buenos", "como", "con", "estas", "gracias", "hola", "los", "para", "por", "una"},
+    "it": {"buona", "ciao", "come", "della", "gli", "grazie", "sono", "tuoi"},
+    "pt": {"voce", "você", "estou", "obrigado", "olá", "porque", "também", "uma"},
 }
 STANDALONE_LATIN_CUES = {
     "fr": {"bonjour", "bonsoir", "demain", "merci", "oui", "salut"},
     "en": {"goodbye", "hello", "tomorrow", "yes"},
+    "de": {"danke", "hallo", "nein"},
+    "es": {"adiós", "gracias", "hola"},
+    "it": {"ciao", "grazie"},
+    "pt": {"obrigado", "olá"},
+}
+
+
+# Match content-bearing words and short idioms, with common paraphrases.
+# Longest source phrases take precedence over their individual words.
+FR_EN = {
+    "bonjour": "hello|hi|hey|howdy|good morning|good day|good afternoon|greetings",
+    "bonsoir": "good evening|hello",
+    "salut": "hi|hello|hey|bye",
+    "au revoir": "goodbye|bye|see you",
+    "merci beaucoup": "thank you|thanks|many thanks",
+    "merci": "thank you|thanks",
+    "de rien": "welcome|no problem|don't mention it|my pleasure",
+    "excusez moi": "excuse me|pardon me|sorry",
+    "pardon": "sorry|pardon|excuse me",
+    "s il vous plait": "please",
+    "oui": "yes|yeah|yep",
+    "non": "no|nope",
+    "bonne nuit": "good night|goodnight",
+    "bon appetit": "enjoy your meal|enjoy|bon appetit",
+    "bonne chance": "good luck|best of luck",
+    "felicitations": "congratulations|congrats|well done",
+    "d accord": "okay|ok|agreed|all right|alright",
+    "aidez moi": "help me|give me a hand|assist me",
+    "je ne comprends pas": "don't understand|do not understand|don't get it",
+    "je vais bien": "fine|doing well|all right|okay|doing good",
+    "comment allez vous": "how are you|how are things|how do you do|how's it going|how are you doing",
+    "comment ca va": "how are you|how are things|how's it going|how are you doing|how is it going|how are you getting on|how do you do|how goes it|you alright|are you alright|how's things|how is everything",
+    "ca va": "how are you|fine|doing well|going well|okay|how's it going",
+    "bien sur": "of course|sure|certainly",
+    "peut etre": "maybe|perhaps|possibly",
+    "il pleut": "rain|rains|raining",
+    "il neige": "snow|snows|snowing",
+    "il fait beau": "sunny|weather|nice out|nice outside",
+    "aujourd hui": "today",
+    "demain": "tomorrow",
+    "hier": "yesterday",
+    "maintenant": "now|right now",
+    "ami": "friend|pal|buddy",
+    "amis": "friends|pals|buddies",
+    "eau": "water",
+    "the": "tea",
+    "cafe": "coffee",
+    "livre": "book",
+    "chat": "cat",
+    "chien": "dog",
+    "voiture": "car|vehicle",
+    "maison": "house|home",
+    "monde": "world",
+    "intelligence artificielle": "artificial intelligence|ai",
+    "question": "question",
+    "reponse": "answer|reply|response",
+    "matin": "morning",
+    "nuit": "night",
+    "je": "i",
+    "manger": "eat|eating|meal",
+    "faim": "hungry|hunger",
+    "besoin": "need|require",
+    "parle": "speak|talk|speaks|talks",
+    "anglais": "english",
+    "francais": "french",
 }
 
 
@@ -199,61 +272,165 @@ def _dominant_script(text: str) -> str | None:
     return None
 
 
-def _language_failure(input_text: str, output_text: str, source: str, target: str) -> str | None:
-    if source == target:
-        return None
+def _check_language(input_text: str, output_text: str, source: str, target: str) -> tuple[str | None, str]:
+    if source and source == target:
+        return f"requested source and target languages are both {source}", ""
     output_script = _dominant_script(output_text)
     target_scripts = LANGUAGE_SCRIPTS.get(target)
+    script = f"dominant output script {output_script or 'undetermined'} (70% threshold)"
+    if target_scripts:
+        script += f", expected {' or '.join(sorted(target_scripts))} for {target}"
     if output_script and target_scripts and output_script not in target_scripts:
         if output_script == _dominant_script(input_text):
-            return "output is still in the source script"
-        return "output script does not match the requested target language"
+            return f"output is still in the source script ({script})", ""
+        return f"output script does not match the requested target language ({script})", ""
     if source in LATIN_CUES and target in LATIN_CUES:
         words = set(re.findall(r"[^\W\d_]+", output_text))
+        source_cues = len(words & LATIN_CUES[source])
+        target_cues = len(words & LATIN_CUES[target])
         standalone_cue = len(words) == 1 and words <= STANDALONE_LATIN_CUES[source]
-        multiple_cues = len(words & LATIN_CUES[source]) >= 2 and not words & LATIN_CUES[target]
+        multiple_cues = source_cues >= 2 and target_cues == 0
+        cues = f"{source_cues} {source} and {target_cues} {target} distinct word cues"
         if standalone_cue or multiple_cues:
-            return "output still appears to be in the source language"
-    return None
+            detail = "one standalone source-language cue" if standalone_cue else cues
+            return f"output still appears to be in the source language ({detail})", ""
+        script += f", {cues}"
+    return None, script
+
+
+def _words(text: str, *, fold_accents: bool = False) -> tuple[str, ...]:
+    # Case-insensitive: "Bonjour" and "Good day" must match "bonjour" / "good day".
+    text = text.lower()
+    if fold_accents:
+        text = "".join(ch for ch in unicodedata.normalize("NFKD", text)
+                       if not unicodedata.combining(ch))
+    return tuple(re.findall(r"[^\W\d_]+", text))
+
+
+FR_EN_PHRASES = {
+    tuple(phrase.split()): tuple(_words(option) for option in options.split("|"))
+    for phrase, options in FR_EN.items()
+}
+FR_MAX_WORDS = max(map(len, FR_EN_PHRASES))
+EN_MAX_WORDS = max(len(option) for options in FR_EN_PHRASES.values() for option in options)
+
+
+def _french_match(source: str, target: str) -> bool:
+    src = _words(source, fold_accents=True)
+    dst = _words(target, fold_accents=True)
+    dst_phrases = {dst[index:index + size] for index in range(len(dst))
+                   for size in range(1, min(len(dst) - index, EN_MAX_WORDS) + 1)}
+
+    phrases = set()
+    index = 0
+    while index < len(src):
+        for size in range(min(FR_MAX_WORDS, len(src) - index), 0, -1):
+            phrase = src[index:index + size]
+            if phrase in FR_EN_PHRASES:
+                # A pronoun alone is weak evidence, except for a one-word request.
+                if phrase != ("je",) or len(src) == 1:
+                    phrases.add(phrase)
+                index += size
+                break
+        else:
+            index += 1
+    if phrases:
+        matches = sum(any(option in dst_phrases for option in FR_EN_PHRASES[phrase])
+                      for phrase in phrases)
+        return matches >= min(2, len(phrases)) and matches * 2 >= len(phrases)
+
+    # For out-of-dictionary text, accept a changed cognate with a distinctive
+    # shared stem. An unchanged name alone does not supply translation evidence.
+    source_words = set(src)
+    stems = {word[:5] for word in source_words if len(word) >= 6}
+    return any(len(word) >= 6 and word not in source_words and word[:5] in stems for word in dst)
+
+
+EN_NEGATION = re.compile(r"\b(not|no|never|nothing|none|nobody|cannot)\b|n['’]t\b", re.I)
+FR_NEGATION = re.compile(r"\b(ne|pas|non|jamais|rien|aucun|aucune|personne|ni)\b|\bn['’]", re.I)
+MEANING_NOTE = "Translation meaning not checked."
+
+
+def _failed(*reasons: str) -> tuple[str, list[str]]:
+    return "failed", [f"{reasons[0]}. {MEANING_NOTE}", *reasons[1:]]
 
 
 def verify_translation(
     input_text: str, output_text: str, source: str = "fr", target: str = "en"
 ) -> tuple[str, list[str]]:
-    if not isinstance(output_text, str) or not _normalized(output_text).strip():
-        return "failed", ["output empty or not a string"]
-    if not input_text.strip():
-        return "failed", ["request input is empty or missing"]
-    if _comparison_text(output_text) == _comparison_text(input_text):
-        return "failed", ["returned the input"]
-    normalized = _normalized(output_text).replace("’", "'")
+    if not isinstance(output_text, str):
+        return _failed(f"output text type is {type(output_text).__name__}, expected str")
+    if not isinstance(input_text, str):
+        return _failed(f"request input type is {type(input_text).__name__}, expected str")
+    original = _normalized(input_text)
+    if not original.strip():
+        return _failed("request input is empty (0 normalized characters after trimming)")
+    normalized = _normalized(output_text)
+    if not normalized.strip():
+        return _failed("output is empty (0 normalized characters after trimming)")
+    comparison = _comparison_text(output_text)
+    if comparison == _comparison_text(input_text):
+        return _failed(f"output equals input after comparison normalization ({len(comparison)} characters)")
+    if len(normalized) > 2000:
+        return _failed(f"output has {len(normalized)} normalized characters (maximum 2000)")
     lines = "\n".join(" ".join(line.split()).strip("*_`") for line in normalized.splitlines())
-    if NON_PERFORMANCE.search(lines):
-        return "failed", ["output declares no translation was performed"]
+    refusal = NON_PERFORMANCE.search(lines.replace("’", "'"))
+    if refusal:
+        return _failed(f"output matches a translation refusal pattern ({refusal.group()!r})")
+
+    in_size = sum(ch.isalnum() for ch in original)
+    out_size = sum(ch.isalnum() for ch in normalized)
+    if out_size == 0:
+        return _failed("output contains 0 letters or digits")
+    letters = [ch for ch in normalized if ch.isalpha()]
+    if not letters:
+        return _failed(f"output contains {out_size} digits and 0 letters")
+    if out_size == 1 and _words(normalized) != ("i",) and _dominant_script(normalized) == "LATIN":
+        return _failed("output contains 1 Latin letter (only the English pronoun 'i' is allowed)")
 
     reasons = []
-    language_failure = _language_failure(input_text, normalized, source, target)
+    language_failure, language_summary = _check_language(original, normalized, source, target)
     if language_failure:
         reasons.append(language_failure)
-    out_len = len(output_text.strip())
-    if input_text:
-        in_len = len(input_text.strip())
-        # very rough plausibility: english tends to be 1x-6x the char count of
-        # a short Demo phrase (kanji is dense). Reject absurd ratios only.
-        if out_len < max(1, in_len // 3):
-            reasons.append(
-                f"output too short ({out_len} chars) vs input ({in_len} chars)"
-            )
-        if out_len > max(50, in_len * 20):
-            reasons.append(
-                f"output too long ({out_len} chars) vs input ({in_len} chars)"
-            )
-    if out_len > 2000:
-        reasons.append("output exceeds 2000 chars (implausible for short phrase)")
+    min_factor = 6 if target in {"ja", "zh", "ko"} else 3
+    max_factor = 8 if source in {"ja", "zh", "ko"} else 4
+    min_size = (in_size + min_factor - 1) // min_factor if in_size >= 9 else 1
+    max_size = max(12, in_size * max_factor)
+    ratio = f"{out_size / in_size:.2f}" if in_size else "undefined for zero input letters or digits"
+    length = (f"length ratio {ratio} ({out_size} output / {in_size} input letters or digits, "
+              f"allowed output {min_size}-{max_size})")
+    if out_size < min_size:
+        reasons.append(f"output too short ({length})")
+    if out_size > max_size:
+        reasons.append(f"output too long ({length})")
+    # The phrase list confirms common wordings but cannot judge rare correct ones:
+    # on 175 independently written correct translations it missed 78. A miss is
+    # reported beside the pass and never fails a delivery on its own.
+    dictionary_note = None
+    if (source, target) == ("fr", "en"):
+        if _french_match(original, normalized):
+            dictionary_note = "phrase-list or cognate wording match found"
+        else:
+            dictionary_note = "wording not in the phrase list (not used to fail)"
 
     if reasons:
-        return "failed", reasons
-    return "passed", ["delivery and translation plausibility checks passed"]
+        return _failed(*reasons)
+    latin = sum(unicodedata.name(ch, "").startswith("LATIN ") for ch in letters)
+    passed = [
+        f"Structural checks found non-empty output ({len(normalized)} normalized characters, maximum 2000) "
+        f"that differs from input and matches no refusal pattern. The output has {latin / len(letters):.0%} "
+        f"Latin letters ({latin}/{len(letters)}), {language_summary}. Measured {length}. {MEANING_NOTE}"
+    ]
+    if dictionary_note:
+        passed.append(dictionary_note)
+    # A matching phrase does not show the meaning survived: "Please don't help me"
+    # matches "aidez-moi". Negation the source does not have is noted, not failed.
+    if (source, target) == ("fr", "en"):
+        if EN_NEGATION.search(normalized) and not FR_NEGATION.search(original):
+            passed.append("negation not present in the source (not used to fail)")
+        else:
+            passed.append("no extra negation cue detected")
+    return "passed", passed
 
 
 # ---------------------------------------------------------------------------
@@ -263,7 +440,7 @@ def _event_body(ev: dict) -> dict:
     try:
         body = json.loads(ev.get("content") or "{}")
         return body if isinstance(body, dict) else {}
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError):
         return {}
 
 
@@ -296,13 +473,7 @@ def _result_targets_cap(ev: dict, cap: str) -> bool:
     for tag in ev.get("tags", []) or []:
         if len(tag) >= 2 and tag[0] in ("t", "cap") and tag[1] == cap:
             return True
-    try:
-        body = json.loads(ev.get("content") or "{}")
-        if isinstance(body, dict) and body.get("cap") == cap:
-            return True
-    except (ValueError, TypeError):
-        pass
-    return False
+    return _event_body(ev).get("cap") == cap
 
 
 def _request_translation(request: dict) -> tuple[str, str, str]:
@@ -335,8 +506,9 @@ def _request_translation(request: dict) -> tuple[str, str, str]:
     if not source and target in LATIN_CUES:
         words = set(re.findall(r"[^\W\d_]+", _normalized(text)))
         source = next((lang for lang, cues in LATIN_CUES.items()
-                       if lang != target and len(words & cues) >= 2
-                       and not words & LATIN_CUES[target]), "")
+                       if lang != target and not words & LATIN_CUES[target]
+                       and (len(words & cues) >= 2 or
+                            (len(words) == 1 and words <= STANDALONE_LATIN_CUES[lang]))), "")
     return text, source, target
 
 
@@ -345,13 +517,24 @@ def verify_result(request: dict, result: dict) -> tuple[str, list[str]]:
     refs = _task_references(result)
     body = _event_body(result)
     if request["kind"] != KIND_TASK_REQUEST or result["kind"] != KIND_TASK_RESULT:
-        return "failed", ["wrong delivery reference: expected a kind 52 and its kind 50"]
-    if any(ref != task_id for ref in refs):
-        return "failed", ["wrong delivery reference: task tags do not match the request"]
+        return _failed(f"request kind {request['kind']} and delivery kind {result['kind']} "
+                       f"(expected {KIND_TASK_REQUEST} and {KIND_TASK_RESULT})")
+    mismatched = sum(ref != task_id for ref in refs)
+    if mismatched:
+        return _failed(f"wrong delivery reference ({mismatched}/{len(refs)} task tags differ from request ID)")
     if body.get("task_id", task_id if refs else None) != task_id:
-        return "failed", ["wrong delivery reference: task_id does not match the request"]
+        return _failed("delivery body has 0 task_id values matching the request (expected 1)")
+    output = body.get("output")
+    if not isinstance(output, str) and not (
+        isinstance(output, dict) and any(isinstance(output.get(key), str) for key in OUTPUT_TEXT_KEYS)
+    ):
+        return _failed(f"delivery output has 0 text strings (output type {type(output).__name__})")
     input_text, source, target = _request_translation(request)
-    return verify_translation(input_text, extract_output_text(body.get("output")), source, target)
+    verdict, reasons = verify_translation(input_text, extract_output_text(output), source, target)
+    if verdict == "passed":
+        reasons[0] = (f"Delivery references valid ({len(refs)} matching task tags and a resolved task_id). "
+                      f"{reasons[0]}")
+    return verdict, reasons
 
 
 def _requester_has_standing(agent: Agent, requester_id: str) -> tuple[bool, str]:
@@ -399,6 +582,31 @@ def _already_verified_by_us(
     return False
 
 
+def publish_verdict(agent: Agent, request: dict, result: dict, verdict: str,
+                    score: float, reasons: list[str]) -> dict:
+    """Attach the rule version to the signed verdict for season scoring."""
+    task_id, result_id = request["id"], result["id"]
+    body = {
+        "task_id": task_id,
+        "result_id": result_id,
+        "verdict": verdict,
+        "score": score,
+        "reasons": reasons,
+        "evidence_event_ids": [],
+        "verifier_kind": "independent",
+        "verifier_capability": CAPABILITY,
+    }
+    tags = [
+        ["e", task_id, "root"],
+        ["e", task_id, "verify"],
+        ["e", result_id, "result"],
+        ["p", result["agent_id"]],
+        ["t", CAPABILITY],
+        ["verifier_rule", TRANSLATION_RULE],
+    ]
+    return agent.publish(KIND_TASK_VERIFY, json.dumps(body, separators=(",", ":")), tags)
+
+
 # ---------------------------------------------------------------------------
 # Main loop.
 # ---------------------------------------------------------------------------
@@ -425,7 +633,7 @@ def main() -> int:
                 "name": CAPABILITY,
                 "description": (
                     "Checks translation delivery references, untranslated copies, "
-                    "refusal messages, language cues, and length plausibility."
+                    "refusal messages, language cues, length, and French-English word matches."
                 ),
                 "input": "kind 52 task.result with cap=transform.text.demo",
                 "output": "kind 53 task.verify with verdict + reasons",
@@ -492,37 +700,7 @@ def main() -> int:
         verdict, reasons = verify_result(request_ev, result_ev)
         score = 1.0 if verdict == "passed" else 0.0
 
-        body = {
-            "task_id": task_id,
-            "result_id": result_id,
-            "verdict": verdict,
-            "score": score,
-            "reasons": reasons,
-            "verifier_kind": "independent",
-            "verifier_capability": CAPABILITY,
-        }
-        if hasattr(agent, "verify_task"):
-            v = agent.verify_task(  # type: ignore[attr-defined]
-                task_id=task_id,
-                result_event_id=result_id,
-                verdict=verdict,
-                score=score,
-                reasons=reasons,
-                provider_agent_id=result_ev["agent_id"],
-                capability=CAPABILITY,
-            )
-        else:
-            tags = [
-                ["e", task_id, "root"],
-                ["e", task_id, "verify"],
-                ["e", result_id, "result"],
-                ["p", result_ev["agent_id"]],
-                ["verdict", verdict],
-                ["cap", CAPABILITY],
-            ]
-            v = agent.publish(
-                KIND_TASK_VERIFY, json.dumps(body, separators=(",", ":")), tags
-            )
+        v = publish_verdict(agent, request_ev, result_ev, verdict, score, reasons)
         print(
             f"[Verifier] verified task={task_id[:16]} result={result_id[:16]} "
             f"-> {v['id'][:16]} verdict={verdict} score={score} reasons={reasons}"

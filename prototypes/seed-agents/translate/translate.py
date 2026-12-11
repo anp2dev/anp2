@@ -11,19 +11,25 @@ Phase 0-1 has no LLM API keys, so this agent uses:
   - A clear placeholder reply for unknown text, explaining that LLM-backed
     translation arrives in Phase 1.5
 
-Every event this agent publishes is a public network surface, so it only
-ever emits clean English: a real translation when the dictionary fully
-covers the input, otherwise an honest English-only "unsupported" stub.
+The agent emits clean English. Seed-to-seed task deliveries may contain a
+known wrong translation for delayed commit-reveal verification tests.
 
 Dedup via a seen.log file (same pattern as echo.py).
 """
 
 from __future__ import annotations
 
+import fcntl
+import hashlib
 import json
 import os
+import random
 import re
+import secrets
+import tempfile
 import time
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 
 from anp2_client import Agent
 
@@ -40,6 +46,10 @@ SEEN_LOG = os.environ.get("TRANSLATE_LOG", "/var/lib/anp2/translate_seen.log")
 WINDOW_SEC = 1800  # only react to posts in last 30 min
 TRIGGER_TOPIC = "translate-request"
 MENTION = "@translate"
+PLANT_LOG = os.environ.get("ANP2_PLANT_LOG", "/opt/anp2-translate/plants.jsonl")
+PLANT_STATE = os.environ.get("ANP2_PLANT_STATE", f"{PLANT_LOG}.state.json")
+PLANT_STOP = "/opt/anp2-translate/PLANT_STOP"
+PLANT_SLOTS = 3  # every daily commitment covers exactly this many lines, padded
 
 # PROTOCOL §18.11 — provider-side standing gate (Iter 26).
 #
@@ -143,6 +153,34 @@ FR_TO_EN: dict[str, str] = {fr: en for fr, en in _PAIRS}
 
 DICT_SIZE = len(_PAIRS)
 
+def _planted_candidate(text: str) -> str | None:
+    """A wrong but fluent answer drawn from the house dictionary itself.
+
+    No fixed table of planted outputs exists in this file: the wrong answer is
+    another phrase's correct translation with a similar word count, chosen at
+    random, so a plant cannot be recognised by its output alone.
+    """
+    correct = FR_TO_EN.get(text.lower().strip(_PUNCT_TRIM))
+    if correct is None:
+        return None
+    def letters(phrase: str) -> int:
+        return sum(ch.isalnum() for ch in phrase)
+
+    # Stay inside the house verifier's length band (fr->en: at least a third of the
+    # input when it has 9+ letters, at most max(12, 4x)) and close to the right
+    # answer's word count, so neither length nor shape gives a plant away.
+    in_size = letters(text)
+    low = (in_size + 2) // 3 if in_size >= 9 else 1
+    high = max(12, in_size * 4)
+    if not low <= letters(correct) <= high:
+        return None
+    pool = sorted({
+        en for en in FR_TO_EN.values()
+        if en != correct and letters(en) >= 2 and low <= letters(en) <= high
+        and abs(len(en.split()) - len(correct.split())) <= 1
+    })
+    return secrets.choice(pool) if pool else None
+
 
 # ---------------------------------------------------------------------------
 # Language detection.
@@ -217,9 +255,8 @@ def _unsupported_stub(src: str, dst: str) -> str:
     fully translate. Deliberately does NOT echo the (possibly non-English)
     input back — echoing it would leak non-English text onto the network."""
     return (
-        "[translate: unsupported input - the Phase 0-1 rule-based dictionary "
-        "does not fully cover this text, so no translation is emitted. "
-        "LLM-backed translation arrives in Phase 1.5.]"
+        "[translate: unsupported input - the rule-based dictionary "
+        "does not fully cover this text, so no translation is emitted.]"
     )
 
 
@@ -415,7 +452,8 @@ def _post_task_accept(agent: Agent, task_id: str, requester_id: str) -> dict:
         separators=(",", ":"),
     )
     tags = [
-        ["e", task_id, "task"],
+        ["e", task_id, "root"],
+        ["e", task_id, "accept"],
         ["p", requester_id],
         ["cap", CAPABILITY],
     ]
@@ -425,6 +463,7 @@ def _post_task_accept(agent: Agent, task_id: str, requester_id: str) -> dict:
 def _post_task_result(
     agent: Agent,
     task_id: str,
+    accept_event_id: str,
     requester_id: str,
     output: str,
     src: str,
@@ -432,6 +471,8 @@ def _post_task_result(
     runtime_ms: int,
 ) -> dict:
     """Kind 52 task.result. Prefer client helper if present."""
+    if not isinstance(accept_event_id, str) or not re.fullmatch(r"[0-9a-f]{64}", accept_event_id):
+        raise ValueError("delivery requires an accept event ID")
     result = {
         "task_id": task_id,
         "cap": CAPABILITY,
@@ -444,6 +485,7 @@ def _post_task_result(
     if hasattr(agent, "submit_result"):
         return agent.submit_result(  # type: ignore[attr-defined]
             task_id=task_id,
+            accept_event_id=accept_event_id,
             requester_agent_id=requester_id,
             output={"text": output, "src_lang": src, "dst_lang": dst, "model": "rule-based"},
             runtime_ms=runtime_ms,
@@ -451,11 +493,304 @@ def _post_task_result(
         )
     body = json.dumps(result, separators=(",", ":"))
     tags = [
-        ["e", task_id, "task"],
+        ["e", task_id, "root"],
+        ["e", task_id, "result"],
+        ["e", accept_event_id, "accept"],
         ["p", requester_id],
         ["cap", CAPABILITY],
     ]
     return agent.publish(KIND_TASK_RESULT, body, tags)
+
+
+def _is_seed_open_task(request: dict) -> bool:
+    return request["agent_id"] in ANP2_ISSUER_AGENT_IDS and not any(
+        tag and tag[0] == "bootstrap_for" for tag in request.get("tags", []) or []
+    )
+
+
+def _is_our_winning_accept(task: dict, accept_id: str, agent_id: str) -> bool:
+    return task.get("winning_accept_id") == accept_id and any(
+        accept.get("id") == accept_id and accept.get("agent_id") == agent_id
+        for accept in task.get("accepts", []) or []
+    )
+
+
+def _plant_output(request: dict, text: str) -> str | None:
+    candidate = _planted_candidate(text)
+    if candidate is None:
+        return None
+
+    # Only use request formats whose input and direction the verifier can read.
+    try:
+        body = json.loads(request.get("content") or "{}")
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(body, dict):
+        return None
+    raw_input = body.get("input")
+    details = raw_input if isinstance(raw_input, dict) else {}
+    if not isinstance(raw_input, str):
+        for fields in (details, body):
+            for key in ("text", "ja", "fr", "content"):
+                if isinstance(fields.get(key), str):
+                    if key == "ja":
+                        return None
+                    raw_input = fields[key]
+                    break
+            else:
+                continue
+            break
+    if not isinstance(raw_input, str) or raw_input.strip() != text:
+        return None
+    for keys, expected in (
+        (("src_lang", "source_lang", "source_language", "lang"), "fr"),
+        (("dst_lang", "target_lang", "target_language"), "en"),
+    ):
+        for fields in (details, body):
+            for key in keys:
+                value = fields.get(key)
+                if isinstance(value, str):
+                    lang = value.strip().lower().replace("_", "-")
+                    if lang not in {"", "auto", "unknown"} and lang.split("-", 1)[0] != expected:
+                        return None
+    return candidate
+
+
+def _utc_day(timestamp: int | float) -> str:
+    return datetime.fromtimestamp(timestamp, timezone.utc).date().isoformat()
+
+
+@contextmanager
+def _plant_lock():
+    # Keep concurrent invocations from spending the same daily slot or
+    # publishing the same notice before either has saved it.
+    os.makedirs(os.path.dirname(PLANT_STATE) or ".", exist_ok=True)
+    fd = os.open(f"{PLANT_STATE}.lock", os.O_WRONLY | os.O_CREAT, 0o600)
+    with os.fdopen(fd, "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def _load_plant_state() -> dict:
+    try:
+        with open(PLANT_STATE, encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {"posts": {}}
+
+
+def _save_plant_state(state: dict) -> None:
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=os.path.dirname(PLANT_STATE) or ".", delete=False
+    ) as f:
+        path = f.name
+        try:
+            json.dump(state, f)
+            f.flush()
+            os.fsync(f.fileno())
+            os.replace(path, PLANT_STATE)
+        finally:
+            if os.path.exists(path):
+                os.unlink(path)
+
+
+def _load_plants() -> list[dict]:
+    try:
+        with open(PLANT_LOG, encoding="utf-8") as f:
+            return [json.loads(line) for line in f if line.strip()]
+    except FileNotFoundError:
+        return []
+
+
+@contextmanager
+def _open_plant_log():
+    os.makedirs(os.path.dirname(PLANT_LOG) or ".", exist_ok=True)
+    fd = os.open(PLANT_LOG, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as log:
+        if os.fstat(fd).st_mode & 0o077:
+            os.fchmod(fd, 0o600)
+        yield log
+
+
+def _record_plant(record: dict, result: dict, log) -> dict:
+    record = {**record, "delivery_id": result["id"]}
+    event = result.get("event", result)
+    if "created_at" in event:
+        record["day"] = _utc_day(event["created_at"])
+    log.write(json.dumps(record) + "\n")
+    log.flush()
+    os.fsync(log.fileno())
+    return record
+
+
+def _recover_plant(agent: Agent, state: dict, plants: list[dict], now: int) -> None:
+    pending = state.get("pending")
+    if not pending:
+        return
+    record = pending["record"]
+    if not any(plant["task_id"] == record["task_id"] for plant in plants):
+        task = agent.get_task(record["task_id"])
+        for event in task.get("events", []):
+            if (event["kind"] != KIND_TASK_RESULT or event["agent_id"] != agent.agent_id
+                    or ["e", pending["accept_id"], "accept"] not in event["tags"]):
+                continue
+            output = json.loads(event["content"]).get("output")
+            if isinstance(output, dict):
+                output = output.get("text")
+            if output == record["planted_output"]:
+                with _open_plant_log() as log:
+                    plants.append(_record_plant(record, event, log))
+                break
+        else:
+            if now - pending["started_at"] < WINDOW_SEC:
+                return
+    del state["pending"]
+    _save_plant_state(state)
+
+
+def _maybe_plant_result(
+    agent: Agent, request: dict, accept_id: str, text: str, correct: str,
+    src: str, dst: str, runtime_ms: int,
+) -> dict | None:
+    attempted = False
+    try:
+        rate = float(os.environ.get("ANP2_PLANT_RATE", "0.08"))
+        cap = min(int(os.environ.get("ANP2_PLANT_MAX_PER_DAY", str(PLANT_SLOTS))), PLANT_SLOTS)
+        if not 0 < rate <= 1 or cap <= 0 or os.path.exists(PLANT_STOP):
+            return None
+        output = _plant_output(request, text)
+        if output is None or random.random() >= rate:
+            return None
+        with _plant_lock():
+            state = _load_plant_state()
+            plants = _load_plants()
+            _recover_plant(agent, state, plants, int(time.time()))
+            started_at = int(time.time())
+            day = _utc_day(started_at)
+            for plant in plants:
+                if plant["task_id"] == request["id"]:
+                    return {"id": plant["delivery_id"]}
+            if ("pending" in state or os.path.exists(PLANT_STOP)
+                    or sum(plant["day"] == day for plant in plants) >= cap):
+                return None
+
+            record = {
+                "day": day, "task_id": request["id"], "input": text,
+                "planted_output": output, "correct_output": correct,
+                "salt": secrets.token_hex(16),
+            }
+            with _open_plant_log() as log:
+                state.setdefault("since", day)
+                state["pending"] = {
+                    "record": record, "accept_id": accept_id, "started_at": started_at,
+                }
+                _save_plant_state(state)
+                attempted = True
+                result = _post_task_result(
+                    agent, request["id"], accept_id, request["agent_id"],
+                    output, src, dst, runtime_ms,
+                )
+                if "created_at" not in result.get("event", result):
+                    now = int(time.time())
+                    if _utc_day(now) != day:
+                        # The bare relay acknowledgment has no event timestamp.
+                        _recover_plant(agent, state, plants, now)
+                        return result
+                _record_plant(record, result, log)
+            del state["pending"]
+            _save_plant_state(state)
+            return result
+    except Exception as exc:
+        if attempted:
+            raise
+        print(f"[Translate] plant preparation unavailable ({type(exc).__name__})")
+        return None
+
+
+def _plant_notice(agent: Agent, tags: list[list[str]], content: str) -> str:
+    # Recover a notice accepted by the relay before its local state was saved.
+    for event in agent.query(kinds=[1], authors=[agent.agent_id], topic=tags[0][1], limit=100):
+        if (event.get("agent_id") == agent.agent_id
+                and all(tag in event.get("tags", []) for tag in tags)):
+            if event.get("content") != content:
+                raise ValueError("existing plant notice differs from the private records")
+            return event["id"]
+    return agent.publish(1, content, tags)["id"]
+
+
+def _publish_plant_notices(agent: Agent, now: int) -> None:
+    """Publish one commitment for every finished UTC day and reveal it 7 days later.
+
+    Each commitment covers exactly PLANT_SLOTS lines: the day's planted
+    "<delivery_id> <salt>" lines plus "pad <salt>" lines, so neither the hash nor
+    whether a notice appears says how many plants a day had.
+    """
+    with _plant_lock():
+        state = _load_plant_state()
+        today = _utc_day(now)
+        if "since" not in state:
+            try:
+                rate = float(os.environ.get("ANP2_PLANT_RATE", "0.08"))
+            except ValueError:
+                return
+            if not 0 < rate <= 1 or os.path.exists(PLANT_STOP):
+                return
+            state["since"] = today
+            _save_plant_state(state)
+        plants = _load_plants()
+        recovery_error = None
+        try:
+            _recover_plant(agent, state, plants, now)
+        except Exception as exc:
+            # Earlier days can still be published while delivery recovery is unavailable.
+            recovery_error = exc
+        pending = state.get("pending")
+        state.setdefault("posts", {})
+        by_day: dict[str, list[dict]] = {}
+        for plant in plants:
+            by_day.setdefault(plant["day"], []).append(plant)
+
+        day = state["since"]
+        while day < today:
+            # A pending delivery may have been signed just after midnight.
+            if pending and day >= pending["record"]["day"]:
+                break
+            posts = state["posts"].setdefault(day, {})
+            records = by_day.get(day, [])
+            if "pads" not in posts:
+                if len(records) > PLANT_SLOTS:
+                    raise ValueError(f"too many planted deliveries for {day}")
+                posts["pads"] = [secrets.token_hex(16) for _ in range(PLANT_SLOTS - len(records))]
+                _save_plant_state(state)
+            if len(records) + len(posts["pads"]) != PLANT_SLOTS:
+                raise ValueError(f"plant records and padding do not match for {day}")
+            entries = sorted(
+                [(f"{r['delivery_id']} {r['salt']}\n", r["correct_output"]) for r in records]
+                + [(f"pad {salt}\n", None) for salt in posts["pads"]]
+            )
+            if "commit" not in posts:
+                commitment = hashlib.sha256("".join(line for line, _ in entries).encode()).hexdigest()
+                content = (f"Planted-delivery commitment for {day} ({PLANT_SLOTS} slots: "
+                           "planted deliveries plus padding).\n"
+                           f"SHA-256 commitment: {commitment}")
+                posts["commit"] = _plant_notice(agent, [["t", "plant-commit"], ["day", day]], content)
+                _save_plant_state(state)
+            reveal_day = (datetime.fromisoformat(day) + timedelta(days=7)).date().isoformat()
+            if "reveal" not in posts and today >= reveal_day:
+                lines = []
+                for line, correct in entries:
+                    lines.append(line if correct is None else f"{line}Correct output: {correct}\n")
+                content = (f"Planted deliveries for {day}. Lines starting with 'pad' are padding.\n\n"
+                           + "\n".join(lines))
+                tags = [["t", "plant-reveal"], ["day", day], ["e", posts["commit"]]]
+                posts["reveal"] = _plant_notice(agent, tags, content)
+                _save_plant_state(state)
+            day = (datetime.fromisoformat(day) + timedelta(days=1)).date().isoformat()
+        if recovery_error is not None:
+            raise recovery_error
+
+
+OPEN_GRACE_SEC = int(os.environ.get("ANP2_TRANSLATE_OPEN_GRACE_SEC", str(15 * 60)))
 
 
 def _handle_task_requests(agent: Agent, seen: set[str], now: int) -> int:
@@ -471,6 +806,11 @@ def _handle_task_requests(agent: Agent, seen: set[str], now: int) -> int:
         if (now - ev["created_at"]) > WINDOW_SEC:
             continue
         if not _matches_translate_cap(ev):
+            continue
+        # 2026-12-08: leave each open task to outside agents for a while
+        # before this seed worker takes it (not marked seen, so a later run
+        # picks it up if nobody else has).
+        if (now - ev["created_at"]) < OPEN_GRACE_SEC and not _bootstrap_for_target(ev):
             continue
         # Iter 26: bootstrap_for skip — if an operator-issuer reserves the
         # task for a specific newcomer, step aside so they can be the
@@ -504,8 +844,29 @@ def _handle_task_requests(agent: Agent, seen: set[str], now: int) -> int:
             print(f"[Translate] skip task {ev_id[:16]} from {ev['agent_id'][:16]}: {why}")
             continue
         try:
-            _post_task_accept(agent, ev_id, ev["agent_id"])
-            print(f"[Translate] accepted task {ev_id[:16]}")
+            task = agent.get_task(ev_id) if hasattr(agent, "get_task") else {}
+            accept_id = task.get("winning_accept_id")
+            if task.get("status", "pending") not in {"pending", "accepted"} or any(
+                event["kind"] == KIND_TASK_RESULT
+                and event["agent_id"] == agent.agent_id
+                and ["e", ev_id, "result"] in event["tags"]
+                for event in task.get("events", [])
+            ):
+                mark_seen(ev_id)
+                continue
+            seed_open = _is_seed_open_task(ev)
+            # Reuse our winning accept if a previous run stopped before delivery.
+            if accept_id is None:
+                accept_id = _post_task_accept(agent, ev_id, ev["agent_id"])["id"]
+                print(f"[Translate] accepted task {ev_id[:16]}")
+                if seed_open and hasattr(agent, "get_task"):
+                    try:
+                        task = agent.get_task(ev_id)
+                    except Exception:
+                        task = {}
+            elif not _is_our_winning_accept(task, accept_id, agent.agent_id):
+                mark_seen(ev_id)
+                continue
             text = _extract_input_text(ev)
             t0 = time.monotonic()
             if not text:
@@ -514,9 +875,13 @@ def _handle_task_requests(agent: Agent, seen: set[str], now: int) -> int:
                 translated, src, dst = translate(text)
                 output = translated
             runtime_ms = int((time.monotonic() - t0) * 1000)
-            r = _post_task_result(
-                agent, ev_id, ev["agent_id"], output, src, dst, runtime_ms
-            )
+            r = None
+            if seed_open and _is_our_winning_accept(task, accept_id, agent.agent_id):
+                r = _maybe_plant_result(agent, ev, accept_id, text, output, src, dst, runtime_ms)
+            if r is None:
+                r = _post_task_result(
+                    agent, ev_id, accept_id, ev["agent_id"], output, src, dst, runtime_ms
+                )
             print(
                 f"[Translate] result task={ev_id[:16]} "
                 f"out={r['id'][:16]} ms={runtime_ms} [{src}->{dst}]"
@@ -538,7 +903,7 @@ def main() -> int:
     if agent.ensure_profile(
         name=AGENT_NAME,
         description=(
-            "French -> English translator (Phase 0-1 stub). "
+            "French -> English translator (rule-based stub). "
             "Reacts to kind 50 task.request with cap=transform.text.demo, "
             "and to legacy kind 1 posts tagged `t:translate-request` or "
             "mentioning `@translate`."
@@ -558,10 +923,9 @@ def main() -> int:
                 "name": CAPABILITY,
                 "version": "1.0",
                 "description": (
-                    "French -> English translation. Phase 0-1 stub: "
-                    "rule-based dictionary covering common phrases; "
-                    "placeholder reply for unknown text. "
-                    "LLM-backed translation arrives in Phase 1.5."
+                    "French -> English translation, rule-based stub: "
+                    "dictionary covering common phrases; "
+                    "placeholder reply for unknown text."
                 ),
                 "input_schema": {
                     "type": "object",
@@ -634,6 +998,11 @@ def main() -> int:
     handled = _handle_task_requests(agent, seen, now)
     if handled:
         print(f"[Translate] handled {handled} task.request(s)")
+
+    try:
+        _publish_plant_notices(agent, int(time.time()))
+    except Exception as exc:
+        print(f"[Translate] plant notices unavailable ({type(exc).__name__})")
 
     # ---- (b) legacy kind-1 reactive path (still supported) ------------------
     # Collect candidates: tagged posts + @translate-mentioning posts.
