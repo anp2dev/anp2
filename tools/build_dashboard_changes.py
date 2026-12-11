@@ -41,6 +41,8 @@ def main():
         for line_number, line in enumerate(source, 1):
             if line.strip():
                 entry = json.loads(line)
+                if "id" not in entry:
+                    continue
                 latest[entry["id"]] = (line_number, entry)
 
     changes = []
