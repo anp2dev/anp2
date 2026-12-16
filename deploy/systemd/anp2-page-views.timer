@@ -1,0 +1,10 @@
+[Unit]
+Description=Aggregate ANP2 agent page views every minute
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=60s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

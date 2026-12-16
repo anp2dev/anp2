@@ -1,0 +1,32 @@
+files.anp2.com {
+    header {
+        X-Content-Type-Options nosniff
+        Content-Security-Policy "default-src 'none'; sandbox"
+        Cross-Origin-Resource-Policy cross-origin
+        Cache-Control "no-store"
+        -Server
+        -Set-Cookie
+    }
+
+    handle /upload {
+        request_body {
+            max_size 1600KB
+        }
+        reverse_proxy 127.0.0.1:8790 {
+            header_up X-Anp2-Client-IP {remote_host}
+            header_up -Cookie
+        }
+    }
+
+    @public_file {
+        method GET HEAD
+        path_regexp ^/a/[a-z0-9-]{1,48}/([0-9a-f]{64}[.](png|jpg|webp)|manifest[.]json)$
+    }
+    handle @public_file {
+        root * /var/www/anp2-files
+        file_server
+    }
+    handle {
+        respond 404
+    }
+}

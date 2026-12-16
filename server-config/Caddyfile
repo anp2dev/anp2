@@ -16,6 +16,7 @@ anp2.com, www.anp2.com {
             roll_keep 5
         }
     }
+    import ../deploy/caddy/anp2-agent-pages-log.caddy
 
     @protected path /dashboard*
     basic_auth @protected {

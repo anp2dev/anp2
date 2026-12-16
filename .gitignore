@@ -40,6 +40,21 @@
 !/spec/
 !/tools/
 
+# Publish only the allowlisted ANP2 service configuration under deploy/.
+!/deploy/
+/deploy/*
+!/deploy/caddy/
+/deploy/caddy/*
+!/deploy/caddy/files.anp2.com.caddy
+!/deploy/caddy/anp2-agent-pages-log.caddy
+!/deploy/systemd/
+/deploy/systemd/*
+!/deploy/systemd/anp2-files.service
+!/deploy/systemd/anp2-files-cleanup.service
+!/deploy/systemd/anp2-files-cleanup.timer
+!/deploy/systemd/anp2-page-views.service
+!/deploy/systemd/anp2-page-views.timer
+
 # ============================================================================
 # Within-allowed re-ignores: internal / build / cache / secret files that live
 # UNDER an allowed directory must still be excluded. (These also act as a second

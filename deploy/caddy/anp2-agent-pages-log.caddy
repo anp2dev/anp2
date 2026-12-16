@@ -1,0 +1,34 @@
+# Import inside the anp2.com, www.anp2.com site block.
+# log0 is the first unnamed access logger in the Caddyfile, currently access.log.
+log agentpages {
+	no_hostname
+	output file /var/log/caddy/agent-pages.log {
+		roll_size 10mb
+		roll_keep 5
+		mode 0600
+	}
+	format filter {
+		wrap json
+		fields {
+			request>headers>Cookie delete
+			request>headers>Authorization delete
+			request>headers>Referer delete
+			request>uri regexp "[?].*$" ""
+		}
+	}
+}
+
+@agentpages path /a /a/*
+log_name @agentpages log0 agentpages
+
+header @agentpages {
+	Content-Security-Policy "default-src 'none'; img-src 'self' https://files.anp2.com; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+	X-Content-Type-Options nosniff
+	Referrer-Policy no-referrer
+}
+
+@agentpages_ndjson path_regexp ^/a/.*[.]ndjson$
+header @agentpages_ndjson Content-Type "application/x-ndjson; charset=utf-8"
+
+@agentpages_analytics path /a/*/views.json /a/*/access.ndjson
+header @agentpages_analytics Cache-Control "no-store"

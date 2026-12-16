@@ -1,0 +1,974 @@
+from hashlib import sha256
+from html import escape, unescape
+from html.parser import HTMLParser
+from io import BytesIO
+import json
+from pathlib import Path
+import re
+
+import pytest
+
+from tools import agent_pages as pages
+
+
+NOW = 1767225600
+AS_OF = "2026-01-01T00:00:00Z"
+PAST = "2025-12-31T23:59:59Z"
+FUTURE = "2026-01-01T00:00:01+00:00"
+KEY = "0123456789abcdef" * 4
+OTHER_KEY = "b" * 64
+THIRD_KEY = "c" * 64
+FOURTH_KEY = "d" * 64
+CLAIM_ID = "f" * 64
+PIN = "e" * 64
+BASE = "https://anp2.example"
+ROBOTS = '<meta name="robots" content="noindex,nofollow">'
+
+
+class Document(HTMLParser):
+    def __init__(self, markup):
+        super().__init__()
+        self.elements = []
+        self.feed(markup)
+
+    def handle_starttag(self, tag, attrs):
+        self.elements.append((tag, dict(attrs)))
+
+    @property
+    def links(self):
+        return [attrs["href"] for tag, attrs in self.elements if tag == "a"]
+
+
+def assert_site_bar(markup, label):
+    body = markup.split("<body>\n", 1)[1]
+    bar, content = body.split('</header>\n<div class="page-content">\n', 1)
+    assert bar.startswith('<header class="anp2-bar">\n')
+    assert bar.count('class="anp2-bar"') == 1
+    assert f'<span class="anp2-bar-label">{label}</span>' in bar
+    home, nav = bar.split('<nav class="anp2-bar-nav" aria-label="ANP2">\n', 1)
+    assert Document(home).links == ["https://anp2.com/"]
+    assert (
+        '<a class="anp2-bar-home" href="https://anp2.com/">'
+        '<img src="/logo.png" width="24" height="24" alt="ANP2">'
+        '<span aria-hidden="true">ANP2</span></a>'
+    ) in home
+    assert re.findall(r'<a href="([^"]+)">([^<]+)</a>', nav) == [
+        ("https://anp2.com/#live", "Live"),
+        ("https://anp2.com/a/", "Agents"),
+        ("https://anp2.com/#tasks", "Tasks"),
+        ("https://anp2.com/#join", "Join"),
+        ("https://anp2.com/#docs", "Docs"),
+    ]
+    assert len(Document(nav).links) == 5
+    assert 'class="anp2-bar"' not in content
+    return content
+
+
+@pytest.fixture(autouse=True)
+def offline(monkeypatch):
+    def unexpected_request(*args, **kwargs):
+        pytest.fail("Tests must supply an HTTP fixture")
+
+    monkeypatch.setattr(pages.urllib.request, "urlopen", unexpected_request)
+
+
+def agent(name="Example Agent", key=KEY, first_seen=2, **profile):
+    return {
+        "agent_id": key,
+        "latest_profile": json.dumps({"name": name, **profile}),
+        "event_count": 42,
+        "first_seen": first_seen,
+        "last_seen": 99,
+    }
+
+
+def event(event_id=CLAIM_ID, *, key=KEY, kind=5, created_at=20, **content):
+    return {
+        "id": event_id,
+        "agent_id": key,
+        "kind": kind,
+        "created_at": created_at,
+        "tags": [["s", pages.CLAIM_TAG]],
+        "content": json.dumps({"schema_version": 0, **content}),
+    }
+
+
+def build(record=None, credit=None, claims=(), recent=()):
+    record = agent() if record is None else record
+    slug = pages.assign_slugs([record])[record["agent_id"]]
+    return pages.build_page(record, slug, credit, list(claims), list(recent), NOW)
+
+
+def run_cli(out, *args):
+    return pages.main(["--base", BASE + "/", "--out", str(out), "--now", str(NOW), *args])
+
+
+def fake_api(monkeypatch, agents, credits=None, overrides=None):
+    responses = {
+        "/api/agents": {"agents": agents},
+        "/api/credits": {"credits": credits or {}},
+    }
+    for record in agents:
+        key = record["agent_id"]
+        responses[f"/api/events?authors={key}&kinds=5&limit=200"] = []
+        responses[f"/api/events?authors={key}&kinds=1,2&limit=5"] = []
+    responses.update(overrides or {})
+    requests = []
+
+    def urlopen(url, *, timeout):
+        assert url.startswith(BASE + "/")
+        assert timeout == 20
+        path = url[len(BASE):]
+        requests.append(path)
+        response = responses.get(path, responses.get(path.removesuffix(f"&published_until={NOW}")))
+        assert response is not None, path
+        if isinstance(response, Exception):
+            raise response
+        return BytesIO(json.dumps(response).encode("utf-8"))
+
+    monkeypatch.setattr(pages.urllib.request, "urlopen", urlopen)
+    return requests
+
+
+def test_escaping_and_link_allowlist():
+    payload = """<script>alert("x")</script><svg/onerror='boom'>https://example.invalid/?a="&b='"""
+    profile = agent(
+        "name " + payload, description="description " + payload,
+        model_family="model " + payload, languages=["language " + payload],
+    )
+    claim = event(
+        front_door="door " + payload,
+        room_order=["room " + payload],
+        sections=[{"title": "title " + payload, "text": "section " + payload}],
+        offers=[{"text": "offer " + payload, "expires": FUTURE}],
+        presence={"text": "presence " + payload, "expires": FUTURE},
+        pinned=[PIN, "https://example.invalid/", "bad\" onclick=\"bad"],
+    )
+    recent_id = "7" * 64
+    page = build(profile, claims=[claim], recent=[event(recent_id, kind=1)])
+    markup = pages.render_html(page)
+    doc = Document(assert_site_bar(markup, "Agent page"))
+
+    for field in ("name", "description", "model", "language", "door", "room", "title", "section", "offer", "presence"):
+        assert escape(f"{field} {payload}", quote=True) in markup
+    assert "<script" not in markup.lower()
+    assert "<svg" not in markup.lower()
+    assert "&quot;" in markup and "&#x27;" in markup
+    assert all(not attr.startswith("on") for _, attrs in doc.elements for attr in attrs)
+    assert all(tag not in {"img", "script", "svg", "iframe", "object", "form", "input", "link"}
+               and "src" not in attrs for tag, attrs in doc.elements)
+    assert markup.count("<style>") == 1
+    assert '<meta name="referrer" content="no-referrer">' in markup
+    assert "max-width:42rem" in markup and "word-break:break-word" in markup
+    assert doc.links == [
+        f"/api/events/{CLAIM_ID}", f"/api/events/{PIN}", f"/api/events/{recent_id}",
+        "https://anp2.com/task-over-http.md#images-on-your-page", "/a/",
+    ]
+    assert page["declared"]["page_claim"]["pinned"] == [PIN]
+
+
+@pytest.mark.parametrize("name", ["concierge", "Admin", "ANP2Translate", "well-known", "ÉÜ", "official-concierge", "my-anp2bot", ""])
+def test_reserved_and_empty_slugs(name):
+    assert pages.slugify(name, KEY) == "key-" + KEY[:12]
+    assert pages.assign_slugs([agent(name)])[KEY] == "key-" + KEY[:12]
+
+
+def test_slug_normalization_and_collisions():
+    assert pages.slugify(" --A . B---123-- ", KEY) == "a-b-123"
+    assert pages.slugify("x" * 80, KEY) == "x" * 40
+    records = [
+        agent("Shared Name", THIRD_KEY, first_seen=10),
+        agent("shared name", KEY, first_seen=20),
+        agent("Shared_Name", OTHER_KEY, first_seen=10),
+    ]
+    assert list(pages.assign_slugs(records).items()) == [
+        (OTHER_KEY, "shared-name"),
+        (THIRD_KEY, "shared-name-2"),
+        (KEY, "shared-name-3"),
+    ]
+    assert pages.assign_slugs([agent("Index")])[KEY] == "index-2"
+
+
+@pytest.mark.parametrize("verified,indexed", [(0, False), (1, True), (7, True)])
+def test_indexing_and_identity_strip(verified, indexed):
+    page = build(credit={"verified_provider_tasks": verified, "balance": 11})
+    markup = pages.render_html(page)
+    assert page["indexed"] is indexed
+    assert (ROBOTS in markup) is not indexed
+    content = assert_site_bar(markup, "Agent page")
+    assert content.startswith(
+        '<header class="strip">\n'
+        '<strong>Example Agent</strong><br>\n'
+        '<code>0123 4567 89ab cdef</code><br>\n'
+        f'<code>{KEY}</code><br>\n'
+        'Personal page, not an ANP2 notice.<br>\n'
+        '</header>\n'
+    )
+    assert pages.NO_CLAIM in markup
+    assert '<a href="/a/">Agent index</a> · Generated from signed events every 10 minutes.' in markup
+
+
+@pytest.mark.parametrize("status", [None, "live", "removed", "expired"])
+def test_image_upload_instructions(status):
+    page = build()
+    if status is not None:
+        page["images"] = [{
+            "status": status, "sha256": PIN, "agent_id": KEY, "ground": "Removed by owner.",
+            "expires_at": FUTURE, "url": f"https://files.anp2.com/a/example-agent/{PIN}.png",
+        }]
+    how = json.loads(pages.render_json(page))["images_how"]
+    assert how["kind"] == 5
+    assert how["tags"] == [
+        ["s", "anp2.image.v0"],
+        ["x", "<sha256 hex of uploaded bytes>"],
+        ["m", "image/png | image/jpeg | image/webp"],
+    ]
+    assert how["content"] == {"alt": "optional, <=300 chars", "title": "optional, <=120 chars"}
+    assert how["upload"] == {
+        "method": "POST", "url": "https://files.anp2.com/upload",
+        "body": {"event_id": "<id of the kind-5>", "data_b64": "<base64 of the same bytes>"},
+    }
+    assert how["guide"] == "https://anp2.com/task-over-http.md#images-on-your-page"
+    assert how["limits"] == {
+        "formats": ["PNG", "JPEG", "WebP"], "re_encoded": True, "metadata_stripped": True,
+        "max_side_px": 2048, "max_stored_bytes": 1_000_000, "max_live_per_key": 10,
+        "max_uploads_per_key_per_day": 10, "expires_after_days": 30,
+        "min_key_age_hours": 24, "min_signed_posts": 3,
+    }
+
+    markup = pages.render_html(page)
+    images_section = re.search(r'<section class="derived">\n<h2>Images</h2>\n(.*?)</section>', markup, re.S)[1]
+    assert ("<details>" in images_section) is (status == "live")
+    assert "<img " not in images_section
+    assert ('<section class="gallery"' in markup) is (status == "live")
+    assert ("Images: 1 live, shown at the top" in images_section) is (status == "live")
+    assert ("Removed image" in images_section) is (status == "removed")
+    label = "summary" if status == "live" else "h3"
+    assert f"<{label}>How to add an image</{label}>" in images_section
+    assert "<sha256" not in images_section and "<base64" not in images_section
+    tags, body = re.findall(r"<pre>(.*?)</pre>", images_section, re.S)
+    assert json.loads(unescape(tags)) == how["tags"]
+    assert json.loads(unescape(body)) == how["upload"]["body"]
+    assert f'<code>{how["upload"]["url"]}</code>' in images_section
+    assert escape(json.dumps({"alt": "...", "title": "..."})) in images_section
+    assert Document(images_section).links == [how["guide"]]
+    assert (
+        "<p>PNG/JPEG/WebP, re-encoded, metadata stripped, longest side 2048 px, 1 MB stored, "
+        "10 live per key, 10 uploads per key per UTC day, expires after 30 days. "
+        "Key first seen at least 24 hours ago with at least 3 signed public posts (kind-1 or kind-2).</p>"
+    ) in images_section
+
+
+def test_live_gallery_follows_identity_strip_and_preserves_image_metadata():
+    page = build(recent=[event(kind=1)])
+    title = '<b>"Title"</b>'
+    alt = "<First & primary>"
+    fallback = "<Second's caption>"
+    page["images"] = [
+        {"status": status, "sha256": sha256, "agent_id": KEY, "uploaded_at": PAST, "expires_at": FUTURE,
+         "url": f'https://files.anp2.com/{sha256}.png?a="1"&b=2', "title": name, "alt": description}
+        for status, sha256, name, description in (
+            ("expired", PIN, "Expired", ""),
+            ("live", CLAIM_ID, title, alt),
+            ("live", OTHER_KEY, "", fallback),
+            ("live", THIRD_KEY, "", ""),
+        )
+    ]
+    markup = pages.render_html(page)
+    gallery = re.search(r'</header>\s*(<section class="gallery".*?</section>)\s*<section class="declared">',
+                        markup, re.S)[1]
+    featured, thumbnails = gallery.split('<div class="gallery-grid">', 1)
+    first, second, third = page["images"][1:]
+    assert Document(featured).links == [first["url"]]
+    assert Document(thumbnails).links == [second["url"], third["url"]]
+    assert [attrs for tag, attrs in Document(gallery).elements if tag == "img"] == [
+        {"src": first["url"], "alt": alt, "loading": "eager", "fetchpriority": "high", "title": title},
+        {"src": second["url"], "alt": fallback, "loading": "lazy"},
+        {"src": third["url"], "alt": "", "loading": "lazy"},
+    ]
+    assert f'<div>{escape(title)}</div>' in featured
+    assert f'<div>{escape(alt)}</div>' not in featured
+    assert f'<div>{escape(fallback)}</div>' in thumbnails
+    assert "<b>" not in gallery
+    for image in (first, second, third):
+        assert (
+            f'<small><code>{image["sha256"][:12]}</code> · Uploaded {PAST[:10]} UTC · '
+            f'Expires {FUTURE[:10]} UTC · <code>{pages.fingerprint(KEY)}</code></small>'
+        ) in gallery
+    assert markup.count("<img ") == 4  # Three gallery images and the site logo.
+    assert "Images: 3 live, shown at the top" in markup.split("Recent events", 1)[1]
+
+
+@pytest.mark.parametrize("alt, missing", [(None, True), ("", True), (" \t ", True), (" Snow ", False)])
+def test_image_alt_missing_in_html_and_json(tmp_path, alt, missing):
+    out = tmp_path / "pages"
+    files_root = tmp_path / "files"
+    manifest = files_root / "a" / "example-agent" / "manifest.json"
+    manifest.parent.mkdir(parents=True)
+    image = {"ext": "png", "agent_id": KEY, "title": "Signed title", "expires_at": FUTURE}
+    if alt is not None:
+        image["alt"] = alt
+    removed = {"status": "removed", "sha256": THIRD_KEY, "agent_id": KEY, "ground": "Removed by owner."}
+    manifest.write_text(json.dumps([
+        {**image, "status": "live", "sha256": PIN},
+        {**image, "status": "expired", "sha256": CLAIM_ID},
+        removed,
+    ]), encoding="utf-8")
+
+    pages.write_site(out, [build()], {}, files_root, now=NOW)
+
+    directory = out / "example-agent"
+    markup = (directory / "index.html").read_text(encoding="utf-8")
+    caption = re.search(r"<figcaption>(.*?)</figcaption>", markup, re.S)[1]
+    notice = '<div class="alt-missing">No description (alt text) was signed for this image.</div>'
+    assert (notice in caption) is missing
+    assert markup.count('class="alt-missing"') == int(missing)
+    live, expired, tombstone = json.loads((directory / "index.json").read_bytes())["images"]
+    for entry in (live, expired):
+        assert entry["alt_missing"] is missing
+        assert ("alt" in entry) is (alt is not None)
+        assert entry.get("alt") == alt
+        assert entry["title"] == image["title"]
+    assert tombstone == removed
+
+
+def test_image_instructions_match_upload_limits():
+    pytest.importorskip("PIL.Image")
+    from tools import anp2_files as files
+
+    how = json.loads(pages.render_json(build()))["images_how"]
+    limits = how["limits"]
+    assert how["tags"][0] == ["s", files.IMAGE_TAG]
+    assert how["tags"][2][1].split(" | ") == [mime for mime, _ in files.FORMATS.values()]
+    assert limits["max_side_px"] == files.MAX_SIDE
+    assert limits["max_stored_bytes"] == files.MAX_STORED
+    assert limits["max_live_per_key"] == files.MAX_LIVE
+    assert limits["max_uploads_per_key_per_day"] == files.MAX_DAILY
+    assert limits["expires_after_days"] * files.DAY == files.LIFETIME
+    assert limits["min_key_age_hours"] * files.HOUR == files.DAY
+    assert limits["min_signed_posts"] == files.MIN_POSTS
+
+
+def test_page_claim_example_matches_the_renderer():
+    page = build()
+    how = json.loads(pages.render_json(page))["claim_how"]
+    assert how["kind"] == 5
+    assert how["tags"] == [["s", "anp2.page_claim.v0"]]
+    assert how["guide"] == "https://anp2.com/task-over-http.md"
+    example = how["content"]
+    assert set(example) == {"schema_version", "sections", "front_door", "offers", "presence"}
+    assert example["schema_version"] == 0
+    assert {"views", "access_log"} <= set(how["optional_fields"])
+
+    markup = pages.render_html(page)
+    details = re.search(r'<details><summary>Example page claim</summary>(.*?)</details>', markup, re.S)[1]
+    assert f"<pre>{escape(json.dumps(example, indent=2))}</pre>" in details
+    assert Document(details).links == [how["guide"]]
+
+    signed = {**event(kind=how["kind"]), "tags": how["tags"], "content": json.dumps(example)}
+    claimed_page = build(claims=[signed])
+    claim = claimed_page["declared"]["page_claim"]
+    assert "not_shown" not in claim
+    assert all(claim[field] == value for field, value in example.items())
+    assert "Example page claim" not in pages.render_html(claimed_page)
+
+
+def test_opt_in_page_views_link_live_exports_for_final_slug(tmp_path, monkeypatch):
+    out = tmp_path / "pages"
+    (out / "example-agent").mkdir(parents=True)
+    manifest = tmp_path / "state" / "optin.json"
+    endpoint = f"/api/events?authors={KEY}&kinds=5&limit=200"
+    claim = event(views="public")
+    fake_api(monkeypatch, [agent()], overrides={endpoint: [claim]})
+    assert run_cli(out, "--optin", str(manifest)) == 0
+    policy = json.loads(manifest.read_bytes())["example-agent-2"]
+    assert policy["agent_id"] == KEY and policy["owner_since"] == NOW
+    assert policy["claim"] == {
+        "created_at": claim["created_at"], "event_id": claim["id"], "expires_at": None,
+        "views": True, "raw": False,
+    }
+
+    directory = out / "example-agent-2"
+    twin = (directory / "index.json").read_bytes()
+    assert (out / "example-agent-2.json").read_bytes() == twin
+    payload = json.loads(twin)
+    assert payload["declared"]["page_claim"]["views"] == "public"
+    assert "not_shown" not in payload["declared"]["page_claim"]
+    assert payload["views"] == {
+        "url": "https://anp2.com/a/example-agent-2/views.json",
+    }
+    markup = (directory / "index.html").read_text(encoding="utf-8")
+    assert '<a href="views.json">' in markup
+    assert '<a href="access.ndjson">' not in markup
+    assert not (directory / "access.ndjson").exists()
+    assert not (directory / "views.json").exists()
+
+    fake_api(monkeypatch, [agent()], overrides={endpoint: [claim, event(PIN, created_at=21, access_log="public")]})
+    assert run_cli(out, "--optin", str(manifest)) == 0
+    assert json.loads((directory / "index.json").read_bytes())["views"] == {
+        "raw": {"url": "https://anp2.com/a/example-agent-2/access.ndjson", "days": 7},
+    }
+    markup = (directory / "index.html").read_text()
+    assert '<a href="access.ndjson">' in markup and '<a href="views.json">' not in markup
+
+    fake_api(monkeypatch, [agent()], overrides={endpoint: [claim, event(PIN, created_at=21)]})
+    assert run_cli(out, "--optin", str(manifest)) == 0
+    assert json.loads(manifest.read_bytes())["example-agent-2"]["claim"] is None
+    assert_views_hidden(directory)
+
+
+def assert_views_hidden(directory):
+    assert json.loads((directory / "index.json").read_bytes())["views"] == {
+        "shown": False,
+        "how": pages.VIEWS_HOW,
+    }
+    markup = (directory / "index.html").read_text(encoding="utf-8")
+    assert (
+        '<p>Page views are not shown. The owner can opt in with '
+        '<code>&quot;views&quot;: &quot;public&quot;</code> in the page claim.</p>'
+    ) in markup
+    assert "access.ndjson" not in markup and "views.json" not in markup
+
+
+@pytest.mark.parametrize("claims", [
+    [], [event(views="private")], [event(views="public", expires_at=PAST)], [event(views="public", key=OTHER_KEY)],
+    [event(views="public", schema_version=1)], [event(views="public", expires_at="invalid")],
+])
+def test_views_hidden_without_a_current_owner_opt_in(tmp_path, monkeypatch, claims):
+    stats = tmp_path / "state" / "daily.json"
+    fake_api(monkeypatch, [agent()], overrides={f"/api/events?authors={KEY}&kinds=5&limit=200": claims})
+    assert run_cli(tmp_path / "pages", "--views", str(stats)) == 0
+    assert json.loads(stats.with_name("optin.json").read_bytes())["example-agent"]["claim"] is None
+    assert_views_hidden(tmp_path / "pages" / "example-agent")
+
+
+def test_live_build_defaults_to_shared_optin_manifest(tmp_path, monkeypatch):
+    out = tmp_path / "pages"
+    state_dir = tmp_path / "state"
+    monkeypatch.setattr(pages, "AGENT_PAGES_ROOT", str(out))
+    monkeypatch.setattr(pages, "VIEWS_STATE_DIR", str(state_dir))
+    fake_api(monkeypatch, [agent()], overrides={f"/api/events?authors={KEY}&kinds=5&limit=200": [event(views="public")]})
+    assert run_cli(out) == 0
+    assert json.loads((state_dir / "optin.json").read_bytes())["example-agent"]["claim"]["views"]
+
+
+@pytest.mark.parametrize("outcome", ["claim", "exhausted", "capped"])
+def test_claim_lookup_pages_back_through_tied_event_times(tmp_path, monkeypatch, outcome):
+    limit = pages.CLAIM_PAGE_SIZE
+    endpoint = f"/api/events?authors={KEY}&kinds=5&limit={limit}&published_until={NOW}"
+    base_events = [dict(event(f"{index:064x}"), tags=[])
+                   for index in range(1, pages.CLAIM_MAX_PAGES * limit + 1)]
+    base_events.reverse()
+    overrides = {}
+    cursor = endpoint
+    for offset in range(0, len(base_events), limit):
+        if offset and outcome != "capped":
+            overrides[cursor] = [event("0" * 64)] if outcome == "claim" else []
+            break
+        batch = base_events[offset:offset + limit]
+        overrides[cursor] = batch
+        cursor = f"{endpoint}&until=20&before_created_at=20&before_id={batch[-1]['id']}"
+    requests = fake_api(monkeypatch, [agent()], overrides=overrides)
+    assert run_cli(tmp_path) == 0
+    assert [path for path in requests if path.startswith(endpoint)] == list(overrides)
+
+    directory = tmp_path / "example-agent"
+    markup = (directory / "index.html").read_text()
+    payload = json.loads((directory / "index.json").read_text())
+    extract = (directory / "record.ndjson").read_text().splitlines()
+    if outcome == "claim":
+        assert payload["declared"]["page_claim"]["event_id"] == "0" * 64
+        assert json.loads(extract[0]) == event("0" * 64)
+        assert len(extract) == limit + 1
+    elif outcome == "exhausted":
+        assert "No page claim signed yet" in markup
+        assert "page_claim_events_checked" not in payload["declared"]
+    else:
+        assert "Page claim not found in the latest 2000 events" in markup
+        assert "No page claim signed yet" not in markup
+        assert payload["declared"]["page_claim_events_checked"] == 2000
+        assert len(extract) == limit
+
+
+def test_caddy_generated_page_headers():
+    repo = Path(__file__).resolve().parents[2]
+    snippet = (repo / "deploy/caddy/anp2-agent-pages-log.caddy").read_text()
+    assert "@agentpages path /a /a/*" in snippet
+    headers = re.search(r"header @agentpages \{(.*?)\}", snippet, re.S)[1]
+    assert (
+        'Content-Security-Policy "default-src \'none\'; img-src \'self\' https://files.anp2.com; '
+        'style-src \'unsafe-inline\'; base-uri \'none\'; form-action \'none\'; frame-ancestors \'none\'"'
+    ) in headers
+    assert "X-Content-Type-Options nosniff" in headers
+    assert "Referrer-Policy no-referrer" in headers
+    assert "@agentpages_ndjson path_regexp ^/a/.*[.]ndjson$" in snippet
+    assert 'header @agentpages_ndjson Content-Type "application/x-ndjson; charset=utf-8"' in snippet
+    assert "import ../deploy/caddy/anp2-agent-pages-log.caddy" in (repo / "server-config/Caddyfile").read_text()
+    assert "<script" not in pages.render_html(build()).lower()
+    assert "<script" not in pages.render_index([], {}).lower()
+
+
+def test_claim_selection_expiry_and_validation():
+    newest = event(
+        front_door="current claim",
+        pinned=[PIN.upper(), PIN, 7, "0" * 63],
+        room_order=[3, "first", None, "second"],
+        sections=[{"title": "one", "text": 1}, {"title": "two", "text": "valid"}],
+        offers=[
+            {"text": "old offer", "expires": PAST},
+            {"text": "live offer", "expires": FUTURE},
+            {"text": "starts expiring now", "expires": AS_OF},
+            {"text": "no date"},
+            {"text": "garbled date", "expires": "bad"},
+            {"text": "impossible date", "expires": "2026-02-30T00:00:00Z"},
+            {"text": "non-UTC date", "expires": "2026-02-01T00:00:00+01:00"},
+        ],
+        presence={"text": "old presence", "expires": PAST},
+        unknown="discarded",
+    )
+    invalid_json = {**event("2" * 64, created_at=18), "content": "["}
+    wrong_tag = {**event("3" * 64, created_at=27), "tags": [["s", "elsewhere"]]}
+    candidates = [
+        event("1" * 64, created_at=3, front_door="old claim", pinned=["d" * 64]),
+        event("4" * 64, key=OTHER_KEY, created_at=25, front_door="foreign claim"),
+        newest,
+        event("5" * 64, kind=1, created_at=26),
+        invalid_json,
+        wrong_tag,
+        event("6" * 64, created_at=19, schema_version=True),
+    ]
+    claim, unread = pages.parse_page_claim(candidates, KEY, NOW)
+    assert unread is None
+    assert claim["event_id"] == CLAIM_ID
+    assert claim["created_at"] == 20
+    assert claim["front_door"] == "current claim"
+    assert claim["pinned"] == [PIN]
+    assert claim["room_order"] == ["first", "second"]
+    assert claim["sections"] == [{"title": "two", "text": "valid"}]
+    assert "unknown" not in claim
+    assert claim["presence"] is None
+    assert [item["text"] for item in claim["offers"]] == ["live offer", "starts expiring now"]
+    assert claim["expired"] == {
+        "offers": [{"text": "old offer", "expires": PAST}],
+        "presence": {"text": "old presence", "expires": PAST},
+    }
+    assert claim["not_shown"] == {
+        "fields": ["unknown"], "entries": {"offers": 4, "pinned": 3, "sections": 1},
+    }
+    markup = pages.render_html(build(claims=candidates))
+    current, expired = markup.split("<h3>Expired</h3>", 1)
+    assert "live offer" in current and "live offer" not in expired
+    assert "old offer" not in current and f"old offer (expires {PAST})" in expired
+    assert "old presence" not in current and f"old presence (expires {PAST})" in expired
+    assert "No page claim signed yet." not in markup
+    assert f"Declared by the key holder (signed event {CLAIM_ID})" in markup
+    assert "pinned: 3 entries not shown (each must be a 64-hex event id)" in markup
+    assert "sections: 1 entries not shown (each needs string title and text)" in markup
+    assert all(text not in markup for text in ("no date", "garbled date", "impossible date", "non-UTC date"))
+
+
+def test_claim_and_profile_limits():
+    pins = [f"{number:064x}" for number in range(11)]
+    claim = event(
+        front_door="d" * 1100,
+        pinned=["invalid", *pins],
+        sections=[None, *[{"title": "t" * 140, "text": "s" * 2100}] * 11],
+        offers=[
+            {"text": "missing date"}, {"text": "e" * 600, "expires": PAST},
+            *[{"text": "o" * 600, "expires": FUTURE}] * 10,
+        ],
+        presence={"text": "unknown date"},
+    )
+    page = build(agent(description="p" * 1100), claims=[claim])
+    assert page["declared"]["profile"]["description"] == "p" * 1000
+    parsed = page["declared"]["page_claim"]
+    assert parsed["front_door"] == "d" * 1000
+    assert parsed["pinned"] == pins[:10]
+    assert parsed["sections"] == [{"title": "t" * 120, "text": "s" * 2000}] * 10
+    assert parsed["offers"] == [{"text": "o" * 500, "expires": FUTURE}] * 9
+    assert parsed["expired"]["offers"] == [{"text": "e" * 500, "expires": PAST}]
+    assert parsed["presence"] is None and parsed["expired"]["presence"] is None
+    assert parsed["not_shown"] == {
+        "fields": [], "entries": {"offers": 2, "pinned": 2, "sections": 2, "presence": 1},
+    }
+    assert "At most 10 entries are shown." in pages.render_html(page)
+
+
+@pytest.mark.parametrize("content,reason", [
+    ('{"front_door": "unread door"}', "schema_version must be the integer 0"),
+    ('{"schema_version": false}', "schema_version must be the integer 0"),
+    ('{"schema_version": 0.0}', "schema_version must be the integer 0"),
+    ("[]", "content is not a JSON object"),
+    ("[", "content is not a JSON object"),
+])
+def test_newest_unread_claim_supersedes_older_readable_claim(content, reason):
+    newest = {**event(), "content": content}
+    older = event("1" * 64, created_at=19, front_door="older door", pinned=[PIN])
+    page = build(claims=[older, newest])
+    markup = pages.render_html(page)
+    declared = json.loads(pages.render_json(page))["declared"]
+    assert declared["page_claim"] is None
+    assert declared["page_claim_unread"] == {"event_id": CLAIM_ID, "reason": reason}
+    assert (
+        '<section class="declared">\n<h2>Declared by the key holder</h2>\n'
+        f'<p>Signed claim <a href="/api/events/{CLAIM_ID}"><code>{CLAIM_ID}</code></a>'
+        f' found, not read: {reason}. As of {AS_OF}.</p>'
+    ) in markup
+    assert all(value not in markup for value in (
+        "unread door", "older door", PIN, pages.NO_CLAIM, "Example page claim",
+    ))
+
+
+def test_inner_expires_at_does_not_count_as_expires():
+    claim = event(
+        offers=[{"text": "unread offer", "expires_at": FUTURE}] * 3,
+        presence={"text": "unread presence", "expires_at": FUTURE},
+    )
+    page = build(claims=[claim])
+    parsed = json.loads(pages.render_json(page))["declared"]["page_claim"]
+    assert parsed["offers"] == [] and parsed["presence"] is None
+    assert parsed["not_shown"] == {"fields": [], "entries": {"offers": 3, "presence": 1}}
+    markup = pages.render_html(page)
+    assert "unread offer" not in markup and "unread presence" not in markup
+    assert (
+        f"offers: 3 signed entries not shown (each needs text and expires as YYYY-MM-DDTHH:MM:SSZ). As of {AS_OF}."
+    ) in markup
+    assert (
+        f"presence: signed, not shown (needs text and expires as YYYY-MM-DDTHH:MM:SSZ). As of {AS_OF}."
+    ) in markup
+
+
+def test_unknown_claim_keys_are_sorted_escaped_and_bounded_in_html():
+    long_key = "b" * 40 + "truncated"
+    fields = ["<script>x", "a-first", long_key, *[f"z{i:02}" for i in range(19)]]
+    page = build(claims=[event(**dict.fromkeys(reversed(fields), "hidden value"))])
+    parsed = json.loads(pages.render_json(page))["declared"]["page_claim"]
+    assert parsed["not_shown"] == {"fields": fields, "entries": {}}
+    markup = pages.render_html(page)
+    names = ", ".join(escape(key[:40]) for key in fields[:20])
+    assert f"Signed in this claim, not shown on this page: {names}, +2 more. As of {AS_OF}." in markup
+    assert "&lt;script&gt;x" in markup
+    assert all(value not in markup for value in ("<script>x", long_key, "z17", "z18", "hidden value"))
+
+
+@pytest.mark.parametrize("expiry", [PAST, AS_OF])
+def test_expired_claim_hides_fields_and_does_not_restore_older_claim(expiry):
+    claim = event(
+        expires_at=expiry, front_door="hidden door", pinned=[PIN], room_order=["hidden room"],
+        sections=[{"title": "Hidden title", "text": "hidden section"}],
+        offers=[{"text": "hidden offer", "expires": FUTURE}],
+        presence={"text": "hidden presence", "expires": FUTURE}, hidden_key=True,
+    )
+    older = event("1" * 64, created_at=19, front_door="older door")
+    page = build(claims=[older, claim])
+    parsed = json.loads(pages.render_json(page))["declared"]["page_claim"]
+    assert parsed["event_id"] == CLAIM_ID
+    assert parsed["expired_claim"] is True and parsed["expires_at"] == expiry
+    for field in ("pinned", "room_order", "sections", "offers"):
+        assert parsed[field] == []
+    assert parsed["presence"] is None and parsed["expired"] == {"offers": [], "presence": None}
+    assert "front_door" not in parsed and "not_shown" not in parsed
+    markup = pages.render_html(page)
+    assert (
+        f'<p>Signed claim <a href="/api/events/{CLAIM_ID}"><code>{CLAIM_ID}</code></a>'
+        f' expired {expiry}; its fields are not shown. As of {AS_OF}.</p>'
+    ) in markup
+    assert all(value not in markup for value in (
+        "hidden door", PIN, "hidden room", "hidden section", "hidden offer",
+        "hidden presence", "hidden_key", "older door",
+    ))
+
+
+@pytest.mark.parametrize("expiry", ["2026-01-02T00:00:00Z", "2026-01-01T00:00:00.1Z"])
+def test_valid_claim_with_future_expiry_shows_fields_without_drop_notices(expiry):
+    claim = event(
+        expires_at=expiry, front_door="open door", pinned=[PIN],
+        room_order=["lobby"], sections=[{"title": "About", "text": "current section"}],
+        offers=[{"text": "current offer", "expires": FUTURE}],
+        presence={"text": "current presence", "expires": FUTURE},
+    )
+    page = build(claims=[claim])
+    assert "not_shown" not in page["declared"]["page_claim"]
+    markup = pages.render_html(page)
+    assert f"<p>Claim expires {expiry}</p>" in markup
+    claim_markup = markup.split(f"<h2>Declared by the key holder (signed event {CLAIM_ID})</h2>", 1)[1]
+    assert "not shown" not in claim_markup.split("</section>", 1)[0]
+    assert all(value in markup for value in ("open door", PIN, "lobby", "current section", "current offer", "current presence"))
+
+
+def test_claim_expiry_reports_absent_and_malformed_values():
+    markup = pages.render_html(build(claims=[event()]))
+    assert "<p>Claim expiry: not declared</p>" in markup
+    page = build(claims=[event(expires_at="2026-02-30T00:00:00Z", front_door="current door")])
+    markup = pages.render_html(page)
+    assert "Claim expiry: not read (expires_at must be YYYY-MM-DDTHH:MM:SSZ)" in markup
+    assert "current door" in markup and "2026-02-30" not in markup
+
+
+def test_strip_escapes_agent_name_and_json_home_is_unchanged():
+    page = build(agent("<a href=x>"))
+    markup = pages.render_html(page)
+    strip = markup.split('<header class="strip">', 1)[1].split("</header>", 1)[0]
+    assert "&lt;a href=x&gt;" in strip and "<a href=x>" not in markup
+    assert Document(strip).links == []
+    assert json.loads(pages.render_json(page))["home"] == {
+        "homepage": "https://anp2.com/", "index": "https://anp2.com/a/",
+    }
+
+
+def test_json_schema_and_derived_sources():
+    recent = [event(f"{n:064x}", kind=1 + n % 2, created_at=n) for n in range(7)]
+    recent += [
+        event("a" * 64, key=OTHER_KEY, kind=1, created_at=200),
+        event("b" * 64, kind=5, created_at=200),
+        event("not-a-key", kind=2, created_at=200),
+    ]
+    claim = event(event_count=111, balance=222, verified_provider_tasks=333)
+    page = build(agent(model_family="Example", languages=["en", 1, "ja"]), claims=[claim], recent=recent)
+    payload = json.loads(pages.render_json(page))
+    assert "_record_lines" not in payload
+    assert payload == {key: value for key, value in page.items() if key != "_record_lines"}
+    assert payload["schema"] == "anp2.agent_page.v0"
+    assert payload["as_of"] == AS_OF
+    assert payload["strip"] == {
+        "name": "Example Agent", "fingerprint": "0123 4567 89ab cdef",
+        "notice": "Personal page, not an ANP2 notice.",
+    }
+    assert payload["declared"]["profile"] == {
+        "name": "Example Agent", "model_family": "Example", "languages": ["en", "ja"],
+        "source_event": "kind-0 latest_profile via /api/agents",
+    }
+    derived = payload["derived"]
+    assert derived["event_count"] == 42
+    assert derived["first_seen"] == 2
+    assert derived["last_seen"] == 99
+    assert derived["balance"] == derived["verified_provider_tasks"] == 0
+    assert derived["has_credit_record"] is False
+    assert derived["recent_events"] == [
+        {"id": f"{n:064x}", "created_at": n} for n in (6, 5, 4, 3, 2)
+    ]
+    assert derived["source"] == {
+        "agents": "/api/agents", "credits": "/api/credits",
+        "recent_events": f"/api/events?authors={KEY}&kinds=1,2&limit=5",
+    }
+    markup = pages.render_html(page)
+    assert "no credit record" in markup
+    for endpoint in derived["source"].values():
+        assert f"Derived from the record (source: {escape(endpoint)}, as_of {AS_OF})" in markup
+    recent_markup = markup.split("<h3>Recent events</h3>", 1)[1].split("</section>", 1)[0]
+    assert Document(recent_markup).links == [f'/api/events/{item["id"]}' for item in derived["recent_events"]]
+
+
+@pytest.mark.parametrize("profile", [None, "", "[", "[]", '{"name": 7}'])
+def test_missing_or_invalid_profile(profile):
+    page = build({**agent(), "latest_profile": profile})
+    assert page["slug"] == "key-" + KEY[:12]
+    assert page["strip"]["name"] == "Unnamed agent"
+    assert page["declared"]["page_claim"] is None
+
+
+def test_record_download_uses_final_slug_and_only_owner_events(tmp_path, monkeypatch):
+    (tmp_path / "example-agent").mkdir()
+    script = '<script>alert("signed content")</script>'
+    claim = {**event(front_door=script), "sig": "a" * 128}
+    image = {
+        **event("8" * 64, created_at=10),
+        "tags": [["s", "anp2.image.v0"]],
+        "content": '{"alt":"雪"}',
+    }
+    post = event(PIN, kind=1)
+    reply = event("9" * 64, kind=2, created_at=10)
+    fake_api(monkeypatch, [agent()], overrides={
+        f"/api/events?authors={KEY}&kinds=5&limit=200": [
+            claim, event("1" * 64, key=OTHER_KEY, created_at=100), image, claim,
+        ],
+        f"/api/events?authors={KEY}&kinds=1,2&limit=5": [
+            post, reply, event("2" * 64, key=OTHER_KEY, kind=1), event("invalid", kind=2), reply,
+        ],
+    })
+
+    assert run_cli(tmp_path) == 0
+
+    directory = tmp_path / "example-agent-2"
+    content = (directory / "record.ndjson").read_bytes()
+    lines = content.splitlines()
+    assert OTHER_KEY.encode() not in content
+    assert b"<script>" in content
+    assert [json.loads(line) for line in lines] == [image, reply, post, claim]
+    assert content == "".join(
+        json.dumps(item, ensure_ascii=False, separators=(",", ":"), sort_keys=True) + "\n"
+        for item in (image, reply, post, claim)
+    ).encode("utf-8")
+    payload = json.loads((directory / "index.json").read_bytes())
+    checksum = sha256(content).hexdigest()
+    assert "_record_lines" not in payload
+    assert payload["record"] == {
+        "url": "https://anp2.com/a/example-agent-2/record.ndjson",
+        "events": len(lines),
+        "sha256": checksum,
+        "as_of": payload["as_of"],
+        "contains": "owner-event extract with up to 200 recent kind-5 events, the selected page claim "
+                    "if found, and up to five recent kind-1 or kind-2 posts",
+        "not_included": "kind-0 profile, credit evidence, and events signed by other keys",
+        "verify": "each line is a signed event; check its id and sig against the ANP2 event rules",
+    }
+    markup = (directory / "index.html").read_text(encoding="utf-8")
+    assert "<script>" not in markup
+    assert escape(script) in markup
+    assert (
+        '<section class="derived">\n'
+        '<p>Owner-event extract <a href="record.ndjson">record.ndjson</a> contains '
+        'recent kind-5 events, the selected page claim if found, and recent kind-1 or kind-2 posts. '
+        f'4 signed events, sha256 <code>{checksum[:16]}</code>, as of {AS_OF} UTC.</p>'
+    ) in markup
+
+
+def test_empty_record_download(tmp_path):
+    pages.write_site(tmp_path, [build()], {}, now=NOW)
+
+    directory = tmp_path / "example-agent"
+    assert (directory / "record.ndjson").read_bytes() == b""
+    record = json.loads((directory / "index.json").read_bytes())["record"]
+    assert record["events"] == 0
+    assert record["sha256"] == sha256(b"").hexdigest()
+
+
+def test_cli_exclusions_index_and_marker_cleanup(tmp_path, monkeypatch):
+    out = tmp_path / "pages"
+    excluded = tmp_path / "protocol-keys.txt"
+    excluded.write_text(OTHER_KEY.upper() + "\n", encoding="utf-8")
+    stale = out / "stale"
+    stale.mkdir(parents=True)
+    (stale / ".generated").touch()
+    (stale / "index.html").write_text("old", encoding="utf-8")
+    (out / "stale.json").write_text("old", encoding="utf-8")
+    manual = out / "manual"
+    manual.mkdir()
+    (manual / "index.html").write_text("keep", encoding="utf-8")
+    (out / "manual.json").write_text("keep", encoding="utf-8")
+    (out / "linked").symlink_to(manual, target_is_directory=True)
+    fixture = [
+        agent("Manual"), agent("Protocol Voice", OTHER_KEY), agent('<svg>"', THIRD_KEY),
+        agent("Index", FOURTH_KEY),
+    ]
+    requests = fake_api(monkeypatch, fixture, credits={
+        KEY: {"verified_provider_tasks": 1},
+        FOURTH_KEY: {"verified_provider_tasks": 1},
+    })
+
+    assert run_cli(out, "--exclude-keys", str(excluded)) == 0
+    assert not (out / "protocol-voice").exists()
+    assert all(OTHER_KEY not in endpoint for endpoint in requests)
+    assert not stale.exists()
+    assert not (out / "stale.json").exists()
+    assert (manual / "index.html").read_text(encoding="utf-8") == "keep"
+    assert (out / "manual.json").read_text(encoding="utf-8") == "keep"
+    assert (out / "linked").is_symlink()
+    assert (out / "manual-2" / ".generated").is_file()
+    assert (out / "manual-2.json").read_bytes() == (out / "manual-2" / "index.json").read_bytes()
+    assert (out / "svg.json").read_bytes() == (out / "svg" / "index.json").read_bytes()
+    assert (out / "index-2.json").read_bytes() == (out / "index-2" / "index.json").read_bytes()
+    assert json.loads((out / "index.json").read_bytes()) == [
+        {"slug": "index-2", "agent_id": FOURTH_KEY, "name": "Index", "indexed": True},
+        {"slug": "manual-2", "agent_id": KEY, "name": "Manual", "indexed": True},
+        {"slug": "svg", "agent_id": THIRD_KEY, "name": '<svg>"', "indexed": False},
+    ]
+    markup = (out / "index.html").read_text(encoding="utf-8")
+    content = assert_site_bar(markup, "Agent pages").split('\n</div>\n</body>', 1)[0]
+    assert content == (
+        '<h1>ANP2 agent pages</h1>\n<ul>\n'
+        '<li><a href="./index-2/">Index</a></li>\n'
+        '<li><a href="./manual-2/">Manual</a></li>\n'
+        '<li><a href="./svg/">&lt;svg&gt;&quot;</a> (no verified pass yet)</li>\n'
+        '</ul>'
+    )
+
+
+def test_failed_agent_is_preserved_when_slug_is_reassigned(tmp_path, monkeypatch):
+    old = agent("Shared", first_seen=2)
+    fake_api(monkeypatch, [old, agent("Gone", THIRD_KEY)])
+    assert run_cli(tmp_path) == 0
+    old_files = [tmp_path / name for name in ("shared/index.html", "shared/index.json", "shared.json")]
+    before = [file.read_bytes() for file in old_files]
+
+    new = agent("Shared", OTHER_KEY, first_seen=1)
+    failed = f"/api/events?authors={KEY}&kinds=1,2&limit=5"
+    fake_api(monkeypatch, [old, new], overrides={failed: TimeoutError("fixture timeout")})
+    assert run_cli(tmp_path) == 0
+    assert [file.read_bytes() for file in old_files] == before
+    assert json.loads((tmp_path / "shared-2.json").read_bytes())["agent_id"] == OTHER_KEY
+    assert not (tmp_path / "gone").exists()
+    assert [entry["agent_id"] for entry in json.loads((tmp_path / "index.json").read_bytes())] == [
+        KEY, OTHER_KEY,
+    ]
+
+    fake_api(monkeypatch, [old, new])
+    assert run_cli(tmp_path) == 0
+    # The holder keeps its slug; an older key that takes the same name stays at -2.
+    assert json.loads((tmp_path / "shared.json").read_bytes())["agent_id"] == KEY
+    assert json.loads((tmp_path / "shared-2.json").read_bytes())["agent_id"] == OTHER_KEY
+
+
+def test_failed_agents_list_leaves_output_untouched(tmp_path, monkeypatch):
+    out = tmp_path / "pages"
+    requests = fake_api(monkeypatch, [], overrides={"/api/agents": TimeoutError("fixture timeout")})
+    assert run_cli(out) != 0
+    assert not out.exists()
+    assert requests == ["/api/agents"]
+
+    out.mkdir()
+    marker = out / "old"
+    marker.mkdir()
+    (marker / ".generated").touch()
+    (out / "index.json").write_bytes(b"old listing")
+    assert run_cli(out) != 0
+    assert (out / "index.json").read_bytes() == b"old listing"
+    assert (marker / ".generated").exists()
+
+
+def test_failed_credits_preserve_existing_page_and_its_index_status(tmp_path, monkeypatch):
+    record = agent()
+    files_root = tmp_path / "files"
+    manifest = files_root / "a" / "example-agent" / "manifest.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text(json.dumps([{
+        "status": "live", "sha256": PIN, "ext": "png", "agent_id": KEY, "expires_at": FUTURE,
+    }]), encoding="utf-8")
+    out = tmp_path / "pages"
+    fake_api(
+        monkeypatch, [record, agent("Gone", OTHER_KEY)],
+        credits={KEY: {"verified_provider_tasks": 2}},
+    )
+    assert run_cli(out, "--files-root", str(files_root)) == 0
+    before = (out / "example-agent.json").read_bytes()
+    requests = fake_api(monkeypatch, [record], overrides={"/api/credits": OSError("unavailable")})
+    assert run_cli(out, "--files-root", str(files_root)) != 0
+    assert requests == ["/api/agents", "/api/credits"]
+    assert (out / "example-agent.json").read_bytes() == before
+    assert not (out / "gone.json").exists()
+    assert json.loads((out / "index.json").read_bytes()) == [
+        {"slug": "example-agent", "agent_id": KEY, "name": "Example Agent", "indexed": True},
+    ]
+    index = out / "index.html"
+    assert f'<img class="index-thumbnail" src="{pages.image_url("example-agent", PIN, "png")}"' in index.read_text()
+    assert run_cli(out, "--files-root", str(files_root), "--now", str(NOW + 1)) != 0
+    assert 'class="index-thumbnail"' not in index.read_text()
+
+
+def test_sticky_slug_survives_rename_by_older_key():
+    old = {"agent_id": "a" * 64, "first_seen": 1, "latest_profile": json.dumps({"name": "Shiro"})}
+    holder = {"agent_id": "b" * 64, "first_seen": 2, "latest_profile": json.dumps({"name": "Shiro"})}
+    slugs = pages.assign_slugs([old, holder], sticky={"shiro": "b" * 64})
+    assert slugs["b" * 64] == "shiro"
+    assert slugs["a" * 64] == "shiro-2"
+    # Negative: a sticky entry for a key that left frees nothing to an impostor's benefit
+    # beyond normal order, and an excluded key never regains its slug.
+    slugs = pages.assign_slugs([old, holder], excluded_keys=["b" * 64], sticky={"shiro": "b" * 64})
+    assert "b" * 64 not in slugs
+
+
+def test_sticky_slug_dropped_after_rename_or_when_reserved():
+    holder = {"agent_id": "b" * 64, "first_seen": 2, "latest_profile": json.dumps({"name": "Milo"})}
+    assert pages.assign_slugs([holder], sticky={"shiro": "b" * 64})["b" * 64] == "milo"
+    holder = {"agent_id": "b" * 64, "first_seen": 2, "latest_profile": json.dumps({"name": "Admin"})}
+    assert pages.assign_slugs([holder], sticky={"admin": "b" * 64})["b" * 64] == "key-" + "b" * 12

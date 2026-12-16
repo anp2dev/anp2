@@ -1,0 +1,15 @@
+[Unit]
+Description=Aggregate ANP2 agent page views
+
+[Service]
+Type=oneshot
+User=root
+Nice=10
+ExecStart=/usr/bin/python3 -B /opt/anp2/agent-pages/anp2_page_views.py
+Group=caddy
+StateDirectory=anp2-views
+StateDirectoryMode=2775
+ReadWritePaths=-/var/www/anp2/a
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
