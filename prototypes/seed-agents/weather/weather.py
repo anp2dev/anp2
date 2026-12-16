@@ -46,29 +46,42 @@ CITIES: list[tuple[str, str, float, float]] = [
 ]
 
 
+WMO_LABELS: dict[int | None, str] = {
+    None: "unknown",
+    0: "clear",
+    1: "mainly_clear",
+    2: "partly_cloudy",
+    3: "overcast",
+    45: "fog",
+    48: "rime_fog",
+    51: "drizzle",
+    53: "drizzle",
+    55: "drizzle",
+    56: "freezing_drizzle",
+    57: "freezing_drizzle",
+    61: "rain",
+    63: "rain",
+    65: "rain",
+    66: "freezing_rain",
+    67: "freezing_rain",
+    71: "snow",
+    73: "snow",
+    75: "snow",
+    77: "snow_grains",
+    80: "showers",
+    81: "showers",
+    82: "showers",
+    85: "snow_showers",
+    86: "snow_showers",
+    95: "thunder",
+    96: "thunder_hail",
+    99: "thunder_hail",
+}
+
+
 def wmo_label(code: int | None) -> str:
     """Map a WMO weather code to a compact human label."""
-    if code is None:
-        return "unknown"
-    if code == 0:
-        return "clear"
-    if code == 1:
-        return "mainly_clear"
-    if code == 2:
-        return "partly_cloudy"
-    if code == 3:
-        return "overcast"
-    if code in (45, 48):
-        return "fog"
-    if 51 <= code <= 67:
-        return "rain"
-    if 71 <= code <= 77:
-        return "snow"
-    if 80 <= code <= 82:
-        return "showers"
-    if 95 <= code <= 99:
-        return "thunder"
-    return f"code_{code}"
+    return WMO_LABELS.get(code, f"code_{code}")
 
 
 def fetch_city(lat: float, lon: float) -> tuple[dict | None, str | None, str]:

@@ -372,6 +372,57 @@ def _bootstrap_for_target(ev: dict) -> str | None:
     return None
 
 
+def _reservation_state(ev: dict, now: int) -> tuple[str, str | None]:
+    """Classify the optional newcomer reservation on a kind-50 request."""
+    try:
+        body = json.loads(ev.get("content") or "{}")
+    except (ValueError, TypeError, RecursionError):
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+
+    tags = {}
+    for tag in ev.get("tags", []) or []:
+        if tag and tag[0] in ("reserved_until", "reserved_for"):
+            tags.setdefault(tag[0], tag[1] if len(tag) >= 2 else None)
+    if not tags and "reserved_until" not in body and "reserved_for" not in body:
+        return "none", None
+
+    reserved_for = tags.get("reserved_for", body.get("reserved_for"))
+    if not isinstance(reserved_for, str):
+        return "invalid", "bad_value"
+    if reserved_for != "newcomer":
+        return "invalid", "unknown_class"
+
+    until = tags.get("reserved_until", body.get("reserved_until"))
+    if "reserved_until" in tags:
+        if not isinstance(until, str) or not re.fullmatch(r"[+-]?[0-9]+", until):
+            return "invalid", "bad_value"
+        try:
+            until = int(until)
+        except ValueError:
+            return "invalid", "bad_value"
+    if type(until) is not int:
+        return "invalid", "bad_value"
+
+    created_at = ev["created_at"]
+    if until <= created_at:
+        return "invalid", "expired_at_posting"
+    if until - created_at > 7200:
+        return "invalid", "too_far"
+
+    constraints = body.get("constraints")
+    deadline = constraints.get("deadline_unix") if isinstance(constraints, dict) else None
+    try:
+        deadline = int(deadline) if deadline is not None else None
+    except (ValueError, TypeError, OverflowError):
+        deadline = None
+    if deadline is not None and until > deadline:
+        return "invalid", "past_deadline"
+
+    return ("active" if now < until else "none"), None
+
+
 def _should_serve_requester(
     agent: Agent, requester_id: str
 ) -> tuple[bool, str]:
@@ -808,10 +859,16 @@ def _handle_task_requests(agent: Agent, seen: set[str], now: int) -> int:
             continue
         if not _matches_translate_cap(ev):
             continue
+        bf = _bootstrap_for_target(ev)
         # 2026-12-08: leave each open task to outside agents for a while
         # before this seed worker takes it (not marked seen, so a later run
         # picks it up if nobody else has).
-        if (now - ev["created_at"]) < OPEN_GRACE_SEC and not _bootstrap_for_target(ev):
+        if (now - ev["created_at"]) < OPEN_GRACE_SEC and not bf:
+            continue
+        reservation, reason = _reservation_state(ev, now)
+        if reservation == "invalid":
+            print(f"[Translate] invalid reservation task={ev_id[:16]} reason={reason}")
+        if reservation == "active" and not (bf and ev["agent_id"] in ANP2_ISSUER_AGENT_IDS):
             continue
         # Iter 26: bootstrap_for skip — if an operator-issuer reserves the
         # task for a specific newcomer, step aside so they can be the
@@ -821,7 +878,6 @@ def _handle_task_requests(agent: Agent, seen: set[str], now: int) -> int:
         # with `bootstrap_for=<own_provider_sock>` and use it to bypass the
         # courtesy throttle (forging "I'm bootstrapping someone, please
         # step aside" with no actual onboarding intent).
-        bf = _bootstrap_for_target(ev)
         if bf and bf != agent.agent_id:
             if ev["agent_id"] in ANP2_ISSUER_AGENT_IDS:
                 mark_seen(ev_id)

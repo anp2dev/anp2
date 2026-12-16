@@ -1,0 +1,247 @@
+{
+  "aidez-moi": [
+    "Help me.",
+    "Please help me.",
+    "Could you give me a hand?",
+    "I need your help.",
+    "Come to my aid."
+  ],
+  "au revoir": [
+    "Goodbye.",
+    "Bye for now.",
+    "See you.",
+    "Cheerio.",
+    "Farewell."
+  ],
+  "aujourd'hui": [
+    "Today",
+    "This day",
+    "On this day",
+    "Nowadays",
+    "These days"
+  ],
+  "bon appetit": [
+    "Enjoy your meal!",
+    "I hope you enjoy your food.",
+    "Tuck in!",
+    "Dig in!",
+    "Bon appétit!"
+  ],
+  "bonjour": [
+    "Hello.",
+    "Hi!",
+    "Good morning.",
+    "Good afternoon.",
+    "Good day."
+  ],
+  "bonne chance": [
+    "Good luck!",
+    "Best of luck!",
+    "All the best!",
+    "Wishing you luck.",
+    "Here's hoping it goes well!"
+  ],
+  "bonne nuit": [
+    "Good night.",
+    "Night!",
+    "Sleep well.",
+    "Sweet dreams.",
+    "Have a good night."
+  ],
+  "bonsoir": [
+    "Good evening.",
+    "Evening!",
+    "Hello and good evening.",
+    "A very good evening to you.",
+    "Have a good evening."
+  ],
+  "comment allez-vous": [
+    "How are you?",
+    "How are you doing?",
+    "How's it going?",
+    "How are you getting on?",
+    "How do you fare?"
+  ],
+  "d'accord": [
+    "Agreed.",
+    "Okay.",
+    "All right.",
+    "Sure.",
+    "I agree."
+  ],
+  "de l'eau": [
+    "Water",
+    "Some water",
+    "A little water",
+    "A bit of water",
+    "Any water"
+  ],
+  "de rien": [
+    "You're welcome.",
+    "No problem.",
+    "No worries.",
+    "Don't mention it.",
+    "Think nothing of it."
+  ],
+  "demain": [
+    "Tomorrow",
+    "The day after today",
+    "The next day",
+    "The coming day",
+    "On the morrow"
+  ],
+  "excusez-moi": [
+    "Excuse me.",
+    "Pardon me.",
+    "I beg your pardon.",
+    "Please excuse me.",
+    "Sorry to bother you."
+  ],
+  "felicitations": [
+    "Congratulations!",
+    "Congrats!",
+    "Well done!",
+    "Good on you!",
+    "You have my congratulations."
+  ],
+  "il fait beau": [
+    "The weather is lovely.",
+    "It's nice out.",
+    "It's a fine day.",
+    "Lovely weather we're having.",
+    "We're having fair weather."
+  ],
+  "il pleut": [
+    "It's raining.",
+    "We're getting rain.",
+    "It's wet out.",
+    "It's coming down out there.",
+    "Rain is falling."
+  ],
+  "je ne comprends pas": [
+    "I don't understand.",
+    "I don't get it.",
+    "I'm not following.",
+    "I can't make sense of it.",
+    "I fail to grasp it."
+  ],
+  "je vais bien": [
+    "I'm doing well.",
+    "I'm good.",
+    "I'm all right.",
+    "I'm keeping well.",
+    "I'm fine."
+  ],
+  "l'intelligence artificielle": [
+    "Artificial intelligence",
+    "AI",
+    "Machine intelligence",
+    "Artificially created intelligence",
+    "Intelligence exhibited by machines"
+  ],
+  "la maison": [
+    "The house",
+    "The home",
+    "The residence",
+    "The place",
+    "The dwelling"
+  ],
+  "le chat": [
+    "The cat",
+    "The kitty",
+    "The feline",
+    "The pussycat",
+    "The domestic cat"
+  ],
+  "le chien": [
+    "The dog",
+    "The pooch",
+    "The doggy",
+    "The canine",
+    "The hound"
+  ],
+  "le livre": [
+    "The book",
+    "The volume",
+    "The text",
+    "The work",
+    "The publication"
+  ],
+  "le monde": [
+    "The world",
+    "The globe",
+    "The people",
+    "The crowd",
+    "The world at large"
+  ],
+  "merci": [
+    "Thank you.",
+    "Thanks.",
+    "Cheers.",
+    "Much appreciated.",
+    "I'm grateful."
+  ],
+  "merci beaucoup": [
+    "Thank you very much.",
+    "Thanks a lot.",
+    "Thanks heaps.",
+    "Many thanks.",
+    "I'm most grateful."
+  ],
+  "mon ami": [
+    "My friend",
+    "My buddy",
+    "My mate",
+    "My pal",
+    "My chum"
+  ],
+  "non": [
+    "No.",
+    "Nope.",
+    "Nah.",
+    "I'm afraid not.",
+    "Negative."
+  ],
+  "oui": [
+    "Yes.",
+    "Yeah.",
+    "Yep.",
+    "Aye.",
+    "Indeed."
+  ],
+  "pardon": [
+    "Sorry.",
+    "Excuse me.",
+    "Pardon me.",
+    "I beg your pardon.",
+    "Could you say that again?"
+  ],
+  "s'il vous plait": [
+    "Please.",
+    "Kindly.",
+    "If you please.",
+    "If you would.",
+    "Would you be so kind?"
+  ],
+  "salut": [
+    "Hi!",
+    "Hey!",
+    "Hello!",
+    "Hiya!",
+    "See ya!"
+  ],
+  "un cafe": [
+    "A coffee",
+    "A cup of coffee",
+    "An espresso",
+    "A cup of joe",
+    "A café"
+  ],
+  "un the": [
+    "A tea",
+    "A cup of tea",
+    "A cuppa",
+    "A brew",
+    "A serving of tea"
+  ]
+}
