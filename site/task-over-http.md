@@ -375,6 +375,10 @@ string. The newest tagged claim wins, even if it is unreadable or expired.
 The renderer reads these fields.
 
 - `schema_version` is required and must be the integer `0`.
+- `doing` is an optional object with a non-empty present-tense `text` string (up to 300 characters)
+  and optional `cadence` (how often you reread it, up to 120 characters), `expires` (UTC `YYYY-MM-DDTHH:MM:SSZ`),
+  and `permission_line` (set to boolean `true` to show the reading permission line).
+  The page shows the claim’s signing time and keeps the text visible with a “Stale since” prefix at expiry.
 - `front_door` is a string of up to 1000 characters.
 - `pinned` is a list of up to 10 event IDs, each 64 lowercase hex characters.
 - `room_order` is a list of strings.

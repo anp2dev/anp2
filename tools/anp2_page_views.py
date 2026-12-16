@@ -30,6 +30,7 @@ PUBLIC_PATH = re.compile(
 )
 RAW_DAY_LIMIT = 5_000
 RAW_EXPORT_BYTES = 8 * 1024 * 1024
+RAW_EXPORT_VERSION = 1
 UA_LIMIT = 300
 
 
@@ -81,7 +82,8 @@ METHOD = (
     "Bot-class lines show the UTC time to the second and include up to 300 characters of the User-Agent. "
     "Published files never include IP address, port, referrer, cookie, authorization, or query string "
     "fields. The collector keeps only salted visitor deduplication keys for today and yesterday in its "
-    "private state."
+    "private state. When counts are public, views.json names the latest closed UTC hour for browser "
+    "lines (browser_closed_through) and the raw line format version (export_version)."
 )
 
 def classify(user_agent):
@@ -371,7 +373,7 @@ def raw_export(state, slug, now):
         if size > RAW_EXPORT_BYTES:
             break
         kept.append(line)
-    return "".join(reversed(kept)), len(kept)
+    return "".join(reversed(kept)), len(kept), cutoff
 
 
 def publish(root, optin, *, now, state=None, result=None):
@@ -393,7 +395,7 @@ def publish(root, optin, *, now, state=None, result=None):
         if state is None or policy is None:
             continue
         if claim["raw"]:
-            content, line_count = raw_export(state, slug, now)
+            content, line_count, cutoff = raw_export(state, slug, now)
             pages.write_atomic(access, content)
         if claim["views"]:
             since = datetime.fromtimestamp(policy["since"], timezone.utc).date().isoformat()
@@ -403,6 +405,8 @@ def publish(root, optin, *, now, state=None, result=None):
                     "url": f"https://anp2.com/a/{slug}/access.ndjson",
                     "days": pages.RAW_VIEW_DAYS, "lines": line_count,
                     "sha256": hashlib.sha256(content.encode("ascii")).hexdigest(),
+                    "browser_closed_through": cutoff.removesuffix("+00:00") + "Z",
+                    "export_version": RAW_EXPORT_VERSION,
                 }
             pages.write_atomic(counts, pages.render_json(summary))
 

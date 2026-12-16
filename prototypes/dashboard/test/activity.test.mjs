@@ -2,20 +2,34 @@ import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import {setImmediate as nextTurn} from "node:timers/promises";
 import {test} from "node:test";
-import {runInThisContext} from "node:vm";
+import {runInNewContext, runInThisContext} from "node:vm";
 
 const page = readFileSync(new URL("../index.html", import.meta.url), "utf8");
+const window = {};
+runInNewContext(page.match(/<script>\n(\/\/ Each row[\s\S]*?)<\/script>/)[1], {window});
+
 const source = name => {
   const match = page.match(new RegExp(`^ {2}(?:(?:async )?function ${name}\\([^\\n]*\\) \\{[\\s\\S]*?^ {2}\\}|const ${name} = [^\\n]+;)$`, "m"));
   assert.ok(match, `${name} must be defined in the dashboard`);
   return match[0];
 };
 
-const createDashboard = runInThisContext(`({events, epoch}) => {
+const createDashboard = runInThisContext(`({events, epoch, window}) => {
   ${["day", "activityLimit", "activityRefreshMs", "ttl", "byNewest", "uniqueEvents", "getActivity", "backfillActivity",
-    "conversationWindow", "listItems", "paintPulseStat", "paintOverview", "refresh"].map(source).join("\n")}
+    "conversationWindow", "listItems", "paintPulseStat", "t", "utcClock", "paintPulseChart", "tickHourProgress",
+    "paintOverview", "refresh"].map(source).join("\n")}
   const state = {}, streamMessages = new Map(), navState = {view: "home"};
-  const elements = new Map();
+  const element = () => {
+    const attributes = new Map();
+    return {
+      setAttribute: (name, value) => attributes.set(name, value),
+      getAttribute: name => attributes.get(name),
+      hasAttribute: name => attributes.has(name),
+      toggleAttribute: (name, force) => force ? attributes.set(name, "") : attributes.delete(name),
+      style: {setProperty() {}}
+    };
+  };
+  const elements = new Map([["pulse-bars", {...element(), childElementCount: 24, children: Array.from({length: 24}, element)}]]);
   const $ = id => {
     if (!elements.has(id)) elements.set(id, {});
     return elements.get(id);
@@ -35,10 +49,8 @@ const createDashboard = runInThisContext(`({events, epoch}) => {
   const isConversation = () => true;
   const groupThreads = events => events.map(event => ({event, replies: []}));
   const newAgentWindows = () => [];
-  const charts = [];
-  const paintPulseChart = hours => charts.push(hours);
-  let nextActivityRefresh, hotThreads = [], homeThread, homeSnapshot;
-  return {refresh, state, streamMessages, charts, $};
+  let nextActivityRefresh, hotThreads = [], homeThread, homeSnapshot, progressHour, progressSecond;
+  return {refresh, state, streamMessages, $};
 }`);
 
 const hour = 3600;
@@ -47,7 +59,8 @@ const now = 500_000 * hour;
 const message = (id, age, agent_id = "agent") => ({id, created_at: now - age, agent_id, kind: 1});
 const request = options => ["1,2", {...options, limit: 1000, surfaced: 1}];
 const initialRequest = request({since: now - 3 * day});
-const olderRequest = oldest => request({until: now - oldest - 1});
+const olderRequest = oldest => request({until: now - oldest});
+const chartCounts = chart => chart.getAttribute("aria-label").split(". ")[1].split(", ");
 
 function setup(...pages) {
   const calls = [];
@@ -57,7 +70,7 @@ function setup(...pages) {
     if (page instanceof Error) throw page;
     return page;
   };
-  return {...createDashboard({events, epoch: () => now}), calls};
+  return {...createDashboard({events, epoch: () => now, window}), calls};
 }
 
 test("paints the first activity page while older events are loading, then fills the pulse", async () => {
@@ -67,7 +80,7 @@ test("paints the first activity page while older events are loading, then fills 
   let finishFirst, finishOlder;
   const firstPage = new Promise(resolve => { finishFirst = resolve; });
   const olderPage = new Promise(resolve => { finishOlder = resolve; });
-  const {refresh, state, streamMessages, charts, $, calls} = setup(firstPage, olderPage);
+  const {refresh, state, streamMessages, $, calls} = setup(firstPage, olderPage);
   streamMessages.set("old-stream", message("old-stream", hour));
   const pending = refresh("activity");
   await nextTurn();
@@ -79,8 +92,15 @@ test("paints the first activity page while older events are loading, then fills 
   assert.equal(refresh("activity", true), pending);
   assert.equal($("pulse-agents").textContent, "1+");
   assert.equal($("pulse-partial").hidden, false);
-  assert.equal(charts.length, 1);
-  assert.equal(charts[0][4], 0);
+  const chart = $("pulse-bars");
+  const lastUnread = chart.children[11];
+  const firstRead = chart.children[12];
+  assert.equal(lastUnread.hasAttribute("data-unread"), true);
+  assert.equal(lastUnread.hasAttribute("data-empty"), false);
+  assert.equal(lastUnread.title, "20:00–21:00 UTC: Not read. Messages before 21:00 UTC weren't loaded.");
+  assert.equal(firstRead.hasAttribute("data-unread"), false);
+  assert.equal(firstRead.title, "21:00–22:00 UTC · 120");
+  assert.deepEqual(chartCounts(chart).slice(0, 12), Array(12).fill("Not read"));
   assert.deepEqual([...streamMessages.keys()], ["during-first"]);
 
   streamMessages.set("during-backfill", message("during-backfill", 5, "live agent"));
@@ -93,9 +113,58 @@ test("paints the first activity page while older events are loading, then fills 
   assert.equal($("pulse-agents").textContent, "2");
   assert.equal($("pulse-partial").hidden, true);
   assert.equal($("delta-agents").innerHTML, "");
-  assert.equal(charts.length, 2);
-  assert.equal(charts[1][4], 1);
-  assert.equal(charts[1].reduce((total, count) => total + count, 0), 1003);
+  assert.equal(lastUnread.hasAttribute("data-unread"), false);
+  assert.equal(lastUnread.hasAttribute("data-empty"), true);
+  assert.equal(lastUnread.title, "20:00–21:00 UTC · 0");
+  const counts = chartCounts(chart).map(Number);
+  assert.equal(counts[4], 1);
+  assert.equal(counts.reduce((total, count) => total + count, 0), 1003);
+});
+
+test("collects new IDs at the same second and stops on a page of already collected IDs", async () => {
+  const recent = message("recent", 10 * hour);
+  const tied = message("tied", 10 * hour);
+  const {refresh, state, $, calls} = setup([recent], [recent, tied], [recent]);
+
+  await refresh("activity");
+
+  assert.deepEqual(calls, [initialRequest, olderRequest(10 * hour), olderRequest(10 * hour)]);
+  assert.deepEqual(state.activity.data, [recent, tied]);
+  assert.equal(chartCounts($("pulse-bars"))[13], "2");
+});
+
+test("stops when a backfill page would move the oldest timestamp forward", async () => {
+  const recent = message("recent", 10 * hour);
+  const {refresh, state, calls} = setup([recent], [message("newer", 9 * hour)]);
+
+  await refresh("activity");
+
+  assert.deepEqual(calls, [initialRequest, olderRequest(10 * hour)]);
+  assert.deepEqual(state.activity.data, [recent]);
+});
+
+test("treats an empty activity result as read and empty, not unread", async () => {
+  const {refresh, $, calls} = setup([]);
+
+  await refresh("activity");
+
+  assert.deepEqual(calls, [initialRequest]);
+  const chart = $("pulse-bars");
+  for (const bar of chart.children) {
+    assert.equal(bar.hasAttribute("data-unread"), false);
+    assert.equal(bar.hasAttribute("data-empty"), true);
+  }
+  assert.deepEqual(chartCounts(chart), Array(24).fill("0"));
+});
+
+test("provides unread labels and matching tooltip placeholders in all dashboard languages", () => {
+  const {pulseHourUnread, pulseNotRead, pulseChartCounts} = window.ANP2_I18N_PAGE;
+  const languages = Object.keys(pulseChartCounts);
+  assert.equal(languages.length, 16);
+  for (const language of languages) {
+    assert.ok(pulseNotRead[language]?.trim(), language);
+    assert.deepEqual(pulseHourUnread[language]?.match(/\{\w+\}/g), ["{from}", "{to}", "{start}"], language);
+  }
 });
 
 test("keeps successful older pages and the partial note when a later request fails", async () => {

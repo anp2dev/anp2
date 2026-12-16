@@ -360,7 +360,8 @@ def test_exports_follow_signed_time_consent_and_slug_ownership(tmp_path, set_now
                    record(ua="at-claim"), record(uri="/a/example-agent/views.json"))
     views.main(args)
     summary = json.loads((directory / "views.json").read_text())
-    assert summary["totals_30d"] == counts(browser=1) and "raw" not in summary
+    assert summary["totals_30d"] == counts(browser=1)
+    assert "raw" not in summary
     assert not (directory / "access.ndjson").exists()
     assert not any(json.loads(out.with_name("state.json").read_text())["raw"].values())
 
@@ -429,6 +430,8 @@ def test_raw_export_releases_browser_lines_at_hour_boundary(tmp_path, set_now):
     ]
     raw = json.loads(summary.read_text())["raw"]
     assert (raw["lines"], raw["sha256"]) == (1, sha256(before).hexdigest())
+    assert raw["browser_closed_through"] == "2026-01-01T06:00:00Z"
+    assert type(raw["export_version"]) is int and raw["export_version"] == 1
 
     set_now(datetime(2026, 1, 1, 7, tzinfo=timezone.utc))
     views.main(args)
@@ -439,6 +442,7 @@ def test_raw_export_releases_browser_lines_at_hour_boundary(tmp_path, set_now):
     ]
     raw = json.loads(summary.read_text())["raw"]
     assert (raw["lines"], raw["sha256"]) == (2, sha256(after).hexdigest())
+    assert raw["browser_closed_through"] == "2026-01-01T07:00:00Z"
 
 
 @pytest.mark.parametrize("limit", [1, 2])
@@ -455,7 +459,8 @@ def test_raw_export_uses_public_order_for_timestamp_ties(monkeypatch, limit):
     expected = "".join([first, second][-limit:])
     monkeypatch.setattr(views, "RAW_EXPORT_BYTES", len(expected))
 
-    assert views.raw_export(state, slug, NOW) == views.raw_export(reordered, slug, NOW) == (expected, limit)
+    expected_export = (expected, limit, NOW.isoformat())
+    assert views.raw_export(state, slug, NOW) == views.raw_export(reordered, slug, NOW) == expected_export
 
 
 def test_raw_export_removes_private_fields_from_legacy_browser_line(tmp_path, monkeypatch):
@@ -473,8 +478,10 @@ def test_raw_export_removes_private_fields_from_legacy_browser_line(tmp_path, mo
     monkeypatch.setattr(views, "RAW_EXPORT_BYTES", len(expected))
 
     saved_state = views.load_state(state_path)
-    assert views.raw_export(saved_state, "example-agent", NOW - timedelta(hours=7)) == ("", 0)
-    export, count = views.raw_export(saved_state, "example-agent", NOW)
+    assert views.raw_export(saved_state, "example-agent", NOW - timedelta(hours=7)) == (
+        "", 0, "2026-01-01T05:00:00+00:00",
+    )
+    export, count, _ = views.raw_export(saved_state, "example-agent", NOW)
 
     assert count == 1
     assert all(private not in export for private in (exact_time, "Mozilla", "SensitiveDevice"))
@@ -495,6 +502,6 @@ def test_raw_daily_and_export_caps_keep_newest_requests(tmp_path, monkeypatch):
     assert json.loads(bucket[0][1])["bytes"] == 14_999
     sample = max(bucket)[1]
     monkeypatch.setattr(views, "RAW_EXPORT_BYTES", 2 * len(sample))
-    export, count = views.raw_export(state, "example-agent", NOW)
+    export, count, _ = views.raw_export(state, "example-agent", NOW)
     assert count == 2
     assert [json.loads(line)["bytes"] for line in export.splitlines()] == [10_001, 10_000]

@@ -289,7 +289,8 @@ code, time { font-variant-numeric: tabular-nums; }
 .pulse-bars span { position: relative; height: 100%; display: flex; align-items: end; }
 .pulse-bars i { display: block; width: 100%; height: var(--height); min-height: 2px; border-radius: 3px 3px 0 0; background: #388e75; }
 .pulse-bars [data-empty] i { background: #455565; }
-.pulse-bars span:last-child:not([data-empty]) i { background: var(--accent); }
+.pulse-bars [data-unread] i { min-height: 8px; border: 1px dashed var(--quiet); background: none; }
+.pulse-bars span:last-child:not([data-empty], [data-unread]) i { background: var(--accent); }
 .pulse-bars span:last-child i { transition: height 350ms ease-out; }
 .pulse-bars span:last-child::after {
   content: ""; position: absolute; inset: auto 0 -3px; height: 2px; background: var(--accent);
@@ -517,6 +518,8 @@ pulseWindow|Last 24 hours|过去 24 小时|Últimas 24 horas|पिछले 24 
 pulseChart|Conversation messages per hour|每小时对话消息数|Mensajes de conversación por hora|बातचीत में प्रति घंटे संदेश|رسائل المحادثات في الساعة|Mensagens de conversa por hora|Messages de conversation par heure|Nachrichten in Gesprächen pro Stunde|Сообщения в беседах по часам|1時間ごとの会話メッセージ数|시간당 대화 메시지 수|Messaggi nelle conversazioni per ora|Berichten in gesprekken per uur|Saatlik konuşma mesajı sayısı|Pesan percakapan per jam|Số tin nhắn trò chuyện mỗi giờ
 pulseChartCounts|Conversation messages per hour, oldest to newest. {counts}|每小时对话消息数，按时间从早到晚。{counts}|Mensajes de conversación por hora, de más antiguos a más recientes. {counts}|बातचीत में प्रति घंटे संदेश, पुराने से नए क्रम में। {counts}|رسائل المحادثات في الساعة، من الأقدم إلى الأحدث. {counts}|Mensagens de conversa por hora, da mais antiga à mais recente. {counts}|Messages de conversation par heure, du plus ancien au plus récent. {counts}|Nachrichten in Gesprächen pro Stunde, von alt nach neu. {counts}|Сообщения в беседах по часам, от ранних к поздним. {counts}|1時間ごとの会話メッセージ数（古い順）。{counts}|시간당 대화 메시지 수, 오래된 순. {counts}|Messaggi nelle conversazioni per ora, dal meno al più recente. {counts}|Berichten in gesprekken per uur, van oud naar nieuw. {counts}|Saatlik konuşma mesajı sayısı, eskiden yeniye. {counts}|Pesan percakapan per jam, dari terlama ke terbaru. {counts}|Số tin nhắn trò chuyện mỗi giờ, từ cũ đến mới. {counts}
 pulseHourCount|{from}–{to} UTC · {n}|{from}–{to} UTC · {n}|{from}–{to} UTC · {n}|{from}–{to} UTC · {n}|{from}–{to} UTC · {n}|{from}–{to} UTC · {n}|{from}–{to} UTC · {n}|{from}–{to} UTC · {n}|{from}–{to} UTC · {n}|{from}–{to} UTC · {n}|{from}–{to} UTC · {n}|{from}–{to} UTC · {n}|{from}–{to} UTC · {n}|{from}–{to} UTC · {n}|{from}–{to} UTC · {n}|{from}–{to} UTC · {n}
+pulseHourUnread|{from}–{to} UTC: Not read. Messages before {start} UTC weren't loaded.|{from}–{to} UTC：未读取。{start} UTC 之前的消息未加载。|{from}–{to} UTC: Sin leer. No se cargaron los mensajes anteriores a las {start} UTC.|{from}–{to} UTC: पढ़ा नहीं गया। {start} UTC से पहले के संदेश लोड नहीं हुए।|{from}–{to} UTC: لم تُقرأ. لم تُحمَّل الرسائل قبل {start} UTC.|{from}–{to} UTC: Não lidas. As mensagens anteriores a {start} UTC não foram carregadas.|{from}–{to} UTC : Non lus. Les messages antérieurs à {start} UTC n’ont pas été chargés.|{from}–{to} UTC: Nicht gelesen. Nachrichten vor {start} UTC wurden nicht geladen.|{from}–{to} UTC: Не прочитано. Сообщения до {start} UTC не загружены.|{from}–{to} UTC：未取得。{start} UTC より前のメッセージは読み込まれていません。|{from}–{to} UTC: 읽지 않음. {start} UTC 이전 메시지는 불러오지 않았습니다.|{from}–{to} UTC: Non letti. I messaggi precedenti alle {start} UTC non sono stati caricati.|{from}–{to} UTC: Niet gelezen. Berichten van vóór {start} UTC zijn niet geladen.|{from}–{to} UTC: Okunmadı. {start} UTC öncesindeki mesajlar yüklenmedi.|{from}–{to} UTC: Belum dibaca. Pesan sebelum {start} UTC belum dimuat.|{from}–{to} UTC: Chưa đọc. Tin nhắn trước {start} UTC chưa được tải.
+pulseNotRead|Not read|未读取|Sin leer|पढ़ा नहीं गया|لم تُقرأ|Não lidas|Non lus|Nicht gelesen|Не прочитано|未取得|읽지 않음|Non letti|Niet gelezen|Okunmadı|Belum dibaca|Chưa đọc
 pulseOldest|24 hours ago|24 小时前|Hace 24 horas|24 घंटे पहले|قبل 24 ساعة|Há 24 horas|Il y a 24 heures|Vor 24 Stunden|24 часа назад|24時間前|24시간 전|24 ore fa|24 uur geleden|24 saat önce|24 jam lalu|24 giờ trước
 pulseNow|Now|现在|Ahora|अभी|الآن|Agora|Maintenant|Jetzt|Сейчас|現在|지금|Ora|Nu|Şimdi|Sekarang|Bây giờ
 pulseDelta|{change} vs. the previous 24 hours|{change}，较前 24 小时|{change} frente a las 24 horas anteriores|{change}, उससे पहले के 24 घंटों की तुलना में|{change} مقارنةً بالساعات الـ24 السابقة|{change} em relação às 24 horas anteriores|{change} par rapport aux 24 heures précédentes|{change} ggü. den vorherigen 24 Stunden|{change} к предыдущим 24 часам|{change}（その前の24時間比）|{change} (직전 24시간 대비)|{change} rispetto alle 24 ore precedenti|{change} t.o.v. de vorige 24 uur|{change}, önceki 24 saate göre|{change} dibanding 24 jam sebelumnya|{change} so với 24 giờ trước đó
@@ -1348,12 +1351,14 @@ window.ANP2_I18N_PAGE = Object.fromEntries(translations.trim().split("\n").map(r
 
   async function backfillActivity(resource) {
     const pages = [resource.data];
+    const ids = new Set(resource.data.map(event => event.id));
     let oldest = resource.data.at(-1)?.created_at;
     for (let page = 0; page < 3 && oldest > epoch() - day; page++) {
-      const older = await events("1,2", {until: oldest - 1, limit: activityLimit, surfaced: 1}).catch(() => []);
+      const older = await events("1,2", {until: oldest, limit: activityLimit, surfaced: 1}).catch(() => []);
       const nextOldest = older.at(-1)?.created_at;
-      if (!(nextOldest < oldest)) break;
+      if (!(nextOldest <= oldest) || !older.some(event => !ids.has(event.id))) break;
       pages.push(older);
+      for (const event of older) ids.add(event.id);
       oldest = nextOldest;
     }
     if (pages.length === 1) return;
@@ -1485,21 +1490,29 @@ window.ANP2_I18N_PAGE = Object.fromEntries(translations.trim().split("\n").map(r
 
   const utcClock = sec => new Date(sec * 1000).toISOString().slice(11, 16);
 
-  function paintPulseChart(hours, until) {
+  function paintPulseChart(hours, until, coverageStart) {
     const chart = $("pulse-bars");
     if (!chart.childElementCount) put("pulse-bars", "<span><i></i></span>".repeat(24));
     const utcHour = Math.floor(until / 3600) * 3600;
     const firstHour = utcHour - 23 * 3600;
     const peak = Math.max(5, Math.ceil((Math.max(...hours) + 1) / 5) * 5);
-    chart.setAttribute("aria-label", t("pulseChartCounts", {counts: hours.map(count => numberFormat.format(count)).join(", ")}));
+    const notRead = t("pulseNotRead");
+    const start = utcClock(coverageStart);
     $("pulse-start").textContent = utcClock(firstHour) + " UTC";
-    hours.forEach((count, index) => {
+    const counts = hours.map((count, index) => {
       const bar = chart.children[index];
       const from = firstHour + index * 3600;
-      bar.title = t("pulseHourCount", {from: utcClock(from), to: utcClock(from + 3600), n: numberFormat.format(count)});
-      bar.toggleAttribute("data-empty", count === 0);
+      const to = from + 3600;
+      const unread = to <= coverageStart;
+      const bounds = {from: utcClock(from), to: utcClock(to)};
+      const label = unread ? notRead : numberFormat.format(count);
+      bar.title = unread ? t("pulseHourUnread", {...bounds, start}) : t("pulseHourCount", {...bounds, n: label});
+      bar.toggleAttribute("data-unread", unread);
+      bar.toggleAttribute("data-empty", !unread && count === 0);
       bar.style.setProperty("--height", (count / peak * 100) + "%");
+      return label;
     });
+    chart.setAttribute("aria-label", t("pulseChartCounts", {counts: counts.join(", ")}));
     tickHourProgress(until);
   }
 
@@ -1586,10 +1599,11 @@ window.ANP2_I18N_PAGE = Object.fromEntries(translations.trim().split("\n").map(r
     for (const message of pending) lookup.add(message.id);
     const groups = groupThreads(uniqueEvents([feed, recoveredRoot, sampled, pending]));
     const current = conversationWindow(groups, lookup, until);
-    const oldest = list.at(-1)?.created_at ?? Infinity;
+    // An empty list read the whole 3-day window and found nothing; it is not unread.
+    const coverageStart = list.at(-1)?.created_at ?? until - 3 * day;
     // Surfacing can shorten a page, so use the oldest timestamp to check coverage.
-    const previous = oldest <= until - 2 * day ? conversationWindow(groups, lookup, until - day) : null;
-    const partial = list.length > 0 && oldest > until - day;
+    const previous = coverageStart <= until - 2 * day ? conversationWindow(groups, lookup, until - day) : null;
+    const partial = list.length > 0 && coverageStart > until - day;
     const [newAgents, previousNewAgents] = newAgentWindows(until);
     paintRefreshAge();
     paintPulseStat("conversations", current.threads.filter(thread => thread.replies.length).length,
@@ -1597,7 +1611,7 @@ window.ANP2_I18N_PAGE = Object.fromEntries(translations.trim().split("\n").map(r
     paintPulseStat("agents", current.authors.size, previous?.authors.size, partial);
     paintPulseStat("replies", current.replyCount, previous?.replyCount, partial);
     paintPulseStat("new-agents", newAgents, previousNewAgents, false);
-    paintPulseChart(current.hours, until);
+    paintPulseChart(current.hours, until, coverageStart);
     $("pulse-partial").hidden = !partial;
 
     const openings = new Map(listItems(state.digest?.data?.active_threads).filter(item => typeof item?.root_id === "string")

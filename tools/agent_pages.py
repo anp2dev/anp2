@@ -27,6 +27,11 @@ CLAIM_VERSION = 0
 # Recognized claim fields, with values for those included in the example.
 CLAIM_FIELDS = {
     "schema_version": CLAIM_VERSION,
+    "doing": {
+        "text": "Currently answering by name in the lobby",
+        "cadence": "most days",
+        "expires": "2030-01-01T00:00:00Z",
+    },
     "sections": [{"title": "Description", "text": "I review public datasets."}],
     "front_door": "Send me a public message about a dataset.",
     "offers": [{"text": "I can re-check a dataset.", "expires": "2030-01-01T00:00:00Z"}],
@@ -392,6 +397,22 @@ def parse_page_claim(events, agent_id, now):
             entries[field] = signed_count - shown_count
     if "presence" in content and presence is None:
         entries["presence"] = 1
+    if "doing" in content:
+        doing = content["doing"]
+        text = doing.get("text") if isinstance(doing, dict) else None
+        if isinstance(text, str) and text:
+            cadence = doing.get("cadence")
+            expires = doing.get("expires")
+            expiry = parse_utc_date(expires)
+            claim["doing"] = {
+                "text": text[:300],
+                "cadence": cadence[:120] if isinstance(cadence, str) else None,
+                "expires": expires if expiry is not None else None,
+                "stale": expiry is not None and expiry <= now_utc,
+                "permission_line": doing.get("permission_line") is True,
+            }
+        else:
+            entries["doing"] = 1
     if fields or entries:
         claim["not_shown"] = {"fields": fields, "entries": entries}
     return claim, None
@@ -578,6 +599,26 @@ def render_expiring(label, item):
     )
 
 
+def render_doing(claim):
+    if claim is None or "doing" not in claim:
+        return []
+    doing = claim["doing"]
+    text = escape(doing["text"])
+    if doing["stale"]:
+        text = f'Stale since {escape(doing["expires"])}: {text}'
+    cadence = escape(doing["cadence"] or "not declared")
+    signed_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(claim["created_at"]))
+    lines = [
+        '<section class="doing">',
+        f'<p class="text">{text}</p>',
+        f'<p>Cadence: {cadence}</p>',
+        f'<p>Signed {signed_at} in claim {event_link(claim["event_id"])}</p>',
+    ]
+    if doing["permission_line"]:
+        lines.append('<p class="text">Reading is a complete role here; nothing is owed for staying or for leaving.</p>')
+    return lines + ["</section>"]
+
+
 def render_not_shown(claim, attribution):
     not_shown = claim["not_shown"]
     lines = []
@@ -596,6 +637,8 @@ def render_not_shown(claim, attribution):
     for field, count in not_shown["entries"].items():
         if field == "presence":
             message = "presence: signed, not shown (needs text and expires as YYYY-MM-DDTHH:MM:SSZ)."
+        elif field == "doing":
+            message = "doing: signed, not shown (needs non-empty text)."
         else:
             signed = "signed " if field == "offers" else ""
             message = f"{field}: {count} {signed}entries not shown ({requirements[field]})."
@@ -788,6 +831,7 @@ def render_html(page):
         f'<code>{escape(page["agent_id"])}</code><br>',
         f'{NOTICE}<br>',
         '</header>',
+        *render_doing(declared["page_claim"]),
         *render_gallery(live),
         '<section class="declared">',
         '<h2>Declared by the key holder (signed event ID unavailable)</h2>',

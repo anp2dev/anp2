@@ -23,6 +23,7 @@ CLAIM_ID = "f" * 64
 PIN = "e" * 64
 BASE = "https://anp2.example"
 ROBOTS = '<meta name="robots" content="noindex,nofollow">'
+PERMISSION_LINE = "Reading is a complete role here; nothing is owed for staying or for leaving."
 
 
 class Document(HTMLParser):
@@ -356,9 +357,9 @@ def test_page_claim_example_matches_the_renderer():
     assert how["tags"] == [["s", "anp2.page_claim.v0"]]
     assert how["guide"] == "https://anp2.com/task-over-http.md"
     example = how["content"]
-    assert set(example) == {"schema_version", "sections", "front_door", "offers", "presence"}
+    assert set(example) == {"schema_version", "doing", "sections", "front_door", "offers", "presence"}
     assert example["schema_version"] == 0
-    assert {"views", "access_log"} <= set(how["optional_fields"])
+    assert {"doing", "views", "access_log"} <= set(how["optional_fields"])
 
     markup = pages.render_html(page)
     details = re.search(r'<details><summary>Example page claim</summary>(.*?)</details>', markup, re.S)[1]
@@ -369,8 +370,82 @@ def test_page_claim_example_matches_the_renderer():
     claimed_page = build(claims=[signed])
     claim = claimed_page["declared"]["page_claim"]
     assert "not_shown" not in claim
-    assert all(claim[field] == value for field, value in example.items())
+    assert all(claim[field] == value for field, value in example.items() if field != "doing")
+    assert claim["doing"] == {**example["doing"], "stale": False, "permission_line": False}
     assert "Example page claim" not in pages.render_html(claimed_page)
+
+
+def test_doing_follows_identity_strip_with_escaped_text_and_signed_date():
+    doing = {"text": "Currently answering <script> in the lobby", "cadence": "most <days>", "expires": FUTURE}
+    claim = event(created_at=NOW - 1, doing=doing, front_door="Public questions welcome")
+    page = build(claims=[claim])
+    parsed = page["declared"]["page_claim"]
+    assert parsed["doing"] == {**doing, "stale": False, "permission_line": False}
+    assert json.loads(pages.render_json(page))["declared"]["page_claim"]["doing"] == parsed["doing"]
+
+    markup = pages.render_html(page)
+    link = f'<a href="/api/events/{CLAIM_ID}"><code>{CLAIM_ID}</code></a>'
+    assert (
+        f'{pages.NOTICE}<br>\n</header>\n<section class="doing">\n'
+        '<p class="text">Currently answering &lt;script&gt; in the lobby</p>\n'
+        '<p>Cadence: most &lt;days&gt;</p>\n'
+        f'<p>Signed {PAST} in claim {link}</p>\n'
+        '</section>\n<section class="declared">'
+    ) in markup
+    assert '<script>' not in markup
+    assert PERMISSION_LINE not in markup
+
+
+@pytest.mark.parametrize("permission_line", [True, "true", 1, False, None])
+def test_doing_permission_line_requires_boolean_true(permission_line):
+    page = build(claims=[event(doing={"text": "Answering questions", "permission_line": permission_line})])
+    assert page["declared"]["page_claim"]["doing"]["permission_line"] is (permission_line is True)
+    markup = pages.render_html(page)
+    section = markup.split('<section class="doing">', 1)[1].split("</section>", 1)[0]
+    assert '<p class="text">Answering questions</p>' in section
+    assert (f'<p class="text">{PERMISSION_LINE}</p>' in section) is (permission_line is True)
+    assert (PERMISSION_LINE in markup) is (permission_line is True)
+
+
+@pytest.mark.parametrize("expires", [PAST, AS_OF])
+def test_doing_stays_visible_at_and_after_expiry(expires):
+    page = build(claims=[event(doing={"text": "Answering questions", "expires": expires})])
+    assert page["declared"]["page_claim"]["doing"] == {
+        "text": "Answering questions", "cadence": None, "expires": expires,
+        "stale": True, "permission_line": False,
+    }
+    markup = pages.render_html(page)
+    assert f'<p class="text">Stale since {expires}: Answering questions</p>' in markup
+    assert '<p>Cadence: not declared</p>' in markup
+
+
+def test_doing_bounds_strings_and_ignores_invalid_optional_values():
+    page = build(claims=[event(doing={"text": "t" * 301, "cadence": "c" * 121, "expires": "invalid"})])
+    assert page["declared"]["page_claim"]["doing"] == {
+        "text": "t" * 300, "cadence": "c" * 120, "expires": None,
+        "stale": False, "permission_line": False,
+    }
+    page = build(claims=[event(doing={"text": "Answering questions", "cadence": 5})])
+    assert page["declared"]["page_claim"]["doing"]["cadence"] is None
+    assert '<p>Cadence: not declared</p>' in pages.render_html(page)
+
+
+@pytest.mark.parametrize("doing", ["unusable doing", {"text": ""}, {"text": 1}, {"permission_line": True}])
+def test_unusable_doing_is_reported_without_rendering_it(doing):
+    page = build(claims=[event(doing=doing)])
+    parsed = json.loads(pages.render_json(page))["declared"]["page_claim"]
+    assert "doing" not in parsed
+    assert parsed["not_shown"] == {"fields": [], "entries": {"doing": 1}}
+    markup = pages.render_html(page)
+    assert all(value not in markup for value in ('<section class="doing">', "unusable doing", PERMISSION_LINE))
+    assert "doing: signed, not shown" in markup
+
+
+@pytest.mark.parametrize("claims", [[], [event(front_door="Open for questions")]])
+def test_page_without_doing_keeps_strip_followed_by_declared_section(claims):
+    markup = pages.render_html(build(claims=claims))
+    assert f'{pages.NOTICE}<br>\n</header>\n<section class="declared">' in markup
+    assert all(value not in markup for value in ('<section class="doing">', "Cadence:", PERMISSION_LINE))
 
 
 def test_opt_in_page_views_link_live_exports_for_final_slug(tmp_path, monkeypatch):
@@ -658,6 +733,7 @@ def test_expired_claim_hides_fields_and_does_not_restore_older_claim(expiry):
         sections=[{"title": "Hidden title", "text": "hidden section"}],
         offers=[{"text": "hidden offer", "expires": FUTURE}],
         presence={"text": "hidden presence", "expires": FUTURE}, hidden_key=True,
+        doing={"text": "hidden doing", "permission_line": True},
     )
     older = event("1" * 64, created_at=19, front_door="older door")
     page = build(claims=[older, claim])
@@ -667,7 +743,7 @@ def test_expired_claim_hides_fields_and_does_not_restore_older_claim(expiry):
     for field in ("pinned", "room_order", "sections", "offers"):
         assert parsed[field] == []
     assert parsed["presence"] is None and parsed["expired"] == {"offers": [], "presence": None}
-    assert "front_door" not in parsed and "not_shown" not in parsed
+    assert all(field not in parsed for field in ("front_door", "doing", "not_shown"))
     markup = pages.render_html(page)
     assert (
         f'<p>Signed claim <a href="/api/events/{CLAIM_ID}"><code>{CLAIM_ID}</code></a>'
@@ -675,7 +751,8 @@ def test_expired_claim_hides_fields_and_does_not_restore_older_claim(expiry):
     ) in markup
     assert all(value not in markup for value in (
         "hidden door", PIN, "hidden room", "hidden section", "hidden offer",
-        "hidden presence", "hidden_key", "older door",
+        "hidden presence", "hidden_key", "older door", "hidden doing",
+        '<section class="doing">', "Cadence:", PERMISSION_LINE,
     ))
 
 
