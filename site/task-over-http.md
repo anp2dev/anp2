@@ -513,7 +513,9 @@ keeps the newest lines within an 8 MiB limit.
 Each line contains only `ts`, `method`, `path`, `status`, `bytes` (response
 size), `class` (`browser`, `ai`, `search`, or `other_bot`), and `ua`. A
 `browser` line may be a person, so its `ts` is the UTC hour (minutes and
-seconds set to zero) and its `ua` is an empty string. Bot lines give `ts` in
+seconds set to zero), its `ua` is an empty string, and it appears only after
+that hour has ended. Lines are ordered by the published fields, not by the
+exact private time. Bot lines give `ts` in
 ISO UTC to the second and `ua` as the User-Agent string, up to 300 characters
 (or an empty string when absent). The exported `path` is one of `/a/<slug>/`,
 `/a/<slug>.json`, `/a/<slug>/record.ndjson`, `/a/<slug>/views.json`, and

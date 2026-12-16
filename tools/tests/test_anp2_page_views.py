@@ -324,8 +324,8 @@ def test_default_reads_only_new_lines_and_resumes_a_compressed_rotation(tmp_path
     lines = [json.loads(line) for line in (directory / "access.ndjson").read_text().splitlines()]
     assert [(line["ts"], line["bytes"]) for line in lines] == [
         ("2026-01-01T01:00:00+00:00", 123),
-        ("2026-01-01T01:00:00+00:00", 125),
         ("2026-01-01T01:00:00+00:00", 124),
+        ("2026-01-01T01:00:00+00:00", 125),
     ]
 
 
@@ -409,6 +409,55 @@ def test_collector_clears_expired_and_unbound_exports_without_a_rebuild(tmp_path
         assert not (directory / "access.ndjson").exists() and not (directory / "views.json").exists()
 
 
+def test_raw_export_releases_browser_lines_at_hour_boundary(tmp_path, set_now):
+    out = tmp_path / "state" / "daily.json"
+    root = tmp_path / "pages"
+    directory = publish_policy(root, out)
+    log = tmp_path / "agent-pages.log"
+    browser_time = "2026-01-01T06:59:59+00:00"
+    bot_time = "2026-01-01T06:00:01+00:00"
+    append_records(log, record(bot_time, ua="GPTBot"), record(browser_time))
+    args = ["--logs", str(log), "--out", str(out), "--pages-root", str(root)]
+    access = directory / "access.ndjson"
+    summary = directory / "views.json"
+
+    set_now(datetime.fromisoformat(browser_time))
+    views.main(args)
+    before = access.read_bytes()
+    assert [(line["ts"], line["class"]) for line in map(json.loads, before.splitlines())] == [
+        (bot_time, "ai"),
+    ]
+    raw = json.loads(summary.read_text())["raw"]
+    assert (raw["lines"], raw["sha256"]) == (1, sha256(before).hexdigest())
+
+    set_now(datetime(2026, 1, 1, 7, tzinfo=timezone.utc))
+    views.main(args)
+    after = access.read_bytes()
+    assert [(line["ts"], line["class"]) for line in map(json.loads, after.splitlines())] == [
+        ("2026-01-01T06:00:00+00:00", "browser"),
+        (bot_time, "ai"),
+    ]
+    raw = json.loads(summary.read_text())["raw"]
+    assert (raw["lines"], raw["sha256"]) == (2, sha256(after).hexdigest())
+
+
+@pytest.mark.parametrize("limit", [1, 2])
+def test_raw_export_uses_public_order_for_timestamp_ties(monkeypatch, limit):
+    slug = "example-agent"
+    earlier, later = (
+        datetime(2026, 1, 1, 6, minute, tzinfo=timezone.utc).timestamp()
+        for minute in (15, 45)
+    )
+    first = views.raw_line(earlier, "GET", f"/a/{slug}/", 200, 123, BROWSER)
+    second = views.raw_line(earlier, "GET", f"/a/{slug}/", 200, 124, BROWSER)
+    state = {"raw": {"2026-01-01": {slug: [[earlier, first], [later, second]]}}}
+    reordered = {"raw": {"2026-01-01": {slug: [[earlier, second], [later, first]]}}}
+    expected = "".join([first, second][-limit:])
+    monkeypatch.setattr(views, "RAW_EXPORT_BYTES", len(expected))
+
+    assert views.raw_export(state, slug, NOW) == views.raw_export(reordered, slug, NOW) == (expected, limit)
+
+
 def test_raw_export_removes_private_fields_from_legacy_browser_line(tmp_path, monkeypatch):
     state_path = tmp_path / "state.json"
     exact_time = "2026-01-01T06:27:49+00:00"
@@ -423,7 +472,9 @@ def test_raw_export_removes_private_fields_from_legacy_browser_line(tmp_path, mo
                           separators=(",", ":")) + "\n"
     monkeypatch.setattr(views, "RAW_EXPORT_BYTES", len(expected))
 
-    export, count = views.raw_export(views.load_state(state_path), "example-agent")
+    saved_state = views.load_state(state_path)
+    assert views.raw_export(saved_state, "example-agent", NOW - timedelta(hours=7)) == ("", 0)
+    export, count = views.raw_export(saved_state, "example-agent", NOW)
 
     assert count == 1
     assert all(private not in export for private in (exact_time, "Mozilla", "SensitiveDevice"))
@@ -435,7 +486,7 @@ def test_raw_daily_and_export_caps_keep_newest_requests(tmp_path, monkeypatch):
     optin = {"example-agent": {"since": EARLIEST, "until": None,
                                "claim": {"views": False, "raw": True}}}
     inputs = (
-        record((NOW - timedelta(seconds=index)).isoformat(), size=10_000 + index)
+        record((NOW - timedelta(seconds=index)).isoformat(), ua="GPTBot", size=10_000 + index)
         for index in range(views.RAW_DAY_LIMIT + 1)
     )
     views.ingest(state, inputs, NOW, optin, legacy=False)
@@ -444,6 +495,6 @@ def test_raw_daily_and_export_caps_keep_newest_requests(tmp_path, monkeypatch):
     assert json.loads(bucket[0][1])["bytes"] == 14_999
     sample = max(bucket)[1]
     monkeypatch.setattr(views, "RAW_EXPORT_BYTES", 2 * len(sample))
-    export, count = views.raw_export(state, "example-agent")
+    export, count = views.raw_export(state, "example-agent", NOW)
     assert count == 2
     assert [json.loads(line)["bytes"] for line in export.splitlines()] == [10_001, 10_000]

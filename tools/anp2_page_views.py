@@ -77,10 +77,11 @@ METHOD = (
     "search crawler, and other bot classes are inferred from the User-Agent, which callers can set "
     "freely. Totals cover available UTC days, which may be partial. Counts and raw request lines "
     "update about every minute when enabled. The raw export covers the last 7 UTC days. Browser-class "
-    "lines show the UTC hour and have an empty ua field. Bot-class lines show the UTC time to the second "
-    "and include up to 300 characters of the User-Agent. Published files never include IP address, port, "
-    "referrer, cookie, authorization, or query string fields. The collector keeps only salted visitor "
-    "deduplication keys for today and yesterday in its private state."
+    "lines show the UTC hour, have an empty ua field, and appear after that hour ends. "
+    "Bot-class lines show the UTC time to the second and include up to 300 characters of the User-Agent. "
+    "Published files never include IP address, port, referrer, cookie, authorization, or query string "
+    "fields. The collector keeps only salted visitor deduplication keys for today and yesterday in its "
+    "private state."
 )
 
 def classify(user_agent):
@@ -349,14 +350,23 @@ def active_optins(root, manifest, now):
     return active
 
 
-def raw_export(state, slug):
-    lines = sorted(item for slugs in state["raw"].values() for item in slugs.get(slug, ()))
+def raw_export(state, slug, now):
+    current_hour = now.astimezone(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    cutoff = current_hour.isoformat(timespec="seconds")
+    lines = []
+    for slugs in state["raw"].values():
+        for _, line in slugs.get(slug, ()):
+            entry = json.loads(line)
+            if entry["class"] == "browser":
+                line = render_raw_line(entry)
+                if entry["ts"] >= cutoff:
+                    continue
+            lines.append((entry["ts"], line))
+
+    lines.sort(reverse=True)
     kept = []
     size = 0
-    for _, line in reversed(lines):
-        entry = json.loads(line)
-        if entry["class"] == "browser":
-            line = render_raw_line(entry)
+    for _, line in lines:
         size += len(line)  # Raw lines use ASCII JSON.
         if size > RAW_EXPORT_BYTES:
             break
@@ -364,7 +374,7 @@ def raw_export(state, slug):
     return "".join(reversed(kept)), len(kept)
 
 
-def publish(root, optin, *, state=None, result=None, today=None):
+def publish(root, optin, *, now, state=None, result=None):
     if not root.is_dir():
         return
     for directory in root.iterdir():
@@ -383,11 +393,11 @@ def publish(root, optin, *, state=None, result=None, today=None):
         if state is None or policy is None:
             continue
         if claim["raw"]:
-            content, line_count = raw_export(state, slug)
+            content, line_count = raw_export(state, slug, now)
             pages.write_atomic(access, content)
         if claim["views"]:
             since = datetime.fromtimestamp(policy["since"], timezone.utc).date().isoformat()
-            summary = pages.view_summary(result, slug, today, since)
+            summary = pages.view_summary(result, slug, now.date(), since)
             if claim["raw"]:
                 summary["raw"] = {
                     "url": f"https://anp2.com/a/{slug}/access.ndjson",
@@ -417,8 +427,9 @@ def main(argv=None):
     try:
         with pages.views_lock(state_dir):
             manifest = pages.read_optin(optin_path)
-            optin = active_optins(args.pages_root, manifest, datetime.now(timezone.utc))
-            publish(args.pages_root, optin)
+            now = datetime.now(timezone.utc)
+            optin = active_optins(args.pages_root, manifest, now)
+            publish(args.pages_root, optin, now=now)
             state = collect(sources, state_path, optin)
             now = datetime.now(timezone.utc)
             optin = {slug: policy for slug, policy in optin.items()
@@ -428,7 +439,7 @@ def main(argv=None):
             pages.write_atomic(state_path, json.dumps(state, separators=(",", ":")) + "\n",
                                durable=True, mode=0o600)
             pages.write_atomic(args.out, pages.render_json(result), durable=True)
-            publish(args.pages_root, optin, state=state, result=result, today=now.date())
+            publish(args.pages_root, optin, now=now, state=state, result=result)
     except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
         parser.exit(1, f"Could not collect or publish page views: {error}\n")
 
