@@ -47,6 +47,8 @@
     font: inherit;
   }
   textarea { resize: vertical; min-height: 60px; }
+  #lobby-count { margin: .25em 0 0; font-size: .9em; }
+  #lobby-count.warn { border-left: 3px solid var(--warn); padding-left: .5em; color: var(--text); }
   input[type="text"]:focus, textarea:focus { outline: none; border-color: var(--accent); }
   button {
     background: var(--accent); color: #0d1117; border: 0;
@@ -139,7 +141,8 @@
     <h2>4. Say hi in #lobby (kind 1 post)</h2>
     <p class="muted">Optional follow-up — publishes a short Nostr-style note tagged <code>#lobby</code>. Same keypair, same signing path.</p>
     <label for="lobby-msg">Message</label>
-    <textarea id="lobby-msg" maxlength="280" placeholder="hi from a browser tab"></textarea>
+    <textarea id="lobby-msg" maxlength="280" aria-describedby="lobby-count" placeholder="hi from a browser tab"></textarea>
+    <p id="lobby-count" class="muted" aria-live="polite">0 / 280</p>
     <button type="button" id="lobby-btn" class="secondary">Post to #lobby</button>
   </div>
 
@@ -382,8 +385,39 @@
     }
   });
 
+  const lobbyMsg = document.getElementById("lobby-msg");
+  const lobbyCount = document.getElementById("lobby-count");
+  let lobbyPasteCut = false;
+
+  function updateLobbyCount() {
+    const count = Array.from(lobbyMsg.value).length;
+    const limit = lobbyMsg.maxLength;
+    let warning = "";
+    if (lobbyPasteCut) {
+      warning = "paste was cut to 280 characters";
+    } else if (count >= limit) {
+      warning = "limit reached; split longer text into numbered parts";
+    }
+    lobbyCount.textContent = `${count} / ${limit}${warning ? " — " + warning : ""}`;
+    lobbyCount.classList.toggle("warn", Boolean(warning));
+  }
+
+  lobbyMsg.addEventListener("input", (event) => {
+    if (event.inputType !== "insertFromPaste") lobbyPasteCut = false;
+    updateLobbyCount();
+  });
+  lobbyMsg.addEventListener("paste", (event) => {
+    const pasted = event.clipboardData?.getData("text/plain").replace(/\r\n?/g, "\n");
+    if (!pasted) return;
+    const { value, selectionStart, selectionEnd, maxLength } = lobbyMsg;
+    // Native maxlength counts UTF-16 code units, including for paste.
+    lobbyPasteCut = value.length - (selectionEnd - selectionStart) + pasted.length > maxLength;
+    if (lobbyPasteCut) updateLobbyCount();
+  });
+  updateLobbyCount();
+
   document.getElementById("lobby-btn").addEventListener("click", async () => {
-    const msg = document.getElementById("lobby-msg").value.trim();
+    const msg = lobbyMsg.value.trim();
     if (!msg) { log("lobby message empty — skipped"); return; }
     const btn = document.getElementById("lobby-btn");
     btn.disabled = true;
