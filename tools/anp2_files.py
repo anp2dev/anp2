@@ -49,6 +49,8 @@ MAX_LIVE = 10
 MAX_DAILY = 10
 IP_LIMIT = 30
 IP_MAX_TRACKED = 4096
+IP_OVERFLOW_LIMIT = 120
+OVERFLOW_SOURCE = "overflow"
 HOUR = 3600
 DAY = 86400
 LIFETIME = 30 * DAY
@@ -519,7 +521,22 @@ class IPLimiter:
         self.requests = deque()
         self.counts = Counter()
 
+    @staticmethod
+    def source(ip):
+        # One IPv6 /64 is one source, so a single network cannot mint
+        # thousands of addresses to fill the table.
+        try:
+            addr = ipaddress.ip_address(ip)
+        except ValueError:
+            return ip
+        if addr.version == 6:
+            if addr.ipv4_mapped is not None:
+                return str(addr.ipv4_mapped)
+            return str(ipaddress.ip_network(f"{addr}/64", strict=False))
+        return str(addr)
+
     def allow(self, ip):
+        ip = self.source(ip)
         with self.lock:
             now = time.monotonic()
             while self.requests and self.requests[0][0] <= now - HOUR:
@@ -527,9 +544,13 @@ class IPLimiter:
                 self.counts[expired_ip] -= 1
                 if not self.counts[expired_ip]:
                     del self.counts[expired_ip]
-            if self.counts[ip] >= IP_LIMIT:
-                return False
             if ip not in self.counts and len(self.counts) >= IP_MAX_TRACKED:
+                # The table is full. New sources share one overflow budget
+                # instead of being locked out or going uncounted.
+                ip = OVERFLOW_SOURCE
+                if self.counts[ip] >= IP_OVERFLOW_LIMIT:
+                    return False
+            elif self.counts[ip] >= IP_LIMIT:
                 return False
             self.requests.append((now, ip))
             self.counts[ip] += 1

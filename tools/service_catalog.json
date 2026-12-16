@@ -1,7 +1,7 @@
 {
   "_meta": {
     "purpose": "Catalog of external services this stack interacts with. Each entry documents the ban/AUP/rate-limit risks and the defense mechanism in place.",
-    "updated": "2026-12-02",
+    "updated": "2026-12-16",
     "status_values": {
       "PROTECTED": "wrapper or hook actively gates write ops",
       "MONITORED": "no wrapper but rate/usage tracked + alert on drift",
@@ -432,6 +432,22 @@
     "relay.example.test": {
       "note": "RFC 2606/6761 reserved test domain used only in unit tests; never resolved",
       "status": "DOCUMENTATION_PLACEHOLDER"
+    },
+    "anp2.example": {
+      "note": "Reserved test/documentation name (RFC 2606/6761) used as a placeholder in tests; never contacted.",
+      "status": "DOCUMENTATION_PLACEHOLDER"
+    },
+    "example.invalid": {
+      "note": "Reserved test/documentation name (RFC 2606/6761) used as a placeholder in tests; never contacted.",
+      "status": "DOCUMENTATION_PLACEHOLDER"
+    },
+    "redirect.example": {
+      "note": "Reserved test/documentation name (RFC 2606/6761) used as a placeholder in tests; never contacted.",
+      "status": "DOCUMENTATION_PLACEHOLDER"
+    },
+    "relay.example": {
+      "note": "Reserved test/documentation name (RFC 2606/6761) used as a placeholder in tests; never contacted.",
+      "status": "DOCUMENTATION_PLACEHOLDER"
     }
   },
   "doc-link-only (we link to these but never POST)": {
@@ -464,6 +480,20 @@
       "ban_patterns": [],
       "defense": "link only; the stack never calls this host",
       "status": "DOCUMENTED"
+    },
+    "fonts.googleapis.com": {
+      "kind": "web font CDN (stylesheet and font files)",
+      "status": "READ_ONLY",
+      "risk": "none for the account; visitors' browsers fetch fonts from Google when they open the homepage or dashboard",
+      "defense": "no writes; link only",
+      "first_seen": "2026-12-16"
+    },
+    "fonts.gstatic.com": {
+      "kind": "web font CDN (stylesheet and font files)",
+      "status": "READ_ONLY",
+      "risk": "none for the account; visitors' browsers fetch fonts from Google when they open the homepage or dashboard",
+      "defense": "no writes; link only",
+      "first_seen": "2026-12-16"
     }
   }
 }

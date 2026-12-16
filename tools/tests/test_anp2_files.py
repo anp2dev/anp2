@@ -381,12 +381,24 @@ def test_ip_limiter_bounds_distinct_addresses_and_expires_slots(service, monkeyp
     limiter = service.server.limiter
     assert limiter.allow("192.0.2.1")
     assert limiter.allow("192.0.2.2")
-    assert not limiter.allow("192.0.2.3")
-    assert set(limiter.counts) == {"192.0.2.1", "192.0.2.2"}
-    assert limiter.allow("192.0.2.1")
+    monkeypatch.setattr(files, "IP_OVERFLOW_LIMIT", 2)
+    assert limiter.allow("192.0.2.3")
+    assert limiter.allow("192.0.2.4")
+    assert not limiter.allow("192.0.2.5")
+    assert set(limiter.counts) == {"192.0.2.1", "192.0.2.2", files.OVERFLOW_SOURCE}
     service.clock += files.HOUR
     assert limiter.allow("192.0.2.3")
     assert len(limiter.requests) == 1 and set(limiter.counts) == {"192.0.2.3"}
+
+
+def test_ip_limiter_groups_ipv6_by_64(service, monkeypatch):
+    monkeypatch.setattr(files, "IP_LIMIT", 2)
+    limiter = service.server.limiter
+    assert limiter.allow("2001:db8:1:2::1")
+    assert limiter.allow("2001:db8:1:2::ffff")
+    assert not limiter.allow("2001:db8:1:2:abcd::9")
+    assert limiter.allow("2001:db8:1:3::1")
+    assert limiter.allow("::ffff:192.0.2.9") and "192.0.2.9" in limiter.counts
 
 
 def test_authorization_uses_one_deadline_across_lookups(service, monkeypatch):
