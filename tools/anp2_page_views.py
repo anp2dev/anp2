@@ -76,10 +76,11 @@ METHOD = (
     "The counter excludes ANP2 automation and requests for JSON, records, and images. Browser, AI, "
     "search crawler, and other bot classes are inferred from the User-Agent, which callers can set "
     "freely. Totals cover available UTC days, which may be partial. Counts and raw request lines "
-    "update about every minute when enabled. The raw export covers the last 7 UTC days and includes User-Agent "
-    "strings up to 300 characters. Published files never include IP address, port, referrer, cookie, "
-    "authorization, or query string fields. The collector keeps only salted visitor deduplication "
-    "keys for today and yesterday in its private state."
+    "update about every minute when enabled. The raw export covers the last 7 UTC days. Browser-class "
+    "lines show the UTC hour and have an empty ua field. Bot-class lines show the UTC time to the second "
+    "and include up to 300 characters of the User-Agent. Published files never include IP address, port, "
+    "referrer, cookie, authorization, or query string fields. The collector keeps only salted visitor "
+    "deduplication keys for today and yesterday in its private state."
 )
 
 def classify(user_agent):
@@ -104,18 +105,27 @@ def request_identity(request):
     return ip, ua if isinstance(ua, str) else ""
 
 
+def render_raw_line(entry):
+    if entry["class"] == "browser":
+        ts = datetime.fromisoformat(entry["ts"])
+        entry["ts"] = ts.replace(minute=0, second=0, microsecond=0).isoformat(timespec="seconds")
+        entry["ua"] = ""
+    return json.dumps(entry, separators=(",", ":")) + "\n"
+
+
 def raw_line(ts, method, path, status, size, ua):
     if not isinstance(method, str) or type(status) is not int or type(size) is not int:
         return None
-    return json.dumps({
+    category = classify(ua)
+    return render_raw_line({
         "ts": datetime.fromtimestamp(ts, timezone.utc).isoformat(timespec="seconds"),
         "method": method if re.fullmatch(r"[A-Z]{1,32}", method) else "other",
         "path": path if PUBLIC_PATH.fullmatch(path) else "other",
         "status": status,
         "bytes": size,
-        "class": classify(ua),
+        "class": category,
         "ua": ua[:UA_LIMIT],
-    }, separators=(",", ":")) + "\n"
+    })
 
 
 def log_snapshot(current):
@@ -344,7 +354,10 @@ def raw_export(state, slug):
     kept = []
     size = 0
     for _, line in reversed(lines):
-        size += len(line)  # raw_line emits ASCII JSON.
+        entry = json.loads(line)
+        if entry["class"] == "browser":
+            line = render_raw_line(entry)
+        size += len(line)  # Raw lines use ASCII JSON.
         if size > RAW_EXPORT_BYTES:
             break
         kept.append(line)

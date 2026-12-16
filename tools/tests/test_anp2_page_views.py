@@ -169,8 +169,8 @@ def test_backfill_exports_rotated_gzip_without_private_fields(tmp_path, set_now)
     rotated["request"]["headers"].update({
         "Cookie": ["private-cookie"], "Authorization": ["private-authorization"],
     })
-    duplicate = record("2026-01-01T00:05:00+00:00")
-    next_load = record(ua="claudebot")
+    duplicate = record("2026-01-01T00:05:42+00:00")
+    next_load = record("2026-01-01T01:23:45+00:00", ua="GPTBot/1.0")
     with gzip.open(logs / "access-rotated.log.gz", "wb") as stream:
         stream.write((json.dumps(rotated) + "\n").encode() + b"\xff\n[1,2]\n")
     (logs / "access.log").write_text(
@@ -193,17 +193,18 @@ def test_backfill_exports_rotated_gzip_without_private_fields(tmp_path, set_now)
             "2026-01-01": {"example-agent": counts(browser=1, ai=1)},
         },
     }
-    assert BROWSER not in daily and "claudebot" not in daily
+    assert BROWSER not in daily and "GPTBot/1.0" not in daily
     assert not (private / "access.ndjson").exists() and not (private / "views.json").exists()
     path = directory / "access.ndjson"
     raw = path.read_text(encoding="utf-8")
-    assert [json.loads(line) for line in raw.splitlines()] == [
-        {"ts": "2025-12-31T23:50:00+00:00", "method": "GET", "path": "/a/example-agent/",
-         "status": 200, "bytes": 123, "class": "browser", "ua": BROWSER},
-        {"ts": "2026-01-01T00:05:00+00:00", "method": "GET", "path": "/a/example-agent/",
-         "status": 200, "bytes": 123, "class": "browser", "ua": BROWSER},
-        {"ts": "2026-01-01T01:00:00+00:00", "method": "GET", "path": "/a/example-agent/",
-         "status": 200, "bytes": 123, "class": "ai", "ua": "claudebot"},
+    raw_lines = raw.splitlines(keepends=True)
+    assert [json.loads(line) for line in raw_lines] == [
+        {"ts": "2025-12-31T23:00:00+00:00", "method": "GET", "path": "/a/example-agent/",
+         "status": 200, "bytes": 123, "class": "browser", "ua": ""},
+        {"ts": "2026-01-01T00:00:00+00:00", "method": "GET", "path": "/a/example-agent/",
+         "status": 200, "bytes": 123, "class": "browser", "ua": ""},
+        {"ts": "2026-01-01T01:23:45+00:00", "method": "GET", "path": "/a/example-agent/",
+         "status": 200, "bytes": 123, "class": "ai", "ua": "GPTBot/1.0"},
     ]
     summary = json.loads((directory / "views.json").read_text())
     assert summary["as_of"] == NOW.isoformat() and summary["method"] == views.METHOD
@@ -215,7 +216,11 @@ def test_backfill_exports_rotated_gzip_without_private_fields(tmp_path, set_now)
     assert stat.S_IMODE(state_path.stat().st_mode) == 0o600
     day = state["dedupe"]["2026-01-01"]
     assert day["salt"] != state["dedupe"]["2025-12-31"]["salt"]
-    ts = datetime.fromisoformat("2026-01-01T00:05:00+00:00").timestamp()
+    ts = duplicate["ts"]
+    assert sorted(state["raw"]["2026-01-01"]["example-agent"]) == [
+        [ts, raw_lines[1]],
+        [next_load["ts"], raw_lines[2]],
+    ]
     visitor = json.dumps([IP, BROWSER, "example-agent", int(ts) // views.DEDUPE_SECONDS], separators=(",", ":"))
     assert sha256(bytes.fromhex(day["salt"]) + visitor.encode()).hexdigest() in day["slugs"]["example-agent"]
     for private in (IP, "198.51.100.1", "private-port", "private-query", "private-referrer",
@@ -262,8 +267,7 @@ def test_raw_window_route_matching_truncation_and_stale_file_cleanup(tmp_path, s
     post = next(line for line in lines if line["path"] == "/a/example-agent/record.ndjson")
     assert (head["method"], head["status"], head["bytes"]) == ("HEAD", 304, 0)
     assert (post["method"], post["status"]) == ("POST", 404)
-    assert sum(line["ua"] == "" for line in lines) == 1
-    assert sum(line["path"] == "other" and line["ua"] == BROWSER for line in lines) == 3
+    assert all(line["class"] == "browser" and line["ua"] == "" for line in lines[1:])
 
     log.unlink()
     views.main(args)
@@ -289,7 +293,7 @@ def test_default_reads_only_new_lines_and_resumes_a_compressed_rotation(tmp_path
 
     append_records(tmp_path / "access.log", record(ua="Googlebot"))
     append_records(log, record())
-    partial_record = json.dumps(record("2026-01-01T01:10:00+00:00"))
+    partial_record = json.dumps(record("2026-01-01T01:10:00+00:00", size=125))
     with log.open("a") as stream:
         stream.write(partial_record[:20])
     views.main(args)
@@ -304,7 +308,7 @@ def test_default_reads_only_new_lines_and_resumes_a_compressed_rotation(tmp_path
     with gzip.open(tmp_path / "agent-pages-2026-01-01T01-15-00.000-size.log.gz", "wb") as stream:
         stream.write(log.read_bytes())
     log.unlink()
-    append_records(log, record("2026-01-01T01:30:00+00:00"))
+    append_records(log, record("2026-01-01T01:30:00+00:00", size=124))
     views.main(args)
     # Renaming alone and then compression must both preserve the checkpoint.
     rolled = tmp_path / "agent-pages-2026-01-01T01-45-00.000-size.log"
@@ -317,8 +321,11 @@ def test_default_reads_only_new_lines_and_resumes_a_compressed_rotation(tmp_path
     result = json.loads((directory / "views.json").read_text())
     assert result["totals_30d"] == counts(browser=2)
     assert result["raw"]["lines"] == 3
-    assert [json.loads(line)["ts"][11:16] for line in (directory / "access.ndjson").read_text().splitlines()] == [
-        "01:00", "01:10", "01:30",
+    lines = [json.loads(line) for line in (directory / "access.ndjson").read_text().splitlines()]
+    assert [(line["ts"], line["bytes"]) for line in lines] == [
+        ("2026-01-01T01:00:00+00:00", 123),
+        ("2026-01-01T01:00:00+00:00", 125),
+        ("2026-01-01T01:00:00+00:00", 124),
     ]
 
 
@@ -365,7 +372,9 @@ def test_exports_follow_signed_time_consent_and_slug_ownership(tmp_path, set_now
                    record("2026-01-01T02:00:00+00:00", ua="new-owner"))
     views.main(args)
     raw = (directory / "access.ndjson").read_text()
-    assert [json.loads(line)["ua"] for line in raw.splitlines()] == ["new-owner"]
+    assert [(line["ts"], line["ua"]) for line in map(json.loads, raw.splitlines())] == [
+        ("2026-01-01T02:00:00+00:00", ""),
+    ]
     assert not (directory / "views.json").exists()
     state = json.loads(out.with_name("state.json").read_text())
     assert not any(state["counts"].values())
@@ -400,20 +409,41 @@ def test_collector_clears_expired_and_unbound_exports_without_a_rebuild(tmp_path
         assert not (directory / "access.ndjson").exists() and not (directory / "views.json").exists()
 
 
+def test_raw_export_removes_private_fields_from_legacy_browser_line(tmp_path, monkeypatch):
+    state_path = tmp_path / "state.json"
+    exact_time = "2026-01-01T06:27:49+00:00"
+    legacy = {"ts": exact_time, "method": "GET", "path": "/a/example-agent/", "status": 200,
+              "bytes": 123, "class": "browser", "ua": "Mozilla/5.0 (SensitiveDevice)"}
+    stored_line = json.dumps(legacy, separators=(",", ":")) + "\n"
+    state = {"raw": {"2026-01-01": {"example-agent": [
+        [datetime.fromisoformat(exact_time).timestamp(), stored_line],
+    ]}}}
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    expected = json.dumps({**legacy, "ts": "2026-01-01T06:00:00+00:00", "ua": ""},
+                          separators=(",", ":")) + "\n"
+    monkeypatch.setattr(views, "RAW_EXPORT_BYTES", len(expected))
+
+    export, count = views.raw_export(views.load_state(state_path), "example-agent")
+
+    assert count == 1
+    assert all(private not in export for private in (exact_time, "Mozilla", "SensitiveDevice"))
+    assert export == expected
+
+
 def test_raw_daily_and_export_caps_keep_newest_requests(tmp_path, monkeypatch):
     state = views.load_state(tmp_path / "state.json")
     optin = {"example-agent": {"since": EARLIEST, "until": None,
                                "claim": {"views": False, "raw": True}}}
     inputs = (
-        record((NOW - timedelta(seconds=index)).isoformat(), ua=f"browser-{index:04d}")
+        record((NOW - timedelta(seconds=index)).isoformat(), size=10_000 + index)
         for index in range(views.RAW_DAY_LIMIT + 1)
     )
     views.ingest(state, inputs, NOW, optin, legacy=False)
     bucket = state["raw"]["2026-01-01"]["example-agent"]
     assert len(bucket) == 5_000
-    assert json.loads(bucket[0][1])["ua"] == "browser-4999"
+    assert json.loads(bucket[0][1])["bytes"] == 14_999
     sample = max(bucket)[1]
     monkeypatch.setattr(views, "RAW_EXPORT_BYTES", 2 * len(sample))
     export, count = views.raw_export(state, "example-agent")
     assert count == 2
-    assert [json.loads(line)["ua"] for line in export.splitlines()] == ["browser-0001", "browser-0000"]
+    assert [json.loads(line)["bytes"] for line in export.splitlines()] == [10_001, 10_000]

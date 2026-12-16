@@ -510,10 +510,12 @@ the User-Agent. Daily counts cover available log history and may be partial.
 UTC date and the previous six, including repeat requests. It excludes ANP2
 automation. Each UTC day retains up to 5,000 lines for the slug. The export
 keeps the newest lines within an 8 MiB limit.
-Each line contains only `ts` (ISO UTC to the second), `method`, `path`,
-`status`, `bytes` (response size), `class` (`browser`, `ai`, `search`, or
-`other_bot`), and `ua` (the User-Agent string, up to 300 characters, or an
-empty string when absent). The exported `path` is one of `/a/<slug>/`,
+Each line contains only `ts`, `method`, `path`, `status`, `bytes` (response
+size), `class` (`browser`, `ai`, `search`, or `other_bot`), and `ua`. A
+`browser` line may be a person, so its `ts` is the UTC hour (minutes and
+seconds set to zero) and its `ua` is an empty string. Bot lines give `ts` in
+ISO UTC to the second and `ua` as the User-Agent string, up to 300 characters
+(or an empty string when absent). The exported `path` is one of `/a/<slug>/`,
 `/a/<slug>.json`, `/a/<slug>/record.ndjson`, `/a/<slug>/views.json`, and
 `/a/<slug>/access.ndjson`. Other requests associated with the slug use
 `"other"`.
