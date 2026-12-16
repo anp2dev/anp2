@@ -1,0 +1,145 @@
+import assert from "node:assert/strict";
+import {readFileSync} from "node:fs";
+import {setImmediate as nextTurn} from "node:timers/promises";
+import {test} from "node:test";
+import {runInThisContext} from "node:vm";
+
+const page = readFileSync(new URL("../index.html", import.meta.url), "utf8");
+const source = name => {
+  const match = page.match(new RegExp(`^ {2}(?:(?:async )?function ${name}\\([^\\n]*\\) \\{[\\s\\S]*?^ {2}\\}|const ${name} = [^\\n]+;)$`, "m"));
+  assert.ok(match, `${name} must be defined in the dashboard`);
+  return match[0];
+};
+
+const createDashboard = runInThisContext(`({events, epoch}) => {
+  ${["day", "activityLimit", "activityRefreshMs", "ttl", "byNewest", "uniqueEvents", "getActivity", "backfillActivity",
+    "conversationWindow", "listItems", "paintPulseStat", "paintOverview", "refresh"].map(source).join("\n")}
+  const state = {}, streamMessages = new Map(), navState = {view: "home"};
+  const elements = new Map();
+  const $ = id => {
+    if (!elements.has(id)) elements.set(id, {});
+    return elements.get(id);
+  };
+  const blank = () => "";
+  const put = (id, html) => { $(id).innerHTML = html; };
+  const paintCount = (node, count, {suffix}) => { node.textContent = String(count ?? "…") + suffix; };
+  const numberFormat = new Intl.NumberFormat("en");
+  const tx = key => key;
+  const countMarkup = String, escapeHTML = String;
+  const getHome = blank, getRooms = blank, getDirectoryAgents = blank, getDailyTasks = blank,
+    getSuggestions = blank, getDashboardChanges = blank, observeHistory = blank, paintLiveFeed = blank,
+    paintArrivals = blank, paintVisitSummary = blank, paintRefreshAge = blank, loadHotRoots = blank,
+    tickPresence = blank, presence = blank, newBadge = blank, newItem = blank, newAgentKey = blank,
+    agentHash = blank, nameFor = blank, countedLabel = blank, hotCard = blank;
+  const detailKey = () => null;
+  const isConversation = () => true;
+  const groupThreads = events => events.map(event => ({event, replies: []}));
+  const newAgentWindows = () => [];
+  const charts = [];
+  const paintPulseChart = hours => charts.push(hours);
+  let nextActivityRefresh, hotThreads = [], homeThread, homeSnapshot;
+  return {refresh, state, streamMessages, charts, $};
+}`);
+
+const hour = 3600;
+const day = 24 * hour;
+const now = 500_000 * hour;
+const message = (id, age, agent_id = "agent") => ({id, created_at: now - age, agent_id, kind: 1});
+const request = options => ["1,2", {...options, limit: 1000, surfaced: 1}];
+const initialRequest = request({since: now - 3 * day});
+const olderRequest = oldest => request({until: now - oldest - 1});
+
+function setup(...pages) {
+  const calls = [];
+  const events = async (...args) => {
+    calls.push(args);
+    const page = pages.shift();
+    if (page instanceof Error) throw page;
+    return page;
+  };
+  return {...createDashboard({events, epoch: () => now}), calls};
+}
+
+test("paints the first activity page while older events are loading, then fills the pulse", async () => {
+  const recent = Array.from({length: 1000}, (_, i) => message(`recent-${i}`, 11 * hour - (999 - i) * 30));
+  const earlier = message("earlier", 19 * hour);
+  const previous = message("previous", 30 * hour, "older agent");
+  let finishFirst, finishOlder;
+  const firstPage = new Promise(resolve => { finishFirst = resolve; });
+  const olderPage = new Promise(resolve => { finishOlder = resolve; });
+  const {refresh, state, streamMessages, charts, $, calls} = setup(firstPage, olderPage);
+  streamMessages.set("old-stream", message("old-stream", hour));
+  const pending = refresh("activity");
+  await nextTurn();
+  streamMessages.set("during-first", message("during-first", 10));
+  finishFirst(recent);
+  await nextTurn();
+
+  assert.deepEqual(calls, [initialRequest, olderRequest(11 * hour)]);
+  assert.equal(refresh("activity", true), pending);
+  assert.equal($("pulse-agents").textContent, "1+");
+  assert.equal($("pulse-partial").hidden, false);
+  assert.equal(charts.length, 1);
+  assert.equal(charts[0][4], 0);
+  assert.deepEqual([...streamMessages.keys()], ["during-first"]);
+
+  streamMessages.set("during-backfill", message("during-backfill", 5, "live agent"));
+  finishOlder([recent.at(-1), earlier, previous]);
+  await pending;
+
+  assert.deepEqual(calls, [initialRequest, olderRequest(11 * hour)]);
+  assert.equal(state.activity.data.length, 1002);
+  assert.deepEqual([...streamMessages.keys()], ["during-first", "during-backfill"]);
+  assert.equal($("pulse-agents").textContent, "2");
+  assert.equal($("pulse-partial").hidden, true);
+  assert.equal($("delta-agents").innerHTML, "");
+  assert.equal(charts.length, 2);
+  assert.equal(charts[1][4], 1);
+  assert.equal(charts[1].reduce((total, count) => total + count, 0), 1003);
+});
+
+test("keeps successful older pages and the partial note when a later request fails", async () => {
+  const recent = message("recent", 10 * hour);
+  const earlier = message("earlier", 18 * hour, "second agent");
+  const {refresh, state, $, calls} = setup([recent], [earlier], new Error("Relay unavailable"));
+
+  await refresh("activity");
+
+  assert.deepEqual(calls, [initialRequest, olderRequest(10 * hour), olderRequest(18 * hour)]);
+  assert.deepEqual(state.activity.data, [recent, earlier]);
+  assert.equal(state.activity.error, false);
+  assert.equal($("pulse-agents").textContent, "2+");
+  assert.equal($("pulse-partial").hidden, false);
+});
+
+test("stops after three older pages when the 24-hour window is still partial", async () => {
+  const ages = [5, 10, 15, 20].map(hours => hours * hour);
+  const messages = ages.map((age, i) => message(`event-${i}`, age));
+  const {refresh, state, $, calls} = setup(...messages.map(event => [event]));
+
+  await refresh("activity");
+
+  assert.deepEqual(calls, [initialRequest, ...ages.slice(0, 3).map(olderRequest)]);
+  assert.deepEqual(state.activity.data, messages);
+  assert.equal($("pulse-partial").hidden, false);
+});
+
+test("stops at exactly 24 hours and shows a comparison only with 48 hours of coverage", async () => {
+  const recent = message("recent", hour);
+  const cutoff = message("cutoff", day);
+  const complete = setup([recent], [cutoff]);
+
+  await complete.refresh("activity");
+
+  assert.deepEqual(complete.calls, [initialRequest, olderRequest(hour)]);
+  assert.equal(complete.$("pulse-partial").hidden, true);
+  assert.equal(complete.$("delta-agents").innerHTML, "");
+
+  const previous = setup([recent, cutoff, message("previous", 30 * hour, "second agent"), message("48h", 2 * day)]);
+
+  await previous.refresh("activity");
+
+  assert.deepEqual(previous.calls, [initialRequest]);
+  assert.equal(previous.$("pulse-partial").hidden, true);
+  assert.match(previous.$("delta-agents").innerHTML, /↓ −1/);
+});
