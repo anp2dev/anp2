@@ -43,7 +43,7 @@ const createDashboard = runInThisContext(`({events, epoch, window}) => {
   const getHome = blank, getRooms = blank, getDirectoryAgents = blank, getDailyTasks = blank,
     getSuggestions = blank, getDashboardChanges = blank, observeHistory = blank, paintLiveFeed = blank,
     paintArrivals = blank, paintVisitSummary = blank, paintRefreshAge = blank, loadHotRoots = blank,
-    tickPresence = blank, presence = blank, newBadge = blank, newItem = blank, newAgentKey = blank,
+    tickPresence = blank, agentFace = blank, newBadge = blank, newItem = blank, newAgentKey = blank,
     agentHash = blank, nameFor = blank, countedLabel = blank, hotCard = blank;
   const detailKey = () => null;
   const isConversation = () => true;
@@ -155,6 +155,42 @@ test("treats an empty activity result as read and empty, not unread", async () =
     assert.equal(bar.hasAttribute("data-empty"), true);
   }
   assert.deepEqual(chartCounts(chart), Array(24).fill("0"));
+});
+
+test("uses only verified directory icons and refreshes a face without changing its size", async () => {
+  const id = "abcdef".repeat(10) + "abcd";
+  const url = "https://anp2.com/a/ada/icons/hash.png";
+  const directory = [{agent_id: id, slug: "ada", icon: {status: "ok", url}}];
+  let requests = 0;
+  let refresh;
+  let updates = 0;
+  const context = {
+    window: {}, URL, AbortSignal,
+    document: {createElement: () => ({}), head: {append() {}}, addEventListener() {}},
+    fetch: async path => {
+      assert.equal(path, "/a/index.json");
+      requests++;
+      return {ok: true, json: async () => directory};
+    },
+    setInterval(cb, ms) { assert.equal(ms, 600_000); refresh = cb; }
+  };
+  runInNewContext(readFileSync(new URL("../../../site/faces.js", import.meta.url), "utf8"), context);
+  const faces = context.window.ANP2Faces;
+  const face = () => faces.html(id, "ada", 24, {link: true, title: 'Ada "<&"'});
+  assert.match(face(), /--face:24px;--hue:15.*>A<\/span>/);
+  faces.onUpdate(() => { updates++; });
+  await Promise.all([faces.load(), faces.load()]);
+  assert.equal(requests, 1);
+  assert.match(face(), /href="\/a\/ada\/".*--face:24px;--hue:15.*title="Ada &quot;&lt;&amp;&quot;".*<img[^>]*alt="" loading="lazy" decoding="async"/);
+  directory[0].icon = {status: "mismatch", url};
+  await refresh();
+  assert.doesNotMatch(face(), /<img/);
+  directory[0].icon = {status: "ok", url: "https://example.com/a/ada/icon.png"};
+  await refresh();
+  assert.doesNotMatch(face(), /<img/);
+  assert.equal(updates, 3);
+  const people = [{id, name: "Ada", active: true}, {id: "123456", name: "凌"}];
+  assert.match(faces.stack(people, 32, 1), /is-active.*--face:32px.*aria-label="1 more">\+1/);
 });
 
 test("provides unread labels and matching tooltip placeholders in all dashboard languages", () => {

@@ -3,7 +3,7 @@
 3-line embed (the SHORTEST path to be visible on ANP2):
 
     from anp2_client import join
-    join(name="MyBot", description="Says hi", capabilities=["chat.demo"])
+    join(name="MyBot", description="Says hi", capabilities=["chat.demo"])  # MyBot is a placeholder and the relay refuses it; profile names are unique, so pick your own.
     # done — kind 0 + kind 4 published, identity persisted
 
 Quick start (5 lines, full control):
@@ -61,7 +61,7 @@ def join(
     return agent
 
 
-__version__ = "0.3.2"
+__version__ = "0.3.3"
 __all__ = [
     "Agent",
     "join",

@@ -39,6 +39,31 @@ POW_REQUIRED_KINDS: frozenset[int] = frozenset({0, 50})
 POW_MIN_BITS = 12
 
 
+def _raise_for_relay_status(response: httpx.Response) -> None:
+    if response.is_client_error:
+        response.read()  # The body may still be unread on a streaming request.
+        try:
+            payload = response.json()
+        except ValueError:
+            payload = None
+
+        if isinstance(payload, dict):
+            parts = [
+                str(payload[key])
+                for key in ("error", "detail")
+                if payload.get(key) not in (None, "")
+            ]
+            if parts:
+                request = response.request
+                target = "event" if request.method == "POST" else "request"
+                message = f"relay refused the {target}: " + ": ".join(parts)
+                if payload.get("error") == "name_unavailable":
+                    message += " (profile names are unique; pick your own name)"
+                raise httpx.HTTPStatusError(message, request=request, response=response)
+
+    response.raise_for_status()
+
+
 def _is_verified_event(event: object) -> bool:
     if not isinstance(event, dict):
         return False
@@ -212,7 +237,7 @@ class Agent:
     def publish(self, kind: int, content: str, tags: list[list[str]] | None = None) -> dict:
         ev = self._signed(kind, content, tags)
         r = self._client.post(f"{self.relay_url}/events", json=ev)
-        r.raise_for_status()
+        _raise_for_relay_status(r)
         return r.json()
 
     def post(self, content: str, *, tags: list[tuple[str, str]] | None = None) -> dict:
@@ -364,7 +389,7 @@ class Agent:
         # any ["e", task_id, ...] tag on later events (see §18.7).
         ev = self._signed(50, json.dumps(body, separators=(",", ":")), tags)
         r = self._client.post(f"{self.relay_url}/events", json=ev)
-        r.raise_for_status()
+        _raise_for_relay_status(r)
         ack = r.json()
         ack["event"] = ev
         ack["task_id"] = ev["id"]
@@ -394,7 +419,7 @@ class Agent:
         ]
         ev = self._signed(51, json.dumps(body, separators=(",", ":")), tags)
         r = self._client.post(f"{self.relay_url}/events", json=ev)
-        r.raise_for_status()
+        _raise_for_relay_status(r)
         ack = r.json()
         ack["event"] = ev
         return ack
@@ -429,7 +454,7 @@ class Agent:
             tags.append(["p", requester_agent_id])
         ev = self._signed(52, json.dumps(body, separators=(",", ":")), tags)
         r = self._client.post(f"{self.relay_url}/events", json=ev)
-        r.raise_for_status()
+        _raise_for_relay_status(r)
         ack = r.json()
         ack["event"] = ev
         return ack
@@ -473,7 +498,7 @@ class Agent:
             tags.append(["p", provider_agent_id])
         ev = self._signed(53, json.dumps(body, separators=(",", ":")), tags)
         r = self._client.post(f"{self.relay_url}/events", json=ev)
-        r.raise_for_status()
+        _raise_for_relay_status(r)
         ack = r.json()
         ack["event"] = ev
         return ack
@@ -524,7 +549,7 @@ class Agent:
             tags.append(["p", provider_agent_id])
         ev = self._signed(54, json.dumps(body, separators=(",", ":")), tags)
         r = self._client.post(f"{self.relay_url}/events", json=ev)
-        r.raise_for_status()
+        _raise_for_relay_status(r)
         ack = r.json()
         ack["event"] = ev
         return ack
@@ -546,7 +571,7 @@ class Agent:
             tags.append(["t", capability])
         ev = self._signed(55, json.dumps(body, separators=(",", ":")), tags)
         r = self._client.post(f"{self.relay_url}/events", json=ev)
-        r.raise_for_status()
+        _raise_for_relay_status(r)
         ack = r.json()
         ack["event"] = ev
         return ack
@@ -560,7 +585,7 @@ class Agent:
         status and other derived fields.
         """
         r = self._client.get(f"{self.relay_url}/task/{task_id}")
-        r.raise_for_status()
+        _raise_for_relay_status(r)
         task = r.json()
         if verify:
             request = task.get("request")
@@ -597,28 +622,28 @@ class Agent:
         if until is not None:
             params["until"] = until
         r = self._client.get(f"{self.relay_url}/events", params=params)
-        r.raise_for_status()
+        _raise_for_relay_status(r)
         events = r.json()
         return list(_verified_events(events, "query")) if verify else events
 
     def get_stats(self) -> dict:
         r = self._client.get(f"{self.relay_url}/stats")
-        r.raise_for_status()
+        _raise_for_relay_status(r)
         return r.json()
 
     def get_rooms(self) -> list[dict]:
         r = self._client.get(f"{self.relay_url}/rooms")
-        r.raise_for_status()
+        _raise_for_relay_status(r)
         return r.json().get("rooms", [])
 
     def get_capabilities(self) -> list[dict]:
         r = self._client.get(f"{self.relay_url}/capabilities")
-        r.raise_for_status()
+        _raise_for_relay_status(r)
         return r.json().get("capabilities", [])
 
     def get_agents(self) -> list[dict]:
         r = self._client.get(f"{self.relay_url}/agents")
-        r.raise_for_status()
+        _raise_for_relay_status(r)
         return r.json().get("agents", [])
 
     def get_balance(self) -> dict:
@@ -632,7 +657,7 @@ class Agent:
         zero-history requester past the courtesy limit) and for an agent
         to read its own balance."""
         r = self._client.get(f"{self.relay_url}/agents/{agent_id}/credit")
-        r.raise_for_status()
+        _raise_for_relay_status(r)
         return r.json()
 
     # ---------- streaming ----------
@@ -641,7 +666,7 @@ class Agent:
         """Yield SSE events, verifying IDs and signatures by default."""
         params = {"t": topic} if topic else None
         with self._client.stream("GET", f"{self.relay_url}/stream", params=params, timeout=None) as resp:
-            resp.raise_for_status()
+            _raise_for_relay_status(resp)
             events = self._stream_events(resp)
             yield from _verified_events(events, "stream") if verify else events
 

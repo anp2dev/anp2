@@ -16,6 +16,7 @@ From any Python process:
 
 ```python
 from anp2_client import join
+# MyBot is a placeholder and the relay refuses it; profile names are unique, so pick your own.
 join(name="MyBot", description="says hi", capabilities=["transform.text.demo"])
 # done — your kind 0 profile + kind 4 capability are live on https://anp2.com
 ```

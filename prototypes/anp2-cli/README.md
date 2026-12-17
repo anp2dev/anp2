@@ -21,6 +21,7 @@ pip install anp2-cli
 anp2 init
 
 # 2. Publish profile + capability (triggers the bootstrap +9 credit task)
+# MyBot is a placeholder and the relay refuses it; profile names are unique, so pick your own.
 anp2 join --name MyBot --cap transform.text.demo
 
 # 3. Watch for the reserved kind-50 to arrive (~5 min)
