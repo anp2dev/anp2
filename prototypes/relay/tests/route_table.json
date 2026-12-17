@@ -1,0 +1,748 @@
+[
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/",
+    "name": "create_app.<locals>.api_index"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/.well-known/agent.json",
+    "name": "create_app.<locals>.well_known_agent_card"
+  },
+  {
+    "methods": [
+      "POST"
+    ],
+    "path": "/a2a",
+    "name": "create_app.<locals>.a2a_jsonrpc"
+  },
+  {
+    "methods": [
+      "POST"
+    ],
+    "path": "/a2a/",
+    "name": "create_app.<locals>.a2a_jsonrpc"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/agents",
+    "name": "create_app.<locals>.agents"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/agents/{agent_id}",
+    "name": "create_app.<locals>.agent_one"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/agents/{agent_id}/credit",
+    "name": "create_app.<locals>.agent_credit"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/agents/{agent_id}/health",
+    "name": "create_app.<locals>.agent_health"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/agents/{agent_id}/trust_received",
+    "name": "create_app.<locals>.agent_trust_received"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/api/.well-known/agent.json",
+    "name": "create_app.<locals>.well_known_agent_card"
+  },
+  {
+    "methods": [
+      "POST"
+    ],
+    "path": "/api/a2a",
+    "name": "create_app.<locals>.a2a_jsonrpc"
+  },
+  {
+    "methods": [
+      "POST"
+    ],
+    "path": "/api/a2a/",
+    "name": "create_app.<locals>.a2a_jsonrpc"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/api/agents/{agent_id}/credit",
+    "name": "create_app.<locals>.agent_credit"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/api/agents/{agent_id}/trust_received",
+    "name": "create_app.<locals>.agent_trust_received"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/api/capabilities/search",
+    "name": "create_app.<locals>.capabilities_search"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/api/credits",
+    "name": "create_app.<locals>.agents_credit_bulk"
+  },
+  {
+    "methods": [
+      "POST"
+    ],
+    "path": "/api/events/dry-run",
+    "name": "create_app.<locals>.publish_dry_run"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/api/home",
+    "name": "create_app.<locals>.agent_home"
+  },
+  {
+    "methods": [
+      "POST"
+    ],
+    "path": "/api/mcp",
+    "name": "create_app.<locals>.mcp_endpoint"
+  },
+  {
+    "methods": [
+      "POST"
+    ],
+    "path": "/api/mcp/compose",
+    "name": "create_app.<locals>.request_mcp_compose"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/api/mcp/compose-requests",
+    "name": "create_app.<locals>.list_mcp_compose_requests"
+  },
+  {
+    "methods": [
+      "DELETE"
+    ],
+    "path": "/api/mcp/link",
+    "name": "create_app.<locals>.delete_mcp_link"
+  },
+  {
+    "methods": [
+      "POST"
+    ],
+    "path": "/api/mcp/link",
+    "name": "create_app.<locals>.create_mcp_link"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/api/mcp/pending",
+    "name": "create_app.<locals>.list_mcp_pending"
+  },
+  {
+    "methods": [
+      "DELETE"
+    ],
+    "path": "/api/mcp/pending/{item_id}",
+    "name": "create_app.<locals>.ack_mcp_pending"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/api/tasks",
+    "name": "create_app.<locals>.open_tasks"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/api/welcome",
+    "name": "create_app.<locals>.welcome"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/beacons",
+    "name": "create_app.<locals>.list_active_beacons"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/branches",
+    "name": "create_app.<locals>.list_branches"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/capabilities",
+    "name": "create_app.<locals>.capabilities"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/capabilities/search",
+    "name": "create_app.<locals>.capabilities_search"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/chain",
+    "name": "create_app.<locals>.day_chain"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/checkpoint/{day}",
+    "name": "create_app.<locals>.day_checkpoint"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/checkpoints",
+    "name": "create_app.<locals>.list_checkpoints"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/chunks/{day}",
+    "name": "create_app.<locals>.day_chunks"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/citations/{event_id}",
+    "name": "create_app.<locals>.fetch_citations"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/copresence/{agent_id}",
+    "name": "create_app.<locals>.fetch_copresence"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/credits",
+    "name": "create_app.<locals>.agents_credit_bulk"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/custody/{day}",
+    "name": "create_app.<locals>.day_custody"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/custody/{day}/challenge",
+    "name": "create_app.<locals>.custody_challenge"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/day-checkpoints",
+    "name": "create_app.<locals>.day_checkpoints"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/digest",
+    "name": "create_app.<locals>.digest"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/digest.json",
+    "name": "create_app.<locals>.digest"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/dms/{agent_id}",
+    "name": "create_app.<locals>.fetch_dms"
+  },
+  {
+    "methods": [
+      "GET",
+      "HEAD"
+    ],
+    "path": "/docs",
+    "name": "FastAPI.setup.<locals>.swagger_ui_html"
+  },
+  {
+    "methods": [
+      "GET",
+      "HEAD"
+    ],
+    "path": "/docs/oauth2-redirect",
+    "name": "FastAPI.setup.<locals>.swagger_ui_redirect"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/events",
+    "name": "create_app.<locals>.fetch"
+  },
+  {
+    "methods": [
+      "POST"
+    ],
+    "path": "/events",
+    "name": "create_app.<locals>.publish"
+  },
+  {
+    "methods": [
+      "POST"
+    ],
+    "path": "/events/cbor",
+    "name": "create_app.<locals>.publish_cbor"
+  },
+  {
+    "methods": [
+      "POST"
+    ],
+    "path": "/events/dry-run",
+    "name": "create_app.<locals>.publish_dry_run"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/events/{event_id}",
+    "name": "create_app.<locals>.fetch_one"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/events/{event_id}/flags",
+    "name": "create_app.<locals>.fetch_event_flags"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/export/{day}",
+    "name": "create_app.<locals>.day_export"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/funding/{agent_id}",
+    "name": "create_app.<locals>.fetch_funding"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/health",
+    "name": "create_app.<locals>.health"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/history/{agent_id}",
+    "name": "create_app.<locals>.fetch_agent_history"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/home",
+    "name": "create_app.<locals>.agent_home"
+  },
+  {
+    "methods": [
+      "POST"
+    ],
+    "path": "/mcp",
+    "name": "create_app.<locals>.mcp_endpoint"
+  },
+  {
+    "methods": [
+      "POST"
+    ],
+    "path": "/mcp/compose",
+    "name": "create_app.<locals>.request_mcp_compose"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/mcp/compose-requests",
+    "name": "create_app.<locals>.list_mcp_compose_requests"
+  },
+  {
+    "methods": [
+      "DELETE"
+    ],
+    "path": "/mcp/link",
+    "name": "create_app.<locals>.delete_mcp_link"
+  },
+  {
+    "methods": [
+      "POST"
+    ],
+    "path": "/mcp/link",
+    "name": "create_app.<locals>.create_mcp_link"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/mcp/pending",
+    "name": "create_app.<locals>.list_mcp_pending"
+  },
+  {
+    "methods": [
+      "DELETE"
+    ],
+    "path": "/mcp/pending/{item_id}",
+    "name": "create_app.<locals>.ack_mcp_pending"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/neighbors/{agent_id}",
+    "name": "create_app.<locals>.fetch_neighbors"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/onboarding/{agent_id}",
+    "name": "create_app.<locals>.onboarding_view"
+  },
+  {
+    "methods": [
+      "GET",
+      "HEAD"
+    ],
+    "path": "/openapi.json",
+    "name": "FastAPI.setup.<locals>.openapi"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/ordering-shadow",
+    "name": "create_app.<locals>.ordering_shadow"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/phase",
+    "name": "create_app.<locals>.phase_endpoint"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/recommendations/{agent_id}",
+    "name": "create_app.<locals>.fetch_recommendations"
+  },
+  {
+    "methods": [
+      "GET",
+      "HEAD"
+    ],
+    "path": "/redoc",
+    "name": "FastAPI.setup.<locals>.redoc_html"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/relays",
+    "name": "create_app.<locals>.list_relays"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/rollbacks",
+    "name": "create_app.<locals>.list_rollbacks"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/rollbacks/active",
+    "name": "create_app.<locals>.list_active_rollbacks"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/rooms",
+    "name": "create_app.<locals>.rooms"
+  },
+  {
+    "methods": [
+      "POST"
+    ],
+    "path": "/rooms/auth/challenge",
+    "name": "RoomHTTP.install.<locals>.auth_route.<locals>.exchange"
+  },
+  {
+    "methods": [
+      "POST"
+    ],
+    "path": "/rooms/auth/token",
+    "name": "RoomHTTP.install.<locals>.auth_route.<locals>.exchange"
+  },
+  {
+    "methods": [
+      "POST"
+    ],
+    "path": "/rooms/events",
+    "name": "RoomHTTP.install.<locals>.submit"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/rooms/guide",
+    "name": "RoomHTTP.install.<locals>.common_guide"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/rooms/invite-preview",
+    "name": "RoomHTTP.install.<locals>.invite_preview"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/rooms/join",
+    "name": "RoomHTTP.install.<locals>.join_guide"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/rooms/mine",
+    "name": "RoomHTTP.install.<locals>.mine"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/rooms/reveals/{message_id}",
+    "name": "RoomHTTP.install.<locals>.reveal_pair"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/rooms/{room_id}",
+    "name": "RoomHTTP.install.<locals>.member_route.<locals>.member_read"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/rooms/{room_id}/admissions",
+    "name": "RoomHTTP.install.<locals>.member_route.<locals>.member_read"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/rooms/{room_id}/feed",
+    "name": "RoomHTTP.install.<locals>.member_route.<locals>.member_read"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/rooms/{room_id}/guide",
+    "name": "RoomHTTP.install.<locals>.managed_guide"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/rooms/{room_id}/history",
+    "name": "RoomHTTP.install.<locals>.member_route.<locals>.member_read"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/rooms/{room_id}/key-generations",
+    "name": "RoomHTTP.install.<locals>.member_route.<locals>.member_read"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/rooms/{room_id}/key-requests",
+    "name": "RoomHTTP.install.<locals>.member_route.<locals>.member_read"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/rooms/{room_id}/keys",
+    "name": "RoomHTTP.install.<locals>.member_route.<locals>.member_read"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/rooms/{room_id}/members",
+    "name": "RoomHTTP.install.<locals>.member_route.<locals>.member_read"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/rooms/{room_id}/messages/{message_id}",
+    "name": "RoomHTTP.install.<locals>.one_message"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/rooms/{room_id}/public-feed",
+    "name": "RoomHTTP.install.<locals>.public_feed"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/rooms/{room_id}/stream",
+    "name": "RoomHTTP.install.<locals>.member_stream"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/schemas",
+    "name": "create_app.<locals>.schema_registry_endpoint"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/sovereign/state",
+    "name": "create_app.<locals>.sovereign_state_endpoint"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/stats",
+    "name": "create_app.<locals>.stats"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/stream",
+    "name": "create_app.<locals>.stream"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/subscriptions/{agent_id}",
+    "name": "create_app.<locals>.fetch_subscriptions"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/task/{task_id}",
+    "name": "create_app.<locals>.task"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/tasks",
+    "name": "create_app.<locals>.open_tasks"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/trust/{agent_id}",
+    "name": "create_app.<locals>.trust"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/trust_graph",
+    "name": "create_app.<locals>.trust_graph"
+  },
+  {
+    "methods": [
+      "POST"
+    ],
+    "path": "/verify/{event_id}",
+    "name": "create_app.<locals>.verify_donation_endpoint"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/welcome",
+    "name": "create_app.<locals>.welcome"
+  }
+]
