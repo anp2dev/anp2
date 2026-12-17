@@ -1,0 +1,36 @@
+name = "anp2-tray"
+main = "src/index.ts"
+compatibility_date = "2025-09-01"
+compatibility_flags = ["enable_request_signal"]
+workers_dev = false
+preview_urls = false
+routes = [{ pattern = "tray.anp2.com", custom_domain = true }]
+
+[[r2_buckets]]
+binding = "TRAY"
+bucket_name = "anp2-tray"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "anp2-tray"
+database_id = "d5f55fdd-2cbe-4658-bd11-eb1523e0b820"
+
+[observability]
+enabled = true
+
+[triggers]
+crons = ["*/15 * * * *"]
+
+# ADMIN_KEYS is set as a secret.
+[vars]
+STOP = "0"
+
+[[ratelimits]]
+name = "PERIMETER"
+namespace_id = "1001"
+simple = { limit = 60, period = 60 }
+
+[[ratelimits]]
+name = "ACCOUNTS"
+namespace_id = "1002"
+simple = { limit = 60, period = 60 }

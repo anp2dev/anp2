@@ -2,6 +2,7 @@ from collections import Counter
 from datetime import datetime, timedelta, timezone
 import gzip
 from hashlib import sha256
+import io
 import json
 import stat
 
@@ -366,6 +367,9 @@ def test_exports_follow_signed_time_consent_and_slug_ownership(tmp_path, set_now
     assert not any(json.loads(out.with_name("state.json").read_text())["raw"].values())
 
     new_owner_time = claim_time + 3600
+    # The collector still fences a changed owner in an old pre-registry snapshot.
+    (root / views.pages.SITE_OWNERS).unlink()
+    (root / "index.json").unlink()
     publish_policy(root, out, key="b" * 64, created_at=claim_time,
                    owner_since=new_owner_time, publish_views=False)
     assert not (directory / "views.json").exists()
@@ -381,6 +385,36 @@ def test_exports_follow_signed_time_consent_and_slug_ownership(tmp_path, set_now
     assert not any(state["counts"].values())
     assert not any(day["slugs"] for day in state["dedupe"].values())
     assert all(token not in json.dumps(state) for token in ("at-claim", "previous-owner"))
+
+
+def test_subdomain_exports_use_current_consent_epoch_and_stay_separate(tmp_path, monkeypatch, set_now):
+    out = tmp_path / "state" / "daily.json"
+    root = tmp_path / "pages"
+    expiry = "2026-01-01T13:00:00.500Z"
+    directory = publish_policy(root, out, expires_at=expiry, publish_raw=False)
+    manifest = views.pages.read_optin(out.with_name("optin.json"))
+    policies = views.active_optins(root, manifest, NOW)
+    metadata = json.loads((root / "_sites" / "example-agent.json").read_text())["views"]
+    assert metadata["until"] == datetime.fromisoformat(expiry).timestamp()
+    epoch = policies["example-agent"]["epoch"]
+    assert epoch == metadata["epoch"]
+
+    def query(request, timeout):
+        assert request.get_header("Authorization") == "Bearer fixture"
+        assert b"SUM(_sample_interval)" in request.data
+        return io.BytesIO(json.dumps({"data": [
+            {"index1": "example-agent", "blob1": "uploaded", "blob2": KEY, "blob3": epoch, "views": "3"},
+            {"index1": "example-agent", "blob1": "profile", "blob2": KEY, "blob3": "stale", "views": 15},
+        ]}).encode())
+
+    monkeypatch.setattr(views, "urlopen", query)
+    views.publish_subdomain_views(root, policies, "account", "fixture")
+    path = directory / "subdomain-views.json"
+    result = json.loads(path.read_text())
+    assert result["uploaded_documents"] == 3 and result["generated_profile"] == 0
+    assert not (directory / "views.json").exists() and not (directory / "access.ndjson").exists()
+    views.publish(root, {}, now=NOW)
+    assert not path.exists()
 
 
 def test_collector_clears_expired_and_unbound_exports_without_a_rebuild(tmp_path, set_now):

@@ -1,3 +1,4 @@
+import ast
 import base64
 from concurrent.futures import ThreadPoolExecutor
 from email.message import Message
@@ -25,7 +26,7 @@ from tools import anp2_files as files
 KEY = "0123456789abcdef" * 4
 OTHER = "b" * 64
 BASE = "https://example.test"
-SLUG = "example-2"
+SLUG = "key-" + KEY[:12]
 NOW = 1_767_225_600
 TEXT = '<svg onload="alert(1)">&\''
 
@@ -34,6 +35,22 @@ def image_bytes(fmt="PNG", size=(16, 16), color=(30, 60, 90), **options):
     output = io.BytesIO()
     Image.new("RGB", size, color).save(output, format=fmt, **options)
     return output.getvalue()
+
+
+def test_every_upload_error_defines_a_detail_with_numeric_limits():
+    source = ast.parse(Path(files.__file__).read_text())
+    for call in ast.walk(source):
+        if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+                and call.func.id == "UploadError"):
+            continue
+        status, code, detail = call.args
+        # Render constants and f-strings with representative request-local values.
+        values = dict(vars(files), field="x", limit=files.MAX_BODY, length=1,
+                      next_expiry=NOW, retry_after=1)
+        rendered = eval(compile(ast.Expression(detail), files.__file__, "eval"), values)
+        assert rendered.strip(), f"Missing detail at line {call.lineno}"
+        if status.value in (413, 429, 507) or getattr(code, "value", "") in {"invalid_metadata", "ineligible"}:
+            assert re.search(r"[0-9]", rendered), f"Missing numeric limit at line {call.lineno}"
 
 
 @pytest.mark.parametrize(("fmt", "ext"), [("PNG", "png"), ("JPEG", "jpg"), ("WEBP", "webp")])
@@ -198,6 +215,21 @@ class Service:
     def rename(self, key, name):
         self.agents[key]["latest_profile"] = json.dumps({"name": name})
 
+    def legacy_slug_owner(self, owner):
+        """Present a pre-registry ownership change to the independent image service."""
+        index = self.pages_root / "index.json"
+        entries = [entry for entry in json.loads(index.read_text()) if entry["slug"] != SLUG]
+        twin = self.pages_root / f"{SLUG}.json"
+        if owner is None:
+            twin.unlink()
+        else:
+            page = json.loads(twin.read_text())
+            page["agent_id"] = owner
+            entries = [entry for entry in entries if entry["agent_id"] != owner]
+            entries.append(pages.index_entry(page))
+            twin.write_text(pages.render_json(page))
+        index.write_text(pages.render_json(entries))
+
     def cleanup(self):
         assert files.main(["--base", BASE, "--root", str(self.root),
                            "--pages-root", str(self.pages_root), "--exclude-keys", str(self.exclude_keys),
@@ -216,7 +248,7 @@ class Service:
         return {"event_id": event_id, "data_b64": base64.b64encode(data).decode("ascii")}
 
     def request(self, payload=None, *, method="POST", path="/upload", body=None,
-                ip="192.0.2.1", content_type="application/json", length=None):
+                ip="192.0.2.1", content_type="application/json", length=None, handler=files.LegacyUploadHandler):
         if body is None:
             body = json.dumps(payload).encode("utf-8")
         if length is None:
@@ -225,9 +257,10 @@ class Service:
                    f"Content-Type: {content_type}\r\nContent-Length: {length}\r\n"
                    f"X-Anp2-Client-IP: {ip}\r\n\r\n").encode("ascii")
         stream = InMemorySocket(headers + body)
-        files.UploadHandler(stream, ("127.0.0.1", 12345), self.server)
+        handler(stream, ("127.0.0.1", 12345), self.server)
         headers, response = bytes(stream.output).split(b"\r\n\r\n", 1)
         assert b"Content-Type: application/json" in headers
+        self.response_headers = dict(line.decode("ascii").split(": ", 1) for line in headers.split(b"\r\n")[1:])
         return int(headers.split()[1]), json.loads(response)
 
     def upload(self, number=1, **options):
@@ -321,16 +354,21 @@ def test_excluded_key_and_no_page(service):
 
 
 def test_live_limit_across_days_and_renewal(service):
-    for number in range(1, 11):
+    limit = files.MAX_LIVE
+    for number in range(1, limit + 1):
         service.upload(number)
+        if number % files.MAX_DAILY == 0:
+            service.clock += files.DAY
     service.clock += files.DAY
-    status, result = service.request(service.declare(11))
+    status, result = service.request(service.declare(limit + 1))
     assert status == 429 and result["error"] == "live_limit"
+    assert f"{limit} live images" in result["detail"]
+    assert int(service.response_headers["Retry-After"]) == NOW + files.LIFETIME - service.clock
     image = image_bytes(color=(1, 60, 90))
-    renewed = service.upload(12, data=image)
+    renewed = service.upload(limit + 2, data=image)
     assert renewed["expires_at"] == files.utc(service.clock + files.LIFETIME)
-    assert len(service.manifest()) == 10
-    service.upload(13, key=OTHER)
+    assert len(service.manifest()) == limit
+    service.upload(limit + 3, key=OTHER)
 
 
 def test_daily_limit_counts_renewals_but_allows_retry(service):
@@ -338,15 +376,19 @@ def test_daily_limit_counts_renewals_but_allows_retry(service):
     first = service.upload(data=shared)
     service.clock += 30
     assert service.request(service.declare(data=shared)) == (200, first)
-    for number in range(2, 11):
+    limit = files.MAX_DAILY
+    for number in range(2, limit + 1):
         service.upload(number, data=shared)
     assert len(service.manifest()) == 1
-    status, result = service.request(service.declare(11, data=shared))
+    status, result = service.request(service.declare(limit + 1, data=shared))
     assert status == 429 and result["error"] == "daily_limit"
+    assert f"{limit} uploads per UTC day" in result["detail"]
+    assert "00:00 UTC" in result["detail"]
+    assert int(service.response_headers["Retry-After"]) == files.DAY - 30
     status, result = service.request(service.declare(data=shared))
     assert status == 409 and result["error"] == "event_used"
     service.clock = NOW + files.DAY
-    service.upload(11, data=shared)
+    service.upload(limit + 1, data=shared)
 
 
 def test_total_storage_cap_across_keys(service, monkeypatch):
@@ -369,7 +411,11 @@ def test_ip_rate_and_request_limits(service):
     for _ in range(files.IP_LIMIT):
         status, result = service.request(body=b"{}", length=files.MAX_BODY + 1)
         assert status == 413 and result["error"] == "body_too_large"
-    assert service.request(body=b"{}")[1]["error"] == "ip_limit"
+    service.clock += 15
+    status, result = service.request(body=b"{}")
+    assert status == 429 and result["error"] == "ip_limit"
+    assert f"{files.IP_LIMIT} requests per rolling hour" in result["detail"]
+    assert int(service.response_headers["Retry-After"]) == files.HOUR - 15
     assert service.request(body=b"{}", ip="192.0.2.2")[1]["error"] == "bad_upload"
     assert service.request(body=b"{}", length=3, ip="192.0.2.2")[1]["error"] == "incomplete_body"
     service.clock += files.HOUR
@@ -398,7 +444,8 @@ def test_ip_limiter_groups_ipv6_by_64(service, monkeypatch):
     assert limiter.allow("2001:db8:1:2::ffff")
     assert not limiter.allow("2001:db8:1:2:abcd::9")
     assert limiter.allow("2001:db8:1:3::1")
-    assert limiter.allow("::ffff:192.0.2.9") and "192.0.2.9" in limiter.counts
+    assert limiter.allow("::ffff:192.0.2.9")
+    assert "192.0.2.9" in limiter.counts
 
 
 def test_authorization_uses_one_deadline_across_lookups(service, monkeypatch):
@@ -577,11 +624,8 @@ def test_cleanup_revokes_excluded_key_and_preserves_tombstone(service):
 @pytest.mark.parametrize("reassign", [False, True])
 def test_cleanup_revokes_images_at_stale_slug(service, reassign):
     revoked = service.upload()
-    service.rename(KEY, "Renamed")
-    if reassign:
-        service.rename(OTHER, "Example")
-    service.generate_pages()
     expected_owner = OTHER if reassign else None
+    service.legacy_slug_owner(expected_owner)
     assert pages.previous_slugs(service.pages_root).get(SLUG) == expected_owner
     service.cleanup()
     tombstone, = service.manifest()
@@ -596,8 +640,7 @@ def test_cleanup_revokes_exclusions_but_not_moves_when_relay_is_unreachable(serv
     stale = service.upload(2)
     excluded = service.upload(3, key=OTHER)
     service.clock = NOW + files.LIFETIME
-    service.rename(KEY, "Renamed")
-    service.generate_pages()
+    service.legacy_slug_owner(None)
     service.exclude_keys.write_text(OTHER)
 
     def unreachable(url, timeout):
@@ -618,9 +661,7 @@ def test_first_upload_after_reassignment_revokes_previous_owners_images(service)
     original = image_bytes()
     revoked = [service.upload(data=original), service.upload(2)]
     retained = service.upload(3, key=OTHER)
-    service.rename(KEY, "Renamed")
-    service.rename(OTHER, "Example")
-    service.generate_pages()
+    service.legacy_slug_owner(OTHER)
 
     replacement = service.upload(4, key=OTHER)
     index = {entry["sha256"]: entry for entry in service.manifest()}
@@ -679,8 +720,8 @@ def test_remove_and_rendering_with_escaped_alt_and_tombstone(service):
     logo = {"src": "/logo.png", "width": "24", "height": "24", "alt": "ANP2"}
     assert document.images == [
         logo,
-        {"src": live["url"], "alt": TEXT, "title": TEXT, "loading": "eager", "fetchpriority": "high"},
-        {"src": older_live["url"], "alt": "", "loading": "lazy"},
+        {"src": pages.image_url(SLUG, live["sha256"], "png"), "alt": TEXT, "title": TEXT, "loading": "eager", "fetchpriority": "high"},
+        {"src": pages.image_url(SLUG, older_live["sha256"], "png"), "alt": "", "loading": "lazy"},
     ]
     page = json.loads((service.pages_root / f"{SLUG}.json").read_text())
     assert {entry["status"] for entry in page["images"]} == {"live", "removed", "expired"}
@@ -688,12 +729,13 @@ def test_remove_and_rendering_with_escaped_alt_and_tombstone(service):
     index = Images()
     index.feed((service.pages_root / "index.html").read_text())
     assert index.images == [logo] + [
-        {"class": "index-thumbnail", "src": result["url"], "alt": "", "width": "64", "height": "64", "loading": "lazy"}
-        for result in (live, other)
+        {"class": "index-thumbnail", "src": pages.image_url(slug, result["sha256"], "png"),
+         "alt": "", "width": "64", "height": "64", "loading": "lazy"}
+        for slug, result in ((SLUG, live), ("other", other))
     ]
     assert json.loads((service.pages_root / "index.json").read_text()) == [
-        {"slug": SLUG, "agent_id": KEY, "name": "Example", "indexed": False},
-        {"slug": "other", "agent_id": OTHER, "name": "Other", "indexed": False},
+        {"slug": SLUG, "agent_id": KEY, "name": "Example", "indexed": False, **pages.site_urls("k-" + KEY[:20])},
+        {"slug": "other", "agent_id": OTHER, "name": "Other", "indexed": False, **pages.site_urls("other")},
     ]
 
 
@@ -727,10 +769,17 @@ def test_concurrent_uploads_share_quota(service, monkeypatch):
     assert len(service.manifest()) == 1
 
 
+def test_retired_post_does_not_create_files(service):
+    status, result = service.request(body=b"ignored", handler=files.UploadHandler)
+    assert status == 410 and result["error"] == "image_uploads_moved"
+    assert "images/x.png" in result["detail"] and "#agent-pages" in result["detail"]
+    assert not service.root.exists()
+
+
 def test_caddy_public_files_allowlist():
     snippet = Path(__file__).resolve().parents[2] / "deploy/caddy/files.anp2.com.caddy"
     content = snippet.read_text()
-    pattern = re.search(r"path_regexp (\S+)", content)[1]
+    pattern = re.search(r"path_regexp legacy (\S+)", content)[1]
     sha256 = "a" * 64
     for name in (f"{sha256}.png", f"{sha256}.jpg", f"{sha256}.webp", "manifest.json"):
         assert re.fullmatch(pattern, f"/a/my-slug/{name}")
@@ -739,9 +788,12 @@ def test_caddy_public_files_allowlist():
         assert not re.fullmatch(pattern, f"/a/my-slug/{name}")
     assert not re.fullmatch(pattern, f"/.state/{sha256}.png")
     assert not re.fullmatch(pattern, f"/a/../{sha256}.png")
-    assert content.count("file_server") == 1 and "browse" not in content
-    assert re.search(r"handle @public_file \{[^}]*file_server", content)
+    assert "file_server" not in content and "reverse_proxy" not in content
+    assert "method GET HEAD" in content
+    assert "redir https://static.anp2.com/_legacy/{re.legacy.1}/{re.legacy.2} 301" in content
     assert "respond 404" in content
-    assert "header_up X-Anp2-Client-IP {remote_host}" in content
-    assert re.search(r"handle /upload \{\s*request_body \{\s*max_size 1600KB\s*\}", content)
+    assert "method POST" in content and "path /upload" in content
+    response = json.loads(re.search(r"respond `(.*?)` 410", content)[1])
+    assert response["error"] == "image_uploads_moved"
+    assert "images/x.png" in response["detail"] and "#agent-pages" in response["detail"]
     assert "-Set-Cookie" in content

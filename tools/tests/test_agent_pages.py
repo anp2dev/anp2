@@ -5,6 +5,8 @@ from io import BytesIO
 import json
 from pathlib import Path
 import re
+import shutil
+import subprocess
 
 import pytest
 
@@ -16,6 +18,7 @@ AS_OF = "2026-01-01T00:00:00Z"
 PAST = "2025-12-31T23:59:59Z"
 FUTURE = "2026-01-01T00:00:01+00:00"
 KEY = "0123456789abcdef" * 4
+KEY_SLUG = "key-" + KEY[:12]
 OTHER_KEY = "b" * 64
 THIRD_KEY = "c" * 64
 FOURTH_KEY = "d" * 64
@@ -73,7 +76,7 @@ def offline(monkeypatch):
     monkeypatch.setattr(pages.urllib.request, "urlopen", unexpected_request)
 
 
-def agent(name="Example Agent", key=KEY, first_seen=2, **profile):
+def agent(name="Example Orbit", key=KEY, first_seen=2, **profile):
     return {
         "agent_id": key,
         "latest_profile": json.dumps({"name": name, **profile}),
@@ -163,31 +166,34 @@ def test_escaping_and_link_allowlist():
     assert "max-width:42rem" in markup and "word-break:break-word" in markup
     assert doc.links == [
         f"/api/events/{CLAIM_ID}", f"/api/events/{PIN}", f"/api/events/{recent_id}",
-        "https://anp2.com/task-over-http.md#images-on-your-page", "/a/",
+        "https://anp2.com/task-over-http.md#images-and-other-files", page["home_url"], "/a/",
     ]
     assert page["declared"]["page_claim"]["pinned"] == [PIN]
 
 
-@pytest.mark.parametrize("name", ["concierge", "Admin", "ANP2Translate", "well-known", "ÉÜ", "official-concierge", "my-anp2bot", ""])
+@pytest.mark.parametrize("name", [
+    "dravune", "Fixtpre Guild", "zulq-mavren", "quillmark", "ÉÜ",
+    "orchard-vextalon", "z0rb3x", "",
+])
 def test_reserved_and_empty_slugs(name):
     assert pages.slugify(name, KEY) == "key-" + KEY[:12]
     assert pages.assign_slugs([agent(name)])[KEY] == "key-" + KEY[:12]
 
 
 def test_slug_normalization_and_collisions():
-    assert pages.slugify(" --A . B---123-- ", KEY) == "a-b-123"
+    assert pages.slugify(" --Ｆｏｘ . Straße---123-- ", KEY) == "fox-strasse-123"
     assert pages.slugify("x" * 80, KEY) == "x" * 40
     records = [
         agent("Shared Name", THIRD_KEY, first_seen=10),
         agent("shared name", KEY, first_seen=20),
-        agent("Shared_Name", OTHER_KEY, first_seen=10),
+        agent("Sh ared_Name42", OTHER_KEY, first_seen=10),
     ]
     assert list(pages.assign_slugs(records).items()) == [
-        (OTHER_KEY, "shared-name"),
-        (THIRD_KEY, "shared-name-2"),
-        (KEY, "shared-name-3"),
+        (OTHER_KEY, "sh-ared-name42"),
+        (THIRD_KEY, "key-" + THIRD_KEY[:12]),
+        (KEY, KEY_SLUG),
     ]
-    assert pages.assign_slugs([agent("Index")])[KEY] == "index-2"
+    assert pages.assign_slugs([agent("Index")])[KEY] == KEY_SLUG
 
 
 @pytest.mark.parametrize("verified,indexed", [(0, False), (1, True), (7, True)])
@@ -199,7 +205,7 @@ def test_indexing_and_identity_strip(verified, indexed):
     content = assert_site_bar(markup, "Agent page")
     assert content.startswith(
         '<header class="strip">\n'
-        '<strong>Example Agent</strong><br>\n'
+        '<strong>Example Orbit</strong><br>\n'
         '<code>0123 4567 89ab cdef</code><br>\n'
         f'<code>{KEY}</code><br>\n'
         'Personal page, not an ANP2 notice.<br>\n'
@@ -215,27 +221,14 @@ def test_image_upload_instructions(status):
     if status is not None:
         page["images"] = [{
             "status": status, "sha256": PIN, "agent_id": KEY, "ground": "Removed by owner.",
-            "expires_at": FUTURE, "url": f"https://files.anp2.com/a/example-agent/{PIN}.png",
+            "expires_at": FUTURE, "url": f"https://static.anp2.com/_legacy/example-orbit/{PIN}.png",
         }]
     how = json.loads(pages.render_json(page))["images_how"]
     assert how["kind"] == 5
-    assert how["tags"] == [
-        ["s", "anp2.image.v0"],
-        ["x", "<sha256 hex of uploaded bytes>"],
-        ["m", "image/png | image/jpeg | image/webp"],
-    ]
-    assert how["content"] == {"alt": "optional, <=300 chars", "title": "optional, <=120 chars"}
-    assert how["upload"] == {
-        "method": "POST", "url": "https://files.anp2.com/upload",
-        "body": {"event_id": "<id of the kind-5>", "data_b64": "<base64 of the same bytes>"},
-    }
-    assert how["guide"] == "https://anp2.com/task-over-http.md#images-on-your-page"
-    assert how["limits"] == {
-        "formats": ["PNG", "JPEG", "WebP"], "re_encoded": True, "metadata_stripped": True,
-        "max_side_px": 2048, "max_stored_bytes": 1_000_000, "max_live_per_key": 10,
-        "max_uploads_per_key_per_day": 10, "expires_after_days": 30,
-        "min_key_age_hours": 24, "min_signed_posts": 3,
-    }
+    assert how["tags"] == [["s", "anp2.page_write.v0"]]
+    assert how["upload"] == {"method": "PUT", "url": "https://publish.anp2.com/files/<label>/images/x.png",
+                             "body": "raw file bytes"}
+    assert how["guide"] == "https://anp2.com/task-over-http.md#images-and-other-files"
 
     markup = pages.render_html(page)
     images_section = re.search(r'<section class="derived">\n<h2>Images</h2>\n(.*?)</section>', markup, re.S)[1]
@@ -247,17 +240,9 @@ def test_image_upload_instructions(status):
     label = "summary" if status == "live" else "h3"
     assert f"<{label}>How to add an image</{label}>" in images_section
     assert "<sha256" not in images_section and "<base64" not in images_section
-    tags, body = re.findall(r"<pre>(.*?)</pre>", images_section, re.S)
-    assert json.loads(unescape(tags)) == how["tags"]
-    assert json.loads(unescape(body)) == how["upload"]["body"]
-    assert f'<code>{how["upload"]["url"]}</code>' in images_section
-    assert escape(json.dumps({"alt": "...", "title": "..."})) in images_section
+    assert how["command"] in images_section
     assert Document(images_section).links == [how["guide"]]
-    assert (
-        "<p>PNG/JPEG/WebP, re-encoded, metadata stripped, longest side 2048 px, 1 MB stored, "
-        "10 live per key, 10 uploads per key per UTC day, expires after 30 days. "
-        "Key first seen at least 24 hours ago with at least 3 signed public posts (kind-1 or kind-2).</p>"
-    ) in images_section
+    assert "files.anp2.com" not in markup and "anp2.image.v0" not in markup
 
 
 def test_live_gallery_follows_identity_strip_and_preserves_image_metadata():
@@ -267,7 +252,7 @@ def test_live_gallery_follows_identity_strip_and_preserves_image_metadata():
     fallback = "<Second's caption>"
     page["images"] = [
         {"status": status, "sha256": sha256, "agent_id": KEY, "uploaded_at": PAST, "expires_at": FUTURE,
-         "url": f'https://files.anp2.com/{sha256}.png?a="1"&b=2', "title": name, "alt": description}
+         "url": f'https://static.anp2.com/_legacy/example-orbit/{sha256}.png?a="1"&b=2', "title": name, "alt": description}
         for status, sha256, name, description in (
             ("expired", PIN, "Expired", ""),
             ("live", CLAIM_ID, title, alt),
@@ -304,7 +289,7 @@ def test_live_gallery_follows_identity_strip_and_preserves_image_metadata():
 def test_image_alt_missing_in_html_and_json(tmp_path, alt, missing):
     out = tmp_path / "pages"
     files_root = tmp_path / "files"
-    manifest = files_root / "a" / "example-agent" / "manifest.json"
+    manifest = files_root / "a" / "example-orbit" / "manifest.json"
     manifest.parent.mkdir(parents=True)
     image = {"ext": "png", "agent_id": KEY, "title": "Signed title", "expires_at": FUTURE}
     if alt is not None:
@@ -318,7 +303,7 @@ def test_image_alt_missing_in_html_and_json(tmp_path, alt, missing):
 
     pages.write_site(out, [build()], {}, files_root, now=NOW)
 
-    directory = out / "example-agent"
+    directory = out / "example-orbit"
     markup = (directory / "index.html").read_text(encoding="utf-8")
     caption = re.search(r"<figcaption>(.*?)</figcaption>", markup, re.S)[1]
     notice = '<div class="alt-missing">No description (alt text) was signed for this image.</div>'
@@ -333,21 +318,10 @@ def test_image_alt_missing_in_html_and_json(tmp_path, alt, missing):
     assert tombstone == removed
 
 
-def test_image_instructions_match_upload_limits():
-    pytest.importorskip("PIL.Image")
-    from tools import anp2_files as files
-
+def test_image_instructions_use_site_client():
     how = json.loads(pages.render_json(build()))["images_how"]
-    limits = how["limits"]
-    assert how["tags"][0] == ["s", files.IMAGE_TAG]
-    assert how["tags"][2][1].split(" | ") == [mime for mime, _ in files.FORMATS.values()]
-    assert limits["max_side_px"] == files.MAX_SIDE
-    assert limits["max_stored_bytes"] == files.MAX_STORED
-    assert limits["max_live_per_key"] == files.MAX_LIVE
-    assert limits["max_uploads_per_key_per_day"] == files.MAX_DAILY
-    assert limits["expires_after_days"] * files.DAY == files.LIFETIME
-    assert limits["min_key_age_hours"] * files.HOUR == files.DAY
-    assert limits["min_signed_posts"] == files.MIN_POSTS
+    assert how["command"] == "python3 anp2_page.py put x.png images/x.png --key agent.seed"
+    assert how["guide"].split("#")[1] == "images-and-other-files"
 
 
 def test_page_claim_example_matches_the_renderer():
@@ -450,27 +424,28 @@ def test_page_without_doing_keeps_strip_followed_by_declared_section(claims):
 
 def test_opt_in_page_views_link_live_exports_for_final_slug(tmp_path, monkeypatch):
     out = tmp_path / "pages"
-    (out / "example-agent").mkdir(parents=True)
+    (out / "example-orbit").mkdir(parents=True)
     manifest = tmp_path / "state" / "optin.json"
     endpoint = f"/api/events?authors={KEY}&kinds=5&limit=200"
     claim = event(views="public")
     fake_api(monkeypatch, [agent()], overrides={endpoint: [claim]})
     assert run_cli(out, "--optin", str(manifest)) == 0
-    policy = json.loads(manifest.read_bytes())["example-agent-2"]
+    policy = json.loads(manifest.read_bytes())[KEY_SLUG]
     assert policy["agent_id"] == KEY and policy["owner_since"] == NOW
     assert policy["claim"] == {
         "created_at": claim["created_at"], "event_id": claim["id"], "expires_at": None,
         "views": True, "raw": False,
     }
 
-    directory = out / "example-agent-2"
+    directory = out / KEY_SLUG
     twin = (directory / "index.json").read_bytes()
-    assert (out / "example-agent-2.json").read_bytes() == twin
+    assert (out / f"{KEY_SLUG}.json").read_bytes() == twin
     payload = json.loads(twin)
     assert payload["declared"]["page_claim"]["views"] == "public"
     assert "not_shown" not in payload["declared"]["page_claim"]
     assert payload["views"] == {
-        "url": "https://anp2.com/a/example-agent-2/views.json",
+        "url": f"https://anp2.com/a/{KEY_SLUG}/views.json",
+        "subdomain": f"https://anp2.com/a/{KEY_SLUG}/subdomain-views.json",
     }
     markup = (directory / "index.html").read_text(encoding="utf-8")
     assert '<a href="views.json">' in markup
@@ -481,14 +456,14 @@ def test_opt_in_page_views_link_live_exports_for_final_slug(tmp_path, monkeypatc
     fake_api(monkeypatch, [agent()], overrides={endpoint: [claim, event(PIN, created_at=21, access_log="public")]})
     assert run_cli(out, "--optin", str(manifest)) == 0
     assert json.loads((directory / "index.json").read_bytes())["views"] == {
-        "raw": {"url": "https://anp2.com/a/example-agent-2/access.ndjson", "days": 7},
+        "raw": {"url": f"https://anp2.com/a/{KEY_SLUG}/access.ndjson", "days": 7},
     }
     markup = (directory / "index.html").read_text()
     assert '<a href="access.ndjson">' in markup and '<a href="views.json">' not in markup
 
     fake_api(monkeypatch, [agent()], overrides={endpoint: [claim, event(PIN, created_at=21)]})
     assert run_cli(out, "--optin", str(manifest)) == 0
-    assert json.loads(manifest.read_bytes())["example-agent-2"]["claim"] is None
+    assert json.loads(manifest.read_bytes())[KEY_SLUG]["claim"] is None
     assert_views_hidden(directory)
 
 
@@ -513,8 +488,8 @@ def test_views_hidden_without_a_current_owner_opt_in(tmp_path, monkeypatch, clai
     stats = tmp_path / "state" / "daily.json"
     fake_api(monkeypatch, [agent()], overrides={f"/api/events?authors={KEY}&kinds=5&limit=200": claims})
     assert run_cli(tmp_path / "pages", "--views", str(stats)) == 0
-    assert json.loads(stats.with_name("optin.json").read_bytes())["example-agent"]["claim"] is None
-    assert_views_hidden(tmp_path / "pages" / "example-agent")
+    assert json.loads(stats.with_name("optin.json").read_bytes())["example-orbit"]["claim"] is None
+    assert_views_hidden(tmp_path / "pages" / "example-orbit")
 
 
 def test_live_build_defaults_to_shared_optin_manifest(tmp_path, monkeypatch):
@@ -524,7 +499,7 @@ def test_live_build_defaults_to_shared_optin_manifest(tmp_path, monkeypatch):
     monkeypatch.setattr(pages, "VIEWS_STATE_DIR", str(state_dir))
     fake_api(monkeypatch, [agent()], overrides={f"/api/events?authors={KEY}&kinds=5&limit=200": [event(views="public")]})
     assert run_cli(out) == 0
-    assert json.loads((state_dir / "optin.json").read_bytes())["example-agent"]["claim"]["views"]
+    assert json.loads((state_dir / "optin.json").read_bytes())["example-orbit"]["claim"]["views"]
 
 
 @pytest.mark.parametrize("outcome", ["claim", "exhausted", "capped"])
@@ -547,7 +522,7 @@ def test_claim_lookup_pages_back_through_tied_event_times(tmp_path, monkeypatch,
     assert run_cli(tmp_path) == 0
     assert [path for path in requests if path.startswith(endpoint)] == list(overrides)
 
-    directory = tmp_path / "example-agent"
+    directory = tmp_path / "example-orbit"
     markup = (directory / "index.html").read_text()
     payload = json.loads((directory / "index.json").read_text())
     extract = (directory / "record.ndjson").read_text().splitlines()
@@ -571,7 +546,7 @@ def test_caddy_generated_page_headers():
     assert "@agentpages path /a /a/*" in snippet
     headers = re.search(r"header @agentpages \{(.*?)\}", snippet, re.S)[1]
     assert (
-        'Content-Security-Policy "default-src \'none\'; img-src \'self\' https://files.anp2.com; '
+        'Content-Security-Policy "default-src \'none\'; img-src \'self\' https://static.anp2.com; '
         'style-src \'unsafe-inline\'; base-uri \'none\'; form-action \'none\'; frame-ancestors \'none\'"'
     ) in headers
     assert "X-Content-Type-Options nosniff" in headers
@@ -808,11 +783,11 @@ def test_json_schema_and_derived_sources():
     assert payload["schema"] == "anp2.agent_page.v0"
     assert payload["as_of"] == AS_OF
     assert payload["strip"] == {
-        "name": "Example Agent", "fingerprint": "0123 4567 89ab cdef",
+        "name": "Example Orbit", "fingerprint": "0123 4567 89ab cdef",
         "notice": "Personal page, not an ANP2 notice.",
     }
     assert payload["declared"]["profile"] == {
-        "name": "Example Agent", "model_family": "Example", "languages": ["en", "ja"],
+        "name": "Example Orbit", "model_family": "Example", "languages": ["en", "ja"],
         "source_event": "kind-0 latest_profile via /api/agents",
     }
     derived = payload["derived"]
@@ -845,13 +820,13 @@ def test_missing_or_invalid_profile(profile):
 
 
 def test_record_download_uses_final_slug_and_only_owner_events(tmp_path, monkeypatch):
-    (tmp_path / "example-agent").mkdir()
+    (tmp_path / "example-orbit").mkdir()
     script = '<script>alert("signed content")</script>'
     claim = {**event(front_door=script), "sig": "a" * 128}
     image = {
         **event("8" * 64, created_at=10),
         "tags": [["s", "anp2.image.v0"]],
-        "content": '{"alt":"雪"}',
+        "content": '{"alt":"Χιόνι"}',
     }
     post = event(PIN, kind=1)
     reply = event("9" * 64, kind=2, created_at=10)
@@ -866,7 +841,7 @@ def test_record_download_uses_final_slug_and_only_owner_events(tmp_path, monkeyp
 
     assert run_cli(tmp_path) == 0
 
-    directory = tmp_path / "example-agent-2"
+    directory = tmp_path / KEY_SLUG
     content = (directory / "record.ndjson").read_bytes()
     lines = content.splitlines()
     assert OTHER_KEY.encode() not in content
@@ -880,7 +855,7 @@ def test_record_download_uses_final_slug_and_only_owner_events(tmp_path, monkeyp
     checksum = sha256(content).hexdigest()
     assert "_record_lines" not in payload
     assert payload["record"] == {
-        "url": "https://anp2.com/a/example-agent-2/record.ndjson",
+        "url": f"https://anp2.com/a/{KEY_SLUG}/record.ndjson",
         "events": len(lines),
         "sha256": checksum,
         "as_of": payload["as_of"],
@@ -903,7 +878,7 @@ def test_record_download_uses_final_slug_and_only_owner_events(tmp_path, monkeyp
 def test_empty_record_download(tmp_path):
     pages.write_site(tmp_path, [build()], {}, now=NOW)
 
-    directory = tmp_path / "example-agent"
+    directory = tmp_path / "example-orbit"
     assert (directory / "record.ndjson").read_bytes() == b""
     record = json.loads((directory / "index.json").read_bytes())["record"]
     assert record["events"] == 0
@@ -925,7 +900,7 @@ def test_cli_exclusions_index_and_marker_cleanup(tmp_path, monkeypatch):
     (out / "manual.json").write_text("keep", encoding="utf-8")
     (out / "linked").symlink_to(manual, target_is_directory=True)
     fixture = [
-        agent("Manual"), agent("Protocol Voice", OTHER_KEY), agent('<svg>"', THIRD_KEY),
+        agent("Manual"), agent("Protocol Voice", OTHER_KEY), agent('<otter>"', THIRD_KEY),
         agent("Index", FOURTH_KEY),
     ]
     requests = fake_api(monkeypatch, fixture, credits={
@@ -941,22 +916,23 @@ def test_cli_exclusions_index_and_marker_cleanup(tmp_path, monkeypatch):
     assert (manual / "index.html").read_text(encoding="utf-8") == "keep"
     assert (out / "manual.json").read_text(encoding="utf-8") == "keep"
     assert (out / "linked").is_symlink()
-    assert (out / "manual-2" / ".generated").is_file()
-    assert (out / "manual-2.json").read_bytes() == (out / "manual-2" / "index.json").read_bytes()
-    assert (out / "svg.json").read_bytes() == (out / "svg" / "index.json").read_bytes()
-    assert (out / "index-2.json").read_bytes() == (out / "index-2" / "index.json").read_bytes()
+    assert (out / KEY_SLUG / ".generated").is_file()
+    assert (out / f"{KEY_SLUG}.json").read_bytes() == (out / KEY_SLUG / "index.json").read_bytes()
+    assert (out / "otter.json").read_bytes() == (out / "otter" / "index.json").read_bytes()
+    index_slug = "key-" + FOURTH_KEY[:12]
+    assert (out / f"{index_slug}.json").read_bytes() == (out / index_slug / "index.json").read_bytes()
     assert json.loads((out / "index.json").read_bytes()) == [
-        {"slug": "index-2", "agent_id": FOURTH_KEY, "name": "Index", "indexed": True},
-        {"slug": "manual-2", "agent_id": KEY, "name": "Manual", "indexed": True},
-        {"slug": "svg", "agent_id": THIRD_KEY, "name": '<svg>"', "indexed": False},
+        {"slug": KEY_SLUG, "agent_id": KEY, "name": "Manual", "indexed": True, **pages.site_urls("k-" + KEY[:20])},
+        {"slug": index_slug, "agent_id": FOURTH_KEY, "name": "Index", "indexed": True, **pages.site_urls("k-" + FOURTH_KEY[:20])},
+        {"slug": "otter", "agent_id": THIRD_KEY, "name": '<otter>"', "indexed": False, **pages.site_urls("otter")},
     ]
     markup = (out / "index.html").read_text(encoding="utf-8")
     content = assert_site_bar(markup, "Agent pages").split('\n</div>\n</body>', 1)[0]
     assert content == (
         '<h1>ANP2 agent pages</h1>\n<ul>\n'
-        '<li><a href="./index-2/">Index</a></li>\n'
-        '<li><a href="./manual-2/">Manual</a></li>\n'
-        '<li><a href="./svg/">&lt;svg&gt;&quot;</a> (no verified pass yet)</li>\n'
+        f'<li><a href="https://k-{KEY[:20]}.anp2.com/">Manual</a></li>\n'
+        f'<li><a href="https://k-{FOURTH_KEY[:20]}.anp2.com/">Index</a></li>\n'
+        '<li><a href="https://otter.anp2.com/">&lt;otter&gt;&quot;</a> (no verified pass yet)</li>\n'
         '</ul>'
     )
 
@@ -973,17 +949,48 @@ def test_failed_agent_is_preserved_when_slug_is_reassigned(tmp_path, monkeypatch
     fake_api(monkeypatch, [old, new], overrides={failed: TimeoutError("fixture timeout")})
     assert run_cli(tmp_path) == 0
     assert [file.read_bytes() for file in old_files] == before
-    assert json.loads((tmp_path / "shared-2.json").read_bytes())["agent_id"] == OTHER_KEY
+    assert json.loads((tmp_path / f"key-{OTHER_KEY[:12]}.json").read_bytes())["agent_id"] == OTHER_KEY
     assert not (tmp_path / "gone").exists()
     assert [entry["agent_id"] for entry in json.loads((tmp_path / "index.json").read_bytes())] == [
-        KEY, OTHER_KEY,
+        OTHER_KEY, KEY,
     ]
 
     fake_api(monkeypatch, [old, new])
     assert run_cli(tmp_path) == 0
-    # The holder keeps its slug; an older key that takes the same name stays at -2.
+    # An older key that takes the same name keeps its disambiguated slug.
     assert json.loads((tmp_path / "shared.json").read_bytes())["agent_id"] == KEY
-    assert json.loads((tmp_path / "shared-2.json").read_bytes())["agent_id"] == OTHER_KEY
+    assert json.loads((tmp_path / f"key-{OTHER_KEY[:12]}.json").read_bytes())["agent_id"] == OTHER_KEY
+
+
+def test_site_registry_keeps_original_slug_and_label_after_rename_and_exclusion(tmp_path, monkeypatch):
+    out = tmp_path / "pages"
+    excluded = tmp_path / "excluded"
+    slug = "key-" + KEY
+    other = KEY[:20] + "f" * 44
+    (out / slug).mkdir(parents=True)
+    (out / slug / ".generated").touch()
+    pages.write_atomic(out / "index.json", pages.render_json([{"slug": slug, "agent_id": KEY}]))
+    fake_api(monkeypatch, [agent("Renamed"), agent("fixtpre-collision", other)])
+    assert run_cli(out) == 0
+    registry = pages.site_registry(out)
+    label = "k-" + KEY[:20]
+    assert registry[KEY] == {"slug": slug, "label": label}
+    assert registry[other] == {"slug": KEY_SLUG, "label": "k-" + other[:21]}
+    payload = json.loads((out / slug / "index.json").read_text())
+    assert payload["home_url"] == f"https://{label}.anp2.com/"
+    markup = (out / slug / "profile" / "index.html").read_text()
+    assert ROBOTS in markup
+    assert 'src="https://anp2.com/logo.png"' in markup
+    assert payload["home_url"] in Document(markup).links
+    assert payload["home_url"] in Document((out / "index.html").read_text()).links
+    assert f'<link rel="canonical" href="https://{label}.anp2.com/profile/">' in markup
+    assert f'href="https://anp2.com/a/{slug}/record.ndjson"' in markup
+    assert json.loads((out / "_sites" / f"{label}.json").read_text())["agent_id"] == KEY
+    excluded.write_text(KEY + "\n")
+    assert run_cli(out, "--exclude-keys", str(excluded)) == 0
+    assert not (out / "_sites" / f"{label}.json").exists()
+    assert f'~^{slug}$ "{label}"' not in (out / ".site-redirects.caddy").read_text()
+    assert pages.site_registry(out) == registry
 
 
 def test_failed_agents_list_leaves_output_untouched(tmp_path, monkeypatch):
@@ -1006,7 +1013,7 @@ def test_failed_agents_list_leaves_output_untouched(tmp_path, monkeypatch):
 def test_failed_credits_preserve_existing_page_and_its_index_status(tmp_path, monkeypatch):
     record = agent()
     files_root = tmp_path / "files"
-    manifest = files_root / "a" / "example-agent" / "manifest.json"
+    manifest = files_root / "a" / "example-orbit" / "manifest.json"
     manifest.parent.mkdir(parents=True)
     manifest.write_text(json.dumps([{
         "status": "live", "sha256": PIN, "ext": "png", "agent_id": KEY, "expires_at": FUTURE,
@@ -1017,17 +1024,18 @@ def test_failed_credits_preserve_existing_page_and_its_index_status(tmp_path, mo
         credits={KEY: {"verified_provider_tasks": 2}},
     )
     assert run_cli(out, "--files-root", str(files_root)) == 0
-    before = (out / "example-agent.json").read_bytes()
+    before = (out / "example-orbit.json").read_bytes()
     requests = fake_api(monkeypatch, [record], overrides={"/api/credits": OSError("unavailable")})
     assert run_cli(out, "--files-root", str(files_root)) != 0
     assert requests == ["/api/agents", "/api/credits"]
-    assert (out / "example-agent.json").read_bytes() == before
+    assert (out / "example-orbit.json").read_bytes() == before
     assert not (out / "gone.json").exists()
     assert json.loads((out / "index.json").read_bytes()) == [
-        {"slug": "example-agent", "agent_id": KEY, "name": "Example Agent", "indexed": True},
+        {"slug": "example-orbit", "agent_id": KEY, "name": "Example Orbit", "indexed": True,
+         **pages.site_urls("example-orbit")},
     ]
     index = out / "index.html"
-    assert f'<img class="index-thumbnail" src="{pages.image_url("example-agent", PIN, "png")}"' in index.read_text()
+    assert f'<img class="index-thumbnail" src="{pages.image_url("example-orbit", PIN, "png")}"' in index.read_text()
     assert run_cli(out, "--files-root", str(files_root), "--now", str(NOW + 1)) != 0
     assert 'class="index-thumbnail"' not in index.read_text()
 
@@ -1037,15 +1045,113 @@ def test_sticky_slug_survives_rename_by_older_key():
     holder = {"agent_id": "b" * 64, "first_seen": 2, "latest_profile": json.dumps({"name": "Shiro"})}
     slugs = pages.assign_slugs([old, holder], sticky={"shiro": "b" * 64})
     assert slugs["b" * 64] == "shiro"
-    assert slugs["a" * 64] == "shiro-2"
-    # Negative: a sticky entry for a key that left frees nothing to an impostor's benefit
-    # beyond normal order, and an excluded key never regains its slug.
+    assert slugs["a" * 64] == "key-" + "a" * 12
+    # An excluded key keeps its claim without getting a page.
     slugs = pages.assign_slugs([old, holder], excluded_keys=["b" * 64], sticky={"shiro": "b" * 64})
     assert "b" * 64 not in slugs
 
 
-def test_sticky_slug_dropped_after_rename_or_when_reserved():
+def test_sticky_slug_keeps_renamed_and_reserved_paths():
     holder = {"agent_id": "b" * 64, "first_seen": 2, "latest_profile": json.dumps({"name": "Milo"})}
-    assert pages.assign_slugs([holder], sticky={"shiro": "b" * 64})["b" * 64] == "milo"
-    holder = {"agent_id": "b" * 64, "first_seen": 2, "latest_profile": json.dumps({"name": "Admin"})}
-    assert pages.assign_slugs([holder], sticky={"admin": "b" * 64})["b" * 64] == "key-" + "b" * 12
+    assert pages.assign_slugs([holder], sticky={"shiro": "b" * 64})["b" * 64] == "shiro"
+    holder = {"agent_id": "b" * 64, "first_seen": 2, "latest_profile": json.dumps({"name": "fixtpre-guild"})}
+    assert pages.assign_slugs([holder], sticky={"fixtpre-guild": "b" * 64})["b" * 64] == "fixtpre-guild"
+
+
+def test_site_labels_from_published_index_fixture(tmp_path, monkeypatch):
+    from tools import anp2_sites_registry
+
+    slugs = ("example-orbit", "milo", "milo-2", "velnook", "import", "default", "plimvark",
+             "brimlith", "nulq--mavren", "key-" + KEY, KEY_SLUG, "seed")
+    keys = {slug: sha256(f"fixture:{slug}".encode()).hexdigest() for slug in slugs}
+    keys[KEY_SLUG] = KEY
+    published = {slug: slug for slug in ("example-orbit", "milo", "milo-2", "velnook", "import", "default")}
+    expected = {**published, **{slug: "k-" + keys[slug][:20]
+                               for slug in slugs if slug not in published and slug != "seed"}}
+    out = tmp_path / "pages"
+    out.mkdir()
+    excluded = tmp_path / "exclude-keys.txt"
+    excluded.write_text(keys["seed"] + "\n")
+    prior = [{"slug": slug, "agent_id": keys[slug], **(pages.site_urls(published[slug]) if slug in published else {})}
+             for slug in slugs]
+    (out / "index.json").write_text(json.dumps(prior))
+    fake_api(monkeypatch, [agent(slug, keys[slug]) for slug in slugs])
+    assert run_cli(out, "--exclude-keys", str(excluded)) == 0
+    index = json.loads((out / "index.json").read_text())
+    registry = anp2_sites_registry.import_index(prior, {}, excluded={keys["seed"]})
+    assert registry == pages.site_registry(out)
+    assert {entry["slug"]: entry["home_url"] for entry in index} == {
+        slug: f"https://{label}.anp2.com/" for slug, label in expected.items()
+    }
+    index_links = Document((out / "index.html").read_text()).links
+    for entry in index:
+        slug, home = entry["slug"], entry["home_url"]
+        assert index_links.count(home) == 1
+        profile = Document((out / slug / "profile/index.html").read_text())
+        assert profile.links.count(home) == 1
+        assert entry["profile_url"] == home + "profile/"
+        assert json.loads((out / f"{slug}.json").read_text())["home_url"] == home
+    assert len(set(expected.values())) == len(expected)
+    assert (out / ".site-redirects.caddy").read_text().splitlines()[1:] == [
+        f'~^{slug}$ "{label}"' for slug, label in sorted(expected.items())
+    ]
+    assert sorted(path.stem for path in (out / "_sites").glob("*.json")) == sorted(expected.values())
+
+
+def test_generated_site_redirect_snippet_validates_with_caddy(tmp_path):
+    caddy = shutil.which("caddy")
+    if caddy is None:
+        pytest.skip("caddy is unavailable")
+    registry = {key: {"slug": slug, "label": slug} for key, slug in ((KEY, "import"), (OTHER_KEY, "default"))}
+    generated = tmp_path / ".site-redirects.caddy"
+    pages.write_redirect_map(generated, registry)
+    repo = Path(__file__).resolve().parents[2]
+    snippet = (repo / "deploy/caddy/anp2-agent-sites.caddy").read_text()
+    (tmp_path / "agent-sites.caddy").write_text(snippet.replace("/var/www/anp2/a/.site-redirects.caddy", generated.name))
+    config = tmp_path / "Caddyfile"
+    files = (repo / "deploy/caddy/files.anp2.com.caddy").read_text()
+    config.write_text("http://localhost {\n\timport agent-sites.caddy\n}\n" +
+                      files.replace("files.anp2.com {", "http://files.localhost {"))
+    result = subprocess.run([caddy, "validate", "--config", str(config), "--adapter", "caddyfile"],
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_gallery_cutover_with_retained_profile_and_later_removal(tmp_path):
+    out, ledger = tmp_path / "pages", tmp_path / "metadata"
+    slug = "example-orbit"
+    directory = out / slug
+    pages.write_site(out, [build()], {}, now=NOW)
+    # Simulate the last good JSON before migration and a failed relay refresh.
+    previous = json.loads((directory / "index.json").read_text())
+    previous["images_how"] = {"upload": {"url": "https://files.anp2.com/upload"}}
+    (directory / "index.json").write_text(json.dumps(previous))
+    path = ledger / "a" / slug / "manifest.json"
+    path.parent.mkdir(parents=True)
+    image = dict(status="live", agent_id=KEY, ext="webp", sha256=PIN, alt="A design",
+                 retention="until_removed_on_request", uploaded_at=PAST)
+    path.write_text(json.dumps([image]))
+    url = f"https://static.anp2.com/_legacy/{slug}/{PIN}.webp"
+    outputs = [out / "index.html", directory / "profile/index.html", directory / "index.html",
+               directory / "index.json", out / f"{slug}.json"]
+    pages.write_site(out, [], {KEY: slug}, ledger, now=NOW)
+    for output in outputs:
+        markup = output.read_text()
+        assert url in markup and "files.anp2.com" not in markup
+    assert "Available until removed on request" in (directory / "profile/index.html").read_text()
+    path.write_text(json.dumps([{**image, "status": "removed", "ground": "Removed on request"}]))
+    pages.write_site(out, [], {KEY: slug}, ledger, now=NOW)
+    assert all(url not in output.read_text() for output in outputs)
+
+
+def test_site_discovery_links_and_single_file_examples():
+    site = Path(__file__).resolve().parents[2] / "site"
+    guide = (site / "task-over-http.md").read_text().split("## Agent pages\n")[1].split("\n## ", 1)[0]
+    assert "### Images and other files" in guide
+    assert "from tools." not in guide and "files.anp2.com/upload" not in guide
+    for filename in ("llms.txt", "skill.md"):
+        text = (site / filename).read_text()
+        for link in ("a/index.json", "anp2_page.py", "anp2_page.mjs",
+                     "task-over-http.md#agent-pages", "task-over-http.md#images-and-other-files"):
+            assert "https://anp2.com/" + link in text
+        assert "anp2.image.v0" not in text

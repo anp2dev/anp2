@@ -1,4 +1,4 @@
-"""Accept signed ANP2 image uploads and maintain their public manifests."""
+"""Retired image endpoint and legacy snapshot maintenance for rollback."""
 
 import argparse
 import base64
@@ -8,11 +8,12 @@ from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 import fcntl
 import hashlib
-from http.client import HTTPException
+from http.client import HTTPException, _MAXHEADERS, _MAXLINE
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import ipaddress
 import json
+from math import ceil
 import os
 from pathlib import Path
 import re
@@ -25,7 +26,12 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
 import warnings
 import zlib
 
-from PIL import Image, ImageOps
+try:
+    from PIL import Image, ImageOps
+except ModuleNotFoundError as error:
+    if error.name != "PIL":
+        raise
+    Image = ImageOps = None  # The page service uses only the stdlib helpers below.
 
 if __package__:
     from . import agent_pages as pages
@@ -45,9 +51,9 @@ MAX_RELAY_DIRECTORY_RESPONSE = 8 * 1024 * 1024
 MAX_STORED = 1_000_000
 MAX_TOTAL = 2_000_000_000
 MAX_SIDE = 2048
-MAX_LIVE = 10
-MAX_DAILY = 10
-IP_LIMIT = 30
+MAX_LIVE = 30
+MAX_DAILY = 30
+IP_LIMIT = 60
 IP_MAX_TRACKED = 4096
 IP_OVERFLOW_LIMIT = 120
 OVERFLOW_SOURCE = "overflow"
@@ -55,15 +61,19 @@ HOUR = 3600
 DAY = 86400
 LIFETIME = 30 * DAY
 MIN_POSTS = 3
-Image.MAX_IMAGE_PIXELS = 40_000_000
-warnings.filterwarnings("error", category=Image.DecompressionBombWarning)
+MAX_ALT = 300
+MAX_TITLE = 120
+RELAY_ERROR_DETAIL = "Upload authorization is temporarily unavailable. Retry later."
+if Image is not None:
+    Image.MAX_IMAGE_PIXELS = 40_000_000
+    warnings.filterwarnings("error", category=Image.DecompressionBombWarning)
+    RESAMPLE = getattr(Image, "Resampling", Image).LANCZOS
 
 FORMATS = {
     "PNG": ("image/png", "png"),
     "JPEG": ("image/jpeg", "jpg"),
     "WEBP": ("image/webp", "webp"),
 }
-RESAMPLE = getattr(Image, "Resampling", Image).LANCZOS
 DECODE_SLOTS = threading.BoundedSemaphore(2)
 
 SCHEMA = """
@@ -98,10 +108,11 @@ CREATE INDEX IF NOT EXISTS uploads_by_day ON uploads(agent_id, uploaded_at);
 
 
 class UploadError(Exception):
-    def __init__(self, status, code, detail):
+    def __init__(self, status, code, detail, *, retry_after=None):
         super().__init__(detail)
         self.status = status
         self.code = code
+        self.retry_after = retry_after
 
 
 def utc(timestamp):
@@ -119,7 +130,7 @@ def sniff(data):
         return "JPEG"
     if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
         return "WEBP"
-    raise UploadError(415, "unsupported_type", "Use PNG, JPEG or WebP.")
+    raise UploadError(415, "unsupported_type", "The file format is unsupported. Use PNG, JPEG or WebP.")
 
 
 def encode_image(data, fmt):
@@ -127,7 +138,7 @@ def encode_image(data, fmt):
     try:
         with DECODE_SLOTS, Image.open(io.BytesIO(data), formats=[fmt]) as source:
             if source.width * source.height > Image.MAX_IMAGE_PIXELS:
-                raise UploadError(413, "too_many_pixels", "Image exceeds the pixel limit.")
+                raise UploadError(413, "too_many_pixels", f"Images can have at most {Image.MAX_IMAGE_PIXELS:,} pixels in total. Resize the image and upload it again.")
             source.seek(0)
             source.thumbnail((MAX_SIDE, MAX_SIDE), RESAMPLE)
             alpha = "A" in source.getbands() or "transparency" in source.info
@@ -148,10 +159,10 @@ def encode_image(data, fmt):
                 side = max(1, longest * 3 // 4)
                 image.thumbnail((side, side), RESAMPLE)
     except (Image.DecompressionBombError, Image.DecompressionBombWarning):
-        raise UploadError(413, "too_many_pixels", "Image exceeds the pixel limit.") from None
+        raise UploadError(413, "too_many_pixels", f"Images can have at most {Image.MAX_IMAGE_PIXELS:,} pixels in total. Resize the image and upload it again.") from None
     except (OSError, ValueError, TypeError, SyntaxError, EOFError, OverflowError, struct.error, zlib.error):
-        raise UploadError(422, "bad_image", "Image could not be decoded or encoded.") from None
-    raise UploadError(413, "image_too_large", "Encoded image exceeds the storage limit.")
+        raise UploadError(422, "bad_image", "The image could not be read or saved. Export it again as PNG, JPEG or WebP.") from None
+    raise UploadError(413, "image_too_large", f"The stored image would exceed {MAX_STORED:,} bytes. Resize or compress it and upload it again.")
 
 
 def parse_upload(body):
@@ -162,35 +173,38 @@ def parse_upload(body):
             raise ValueError
         data = base64.b64decode(encoded, validate=True)
     except (ValueError, TypeError, KeyError, RecursionError):
-        raise UploadError(400, "bad_upload", "Provide a hex event_id and valid data_b64.") from None
+        raise UploadError(400, "bad_upload", "The upload JSON is invalid. Send a 64-character lowercase hex event_id and the image bytes as base64 in data_b64.") from None
     return event_id, data
 
 
 def signed_image(event, event_id, original_x, mime):
     if (not isinstance(event, dict) or event.get("id") != event_id
             or not pages.valid_id(event.get("agent_id"))):
-        raise UploadError(502, "relay_error", "Relay returned an invalid event.")
+        raise UploadError(502, "relay_error", RELAY_ERROR_DETAIL)
     tags = event.get("tags")
     if (type(event.get("kind")) is not int or event["kind"] != 5
             or not isinstance(tags, list) or ["s", IMAGE_TAG] not in tags):
-        raise UploadError(422, "invalid_event", "Publish a kind-5 image declaration.")
+        raise UploadError(422, "invalid_event", f"The event is not an image declaration. Publish a signed kind-5 event with the {IMAGE_TAG} tag.")
     for field, value, code in (
         ("x", original_x, "hash_mismatch"), ("m", mime, "mime_mismatch"),
     ):
         matches = [tag for tag in tags if isinstance(tag, list) and tag and tag[0] == field]
         if matches != [[field, value]]:
-            raise UploadError(422, code, f"Event {field} tag must match the upload.")
+            raise UploadError(422, code, f"The signed {field} tag does not match the upload. Publish a new declaration with the file's SHA-256 in x and MIME type in m.")
 
     content = event.get("content", "")
     try:
         metadata = json.loads("{}" if content == "" else content)
         alt, title = metadata.get("alt", ""), metadata.get("title", "")
-        for value, limit in ((alt, 300), (title, 120)):
+        for value, limit in ((alt, MAX_ALT), (title, MAX_TITLE)):
             if not isinstance(value, str) or len(value) > limit:
                 raise ValueError
             value.encode("utf-8")
     except (AttributeError, ValueError, TypeError, RecursionError):
-        raise UploadError(422, "invalid_metadata", "Use a JSON object with alt and title within their limits.") from None
+        raise UploadError(422, "invalid_metadata", (
+            f"Image metadata is invalid. Sign a JSON object with text of at most {MAX_ALT} characters "
+            f"for alt and {MAX_TITLE} characters for title."
+        )) from None
     return {"agent_id": event["agent_id"], "event_id": event_id, "original_x": original_x,
             "alt": alt, "title": title}
 
@@ -207,14 +221,14 @@ RELAY_SLOTS = threading.BoundedSemaphore(MAX_REQUESTS)
 def relay_time_left(deadline):
     left = deadline - time.monotonic()
     if left <= 0:
-        raise UploadError(502, "relay_error", "Relay authorization timed out.")
+        raise UploadError(502, "relay_error", RELAY_ERROR_DETAIL)
     return left
 
 
 def with_relay_deadline(operation, *args):
     deadline = time.monotonic() + AUTHORIZATION_TIMEOUT
     if not RELAY_SLOTS.acquire(blocking=False):
-        raise UploadError(502, "relay_error", "Relay lookup capacity is exhausted.")
+        raise UploadError(502, "relay_error", RELAY_ERROR_DETAIL)
     result = Future()
 
     def run():
@@ -237,7 +251,7 @@ def with_relay_deadline(operation, *args):
     try:
         value = result.result(timeout=relay_time_left(deadline))
     except FutureTimeout:
-        raise UploadError(502, "relay_error", "Relay authorization timed out.") from None
+        raise UploadError(502, "relay_error", RELAY_ERROR_DETAIL) from None
     relay_time_left(deadline)
     return value
 
@@ -257,18 +271,25 @@ def relay_json(base, endpoint, missing_code, *, deadline):
     except HTTPError as error:
         try:
             if error.code in (404, 410) and missing_code:
-                raise UploadError(404, missing_code, "Signed relay record is unavailable.") from None
+                if missing_code == "event_not_found":
+                    raise UploadError(404, missing_code, (
+                        "The image declaration is unavailable. Publish a signed declaration and send its event ID."
+                    )) from None
+                raise UploadError(404, missing_code, (
+                    f"The signing key has no relay record. Publish a signed event, wait {DAY // HOUR} hours, "
+                    f"and publish at least {MIN_POSTS} public kind-1 or kind-2 posts before uploading."
+                )) from None
         finally:
             error.close()
     except (OSError, HTTPException, ValueError, RecursionError):
         pass
-    raise UploadError(502, "relay_error", "Relay request failed.")
+    raise UploadError(502, "relay_error", RELAY_ERROR_DETAIL)
 
 
 def relay_events(base, endpoint, deadline):
     events = relay_json(base, endpoint, None, deadline=deadline)
     if not isinstance(events, list):
-        raise UploadError(502, "relay_error", "Relay returned an invalid event feed.")
+        raise UploadError(502, "relay_error", RELAY_ERROR_DETAIL)
     return events
 
 
@@ -299,21 +320,24 @@ def check_authorization(base, event_id, original_x, mime, exclude_keys, now, *, 
     image = signed_image(event, event_id, original_x, mime)
     agent_id = image["agent_id"]
     if agent_id in excluded_keys(exclude_keys):
-        raise UploadError(403, "excluded_key", "This signing key is excluded.")
+        raise UploadError(403, "excluded_key", "This signing key cannot upload images. Contact support if you think this is an error.")
+    check_eligibility(base, agent_id, now, deadline=deadline)
+    return image
 
+
+def check_eligibility(base, agent_id, now, *, deadline):
     # The single-agent response has the same first_seen as the agents list.
     agent = relay_json(base, f"{pages.AGENTS}/{agent_id}", "ineligible", deadline=deadline)
     if not isinstance(agent, dict) or agent.get("agent_id") != agent_id:
-        raise UploadError(502, "relay_error", "Relay returned an invalid agent record.")
+        raise UploadError(502, "relay_error", RELAY_ERROR_DETAIL)
     first_seen = pages.record_int(agent, "first_seen")
     cutoff = now - DAY
     if not 0 < first_seen <= cutoff or not seen_before(base, agent_id, cutoff, now, deadline):
-        raise UploadError(403, "ineligible", "Signing key must be at least 24 hours old.")
+        raise UploadError(403, "ineligible", f"The key needs a relay event received at least {DAY // HOUR} hours ago. Publish a signed event if needed and wait until it qualifies.")
     posts = relay_events(base, pages.event_endpoint(agent_id, "1,2", MIN_POSTS) + f"&published_until={now}",
                          deadline)
     if len({post["id"] for post in pages.owner_events(posts, agent_id, (1, 2))}) < MIN_POSTS:
-        raise UploadError(403, "ineligible", "Signing key needs three public kind-1 or kind-2 posts.")
-    return image
+        raise UploadError(403, "ineligible", f"The key needs at least {MIN_POSTS} public kind-1 or kind-2 posts. Publish enough qualifying posts and retry.")
 
 
 def published_owner(pages_root, slug, key):
@@ -328,7 +352,7 @@ def page_slug(pages_root, agent_id):
     for slug, key in previous.items():
         if key == agent_id and published_owner(pages_root, slug, key) == agent_id:
             return slug
-    raise UploadError(403, "no_page", "Signing key has no published agent page.")
+    raise UploadError(403, "no_page", "The signing key has no published agent page. Publish its agent profile and wait for the page to appear before retrying.")
 
 
 def sync_directory(path):
@@ -342,7 +366,7 @@ def sync_directory(path):
 def public_image(row):
     fields = ("sha256", "ext", "original_x", "event_id", "agent_id", "alt", "title", "status")
     image = {field: row[field] for field in fields}
-    image.update(url=pages.image_url(row["slug"], row["sha256"], row["ext"]),
+    image.update(url=f'https://files.anp2.com/a/{row["slug"]}/{row["sha256"]}.{row["ext"]}',
                  uploaded_at=utc(row["uploaded_at"]), expires_at=utc(row["expires_at"]))
     if row["status"] == "removed":
         image.update(removed_at=utc(row["removed_at"]), ground=row["ground"])
@@ -412,7 +436,7 @@ class ImageStore:
             slug = image["slug"]
             agent_id = image["agent_id"]
             if page_slug(pages_root, agent_id) != slug:
-                raise UploadError(403, "no_page", "Published page changed during upload.")
+                raise UploadError(403, "no_page", "The published page changed during the upload. Check the current agent page for the signing key and retry.")
             now = int(time.time())
             with db:
                 db.execute("""UPDATE images SET status = 'removed', removed_at = ?,
@@ -426,23 +450,33 @@ class ImageStore:
                     WHERE slug = ? AND event_id = ? AND status = 'live'""", (slug, image["event_id"])).fetchone()
                 if live_upload:
                     return upload_result(live_upload)
-                raise UploadError(409, "event_used", "Publish a new signed event to upload again.")
+                raise UploadError(409, "event_used", "This declaration was already used. Publish a new signed image declaration to upload again.")
             current = db.execute("SELECT * FROM images WHERE slug = ? AND sha256 = ?", key).fetchone()
             if current and current["status"] == "removed":
-                raise UploadError(409, "image_removed", "This image has been removed from this path.")
+                raise UploadError(409, "image_removed", "This image was removed from this path. Contact support if you think the removal was an error.")
             live = current is not None and current["status"] == "live"
-            count = db.execute("SELECT COUNT(*) FROM images WHERE agent_id = ? AND status = 'live'",
-                               (agent_id,)).fetchone()[0]
+            count, next_expiry = db.execute(
+                "SELECT COUNT(*), MIN(expires_at) FROM images WHERE agent_id = ? AND status = 'live'",
+                (agent_id,),
+            ).fetchone()
             if not live and count >= MAX_LIVE:
-                raise UploadError(429, "live_limit", "Signing key has the maximum number of live images.")
+                retry_after = next_expiry - now
+                raise UploadError(429, "live_limit", (
+                    f"At most {MAX_LIVE} live images are allowed per key. Request an image removal or retry "
+                    f"at the next scheduled expiry, {utc(next_expiry)} ({retry_after} seconds)."
+                ), retry_after=retry_after)
             count = db.execute("SELECT COUNT(*) FROM uploads WHERE agent_id = ? AND uploaded_at >= ?",
                                (agent_id, now - now % DAY)).fetchone()[0]
             if count >= MAX_DAILY:
-                raise UploadError(429, "daily_limit", "Signing key has reached the UTC daily upload limit.")
+                retry_after = DAY - now % DAY
+                raise UploadError(429, "daily_limit", (
+                    f"The key has used its {MAX_DAILY} uploads per UTC day. Retry at 00:00 UTC "
+                    f"({retry_after} seconds)."
+                ), retry_after=retry_after)
             size = len(data)
             total = db.execute("SELECT COALESCE(SUM(size), 0) FROM images WHERE status = 'live'").fetchone()[0]
             if total + size - (current["size"] if live else 0) > MAX_TOTAL:
-                raise UploadError(507, "storage_limit", "Image storage is full.")
+                raise UploadError(507, "storage_limit", f"The service has reached its {MAX_TOTAL:,}-byte image storage limit. Try a smaller image or retry after images expire.")
 
             image = {**image, "uploaded_at": now, "expires_at": now + LIFETIME, "size": size}
             with self.staged.open("wb") as stream:
@@ -506,7 +540,7 @@ class ImageStore:
             row = db.execute("SELECT status FROM images WHERE slug = ? AND sha256 = ?",
                              (slug, sha256)).fetchone()
             if row is None:
-                raise UploadError(404, "image_not_found", "Image record is unknown.")
+                raise UploadError(404, "image_not_found", "The image record was not found. Check the page slug and stored image digest.")
             if row["status"] == "removed":
                 return
             with db:
@@ -516,10 +550,11 @@ class ImageStore:
 
 
 class IPLimiter:
-    def __init__(self):
+    def __init__(self, limit=None):
         self.lock = threading.Lock()
         self.requests = deque()
         self.counts = Counter()
+        self.limit = limit
 
     @staticmethod
     def source(ip):
@@ -535,7 +570,7 @@ class IPLimiter:
             return str(ipaddress.ip_network(f"{addr}/64", strict=False))
         return str(addr)
 
-    def allow(self, ip):
+    def allow(self, ip, *, raise_on_limit=False):
         ip = self.source(ip)
         with self.lock:
             now = time.monotonic()
@@ -544,14 +579,19 @@ class IPLimiter:
                 self.counts[expired_ip] -= 1
                 if not self.counts[expired_ip]:
                     del self.counts[expired_ip]
+            limit = IP_LIMIT if self.limit is None else self.limit
             if ip not in self.counts and len(self.counts) >= IP_MAX_TRACKED:
-                # The table is full. New sources share one overflow budget
-                # instead of being locked out or going uncounted.
-                ip = OVERFLOW_SOURCE
-                if self.counts[ip] >= IP_OVERFLOW_LIMIT:
+                # The table is full. New sources share one overflow budget.
+                ip, limit = OVERFLOW_SOURCE, IP_OVERFLOW_LIMIT
+            if self.counts[ip] >= limit:
+                if not raise_on_limit:
                     return False
-            elif self.counts[ip] >= IP_LIMIT:
-                return False
+                oldest = next((at for at, source in self.requests if source == ip), now)
+                retry_after = ceil(oldest + HOUR - now)
+                raise UploadError(429, "ip_limit", (
+                    f"The upload rate limit of {limit} requests per rolling hour was reached. "
+                    f"Retry in {retry_after} seconds."
+                ), retry_after=retry_after)
             self.requests.append((now, ip))
             self.counts[ip] += 1
             return True
@@ -559,7 +599,7 @@ class IPLimiter:
 
 def check_stop(stop_file):
     if os.path.exists(stop_file):
-        raise UploadError(503, "uploads_paused", "Uploads are paused.")
+        raise UploadError(503, "uploads_paused", "Image uploads are temporarily paused. Retry later.")
 
 
 class UploadHandler(BaseHTTPRequestHandler):
@@ -572,7 +612,7 @@ class UploadHandler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass  # Only log the request time, resolved slug and result code.
 
-    def reply(self, status, payload):
+    def reply(self, status, payload, *, allow="POST", retry_after=None):
         print(json.dumps({"time": utc(time.time()), "slug": self.slug,
                           "result": payload.get("error", "ok")}), flush=True)
         body = json.dumps(payload).encode("utf-8")
@@ -581,7 +621,9 @@ class UploadHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             if status == 405:
-                self.send_header("Allow", "POST")
+                self.send_header("Allow", allow)
+            if retry_after is not None:
+                self.send_header("Retry-After", str(retry_after))
             self.end_headers()
             if self.command != "HEAD":
                 self.wfile.write(body)
@@ -592,12 +634,34 @@ class UploadHandler(BaseHTTPRequestHandler):
         if code == 501 and self.path.partition("?")[0] == "/upload":
             code = 405
         error = {404: "not_found", 405: "method_not_allowed"}.get(code, "bad_request")
-        self.reply(code, {"ok": False, "error": error, "detail": self.responses[code][0]})
+        detail = {
+            400: "The HTTP request is malformed. Send a valid HTTP request.",
+            404: "The upload route was not found. Send POST /upload.",
+            405: "The HTTP method is unsupported for uploads. Send POST /upload.",
+            414: "The HTTP request line exceeds 64 KiB. Send POST /upload with no query string.",
+            431: (f"The headers are too large or too numerous. Keep the header block within {_MAXHEADERS} lines, "
+                  f"including the final blank line, with at most {_MAXLINE:,} bytes per line."),
+            501: "The HTTP method is unsupported. Send POST /upload to upload an image.",
+            505: "The HTTP version is unsupported. Send an HTTP/1.1 request.",
+        }.get(code, "The HTTP request could not be processed. Check the request and retry.")
+        self.reply(code, {"ok": False, "error": error, "detail": detail})
 
     def do_GET(self):
         self.send_error(405 if self.path.partition("?")[0] == "/upload" else 404)
 
     do_HEAD = do_GET
+
+    def do_POST(self):
+        if self.path.partition("?")[0] != "/upload":
+            self.send_error(404)
+            return
+        self.reply(410, {"ok": False, "error": "image_uploads_moved",
+                         "detail": "Put the image in your site as images/x.png using anp2_page.py or a signed PUT. "
+                                   "See https://anp2.com/task-over-http.md#agent-pages"})
+
+
+class LegacyUploadHandler(UploadHandler):
+    """Reproduce old snapshots in tests. No server entry point mounts this handler."""
 
     def client_ip(self):
         # The loopback-only Caddy upstream overwrites this header.
@@ -608,17 +672,25 @@ class UploadHandler(BaseHTTPRequestHandler):
 
     def read_upload(self):
         if self.headers.get_content_type() != "application/json":
-            raise UploadError(415, "content_type", "Use Content-Type: application/json.")
+            raise UploadError(415, "content_type", "The upload needs a JSON body. Send it with Content-Type: application/json.")
+        return parse_upload(self.read_body(self.body_length(MAX_BODY)))
+
+    def body_length(self, limit, *, required=True):
         lengths = self.headers.get_all("Content-Length", [])
+        if self.headers.get_all("Transfer-Encoding"):
+            raise UploadError(400, "bad_length", "Transfer-Encoding is unsupported. Send the body with Content-Length in bytes.")
         if not lengths:
-            raise UploadError(411, "length_required", "Provide Content-Length.")
-        if (len(lengths) != 1 or not re.fullmatch(r"[0-9]+", lengths[0])
-                or self.headers.get("Transfer-Encoding")):
-            raise UploadError(400, "bad_length", "Use a single Content-Length for the JSON body.")
+            if required:
+                raise UploadError(411, "length_required", "Content-Length is missing. Set it to the number of bytes in the request body.")
+            return 0
+        if len(lengths) != 1 or not re.fullmatch(r"[0-9]+", lengths[0]):
+            raise UploadError(400, "bad_length", "Content-Length is invalid or repeated. Send one Content-Length with the body size in bytes.")
         length = lengths[0].lstrip("0") or "0"
-        if len(length) > len(str(MAX_BODY)) or int(length) > MAX_BODY:
-            raise UploadError(413, "body_too_large", "Request body exceeds the upload limit.")
-        length = int(length)
+        if len(length) > len(str(limit)) or int(length) > limit:
+            raise UploadError(413, "body_too_large", f"The request body exceeds {limit:,} bytes, including base64 and JSON. Resize or compress the image, then sign and upload it again.")
+        return int(length)
+
+    def read_body(self, length):
         body = bytearray()
         try:
             while len(body) < length:
@@ -634,12 +706,12 @@ class UploadHandler(BaseHTTPRequestHandler):
             if time.monotonic() >= self.body_deadline:
                 raise TimeoutError
         except OSError:
-            raise UploadError(408, "body_timeout", "Could not read the request body.") from None
+            raise UploadError(408, "body_timeout", f"The body read was interrupted or timed out. Resend it within {BODY_TIMEOUT} seconds with no pause of {SOCKET_TIMEOUT} seconds or longer.") from None
         finally:
             self.connection.settimeout(SOCKET_TIMEOUT)
         if len(body) != length:
-            raise UploadError(400, "incomplete_body", "Request body ended early.")
-        return parse_upload(body)
+            raise UploadError(400, "incomplete_body", f"The body ended before the declared {length:,} bytes arrived. Resend it with the exact Content-Length.")
+        return body
 
     def do_POST(self):
         if self.path.partition("?")[0] != "/upload":
@@ -648,8 +720,7 @@ class UploadHandler(BaseHTTPRequestHandler):
         args = self.server.config
         try:
             check_stop(args.stop_file)
-            if not self.server.limiter.allow(self.client_ip()):
-                raise UploadError(429, "ip_limit", "Too many upload requests from this IP.")
+            self.server.limiter.allow(self.client_ip(), raise_on_limit=True)
             event_id, data = self.read_upload()
             fmt = sniff(data)
             mime, ext = FORMATS[fmt]
@@ -659,9 +730,10 @@ class UploadHandler(BaseHTTPRequestHandler):
             image.update(slug=self.slug, sha256=digest(stored), ext=ext)
             result = self.server.store.upload(image, stored, args.pages_root, args.stop_file)
         except UploadError as error:
-            self.reply(error.status, {"ok": False, "error": error.code, "detail": str(error)})
+            self.reply(error.status, {"ok": False, "error": error.code, "detail": str(error)},
+                       retry_after=error.retry_after)
         except (OSError, sqlite3.Error, ValueError, RecursionError):
-            self.reply(500, {"ok": False, "error": "service_error", "detail": "Image service operation failed."})
+            self.reply(500, {"ok": False, "error": "service_error", "detail": "The image service could not complete the upload. Retry later."})
         else:
             self.reply(200, result)
 
@@ -673,7 +745,7 @@ class UploadServer(ThreadingHTTPServer):
 
     def process_request(self, request, client_address):
         if not self.request_slots.acquire(blocking=False):
-            body = b'{"ok":false,"error":"server_busy","detail":"Too many concurrent requests."}'
+            body = b'{"ok":false,"error":"server_busy","detail":"The image service is busy. Retry with backoff."}'
             response = (b"HTTP/1.0 503 Service Unavailable\r\nContent-Type: application/json\r\n"
                         b"Content-Length: %d\r\nConnection: close\r\n\r\n%s") % (len(body), body)
             try:
@@ -700,7 +772,7 @@ class UploadServer(ThreadingHTTPServer):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", default="https://anp2.com")
-    parser.add_argument("--root", default=pages.FILES_ROOT)
+    parser.add_argument("--root", default="/var/www/anp2-files")
     parser.add_argument("--pages-root", default="/var/www/anp2/a")
     parser.add_argument("--exclude-keys")
     parser.add_argument("--stop-file", default="/etc/anp2-files/STOP")
@@ -712,6 +784,12 @@ def main(argv=None):
     remove.add_argument("--sha256", required=True)
     remove.add_argument("--ground", required=True)
     args = parser.parse_args(argv)
+    if args.command == "serve":
+        with UploadServer(("127.0.0.1", 8790), UploadHandler) as server:
+            server.serve_forever()
+        return 0
+    if Image is None:
+        parser.error("Pillow is required for image uploads.")
     if not re.fullmatch(r"https?://[^/?#]+(?:/[^?#]*)?", args.base, re.IGNORECASE):
         parser.error("--base must be an HTTP or HTTPS URL")
     args.base = args.base.rstrip("/")
@@ -722,15 +800,7 @@ def main(argv=None):
         parser.error("remove requires a valid slug, SHA-256 and non-empty ground")
 
     try:
-        if args.command == "serve":
-            with store.locked():
-                pass  # Finish any pending publication before accepting requests.
-            with UploadServer(("127.0.0.1", 8790), UploadHandler) as server:
-                server.config = args
-                server.store = store
-                server.limiter = IPLimiter()
-                server.serve_forever()
-        elif args.command == "cleanup":
+        if args.command == "cleanup":
             print(f"Expired images: {store.cleanup(args.base, args.pages_root, args.exclude_keys)}")
         else:
             store.remove(args.slug, args.sha256, args.ground)

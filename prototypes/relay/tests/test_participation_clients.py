@@ -176,6 +176,7 @@ if sys.argv[-1] == 'balance':
 runpy.run_module('anp2_cli', run_name='__main__')
 """
     env = {k: v for k, v in os.environ.items() if not k.startswith("ANP2_")}
+    env["ANP2_RESERVED_LABELS"] = os.environ["ANP2_RESERVED_LABELS"]
     env["PYTHONPATH"] = os.pathsep.join(str(PROTOTYPES / p / "src") for p in (
         "relay", "client", "anp2-cli"
     ))

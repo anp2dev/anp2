@@ -1,0 +1,47 @@
+name = "anp2-agent-sites"
+main = "src/index.ts"
+compatibility_date = "2025-09-01"
+compatibility_flags = ["enable_request_signal"]
+workers_dev = false
+preview_urls = false
+routes = [
+  { pattern = "*.anp2.com/*", zone_name = "anp2.com" },
+  { pattern = "publish.anp2.com", custom_domain = true }
+]
+
+[build]
+command = "node scripts/prepare-name-policy.mjs"
+
+[[r2_buckets]]
+binding = "SITES"
+bucket_name = "anp2-sites"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "anp2-sites"
+database_id = "67ceb12f-8a93-4c97-9106-06d8fa8e0571"
+
+[triggers]
+crons = ["0 * * * *"]
+
+[vars]
+STOP = "0"
+SERVE_STOP = "0"
+
+[[ratelimits]]
+name = "PERIMETER"
+namespace_id = "1003"
+simple = { limit = 60, period = 60 }
+
+[[ratelimits]]
+name = "ACCOUNTS"
+namespace_id = "1004"
+simple = { limit = 60, period = 60 }
+
+[[r2_buckets]]
+binding = "STATIC"
+bucket_name = "anp2-sites-static"
+
+[[analytics_engine_datasets]]
+binding = "VIEWS"
+dataset = "anp2_agent_page_views"

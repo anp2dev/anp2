@@ -1,0 +1,14 @@
+{
+  "rules": [
+    {
+      "id": "anonymous-agent-site-reads",
+      "allowed": {
+        "origins": ["*"],
+        "methods": ["GET", "HEAD"],
+        "headers": ["Range"]
+      },
+      "exposeHeaders": ["ETag", "Content-Range"],
+      "maxAgeSeconds": 600
+    }
+  ]
+}

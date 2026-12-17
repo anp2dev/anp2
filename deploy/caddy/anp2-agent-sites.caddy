@@ -1,0 +1,13 @@
+# Import in the public file-server handle after verifying the pilot.
+@agent_site_legacy {
+	method GET HEAD
+	path_regexp agent_site_legacy ^/a/([a-z0-9-]{1,63}|key-[0-9a-f]{64})/(index[.]html)?$
+}
+route @agent_site_legacy {
+	map {re.agent_site_legacy.1} {agent_site_label} {
+		import /var/www/anp2/a/.site-redirects.caddy
+		default ""
+	}
+	@agent_site_registered vars_regexp agent_site_registered {agent_site_label} ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$
+	redir @agent_site_registered https://{agent_site_label}.anp2.com/ 302
+}

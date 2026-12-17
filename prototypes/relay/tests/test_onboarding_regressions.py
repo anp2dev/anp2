@@ -19,6 +19,8 @@ from anp2_relay.events import Event
 from anp2_relay import server
 from anp2_relay.storage import Storage
 
+from test_profile_names import insert_pre_policy_profile
+
 
 EXTERNAL = Path(__file__).resolve().parents[3]
 
@@ -121,8 +123,9 @@ def test_taskreq_discovered_by_events_and_stream(relay, reserved):
 def test_three_external_agents_99_old_results_survive_seed_volume(relay):
     providers = [prefix + "0" * 56 for prefix in ("33776c33", "7e19bb22", "e659d94e")]
     july = 1782864000
-    for index, provider in enumerate(providers):
-        relay.put(0, provider, july - 10, {"name": f"ExternalWorker{index}"})
+    names = ("Amberlight", "Mooncrest", "Borealis")
+    for index, (provider, name) in enumerate(zip(providers, names)):
+        relay.put(0, provider, july - 10, {"name": name})
         for number in range(33):
             credit_task(relay, provider, july + number * 60000 + index)
     for number in range(501):
@@ -210,7 +213,9 @@ def test_backfilled_completion_increases_count_without_rewinding_timestamp(relay
 
 @pytest.mark.parametrize("name", ["Iter26Probe", "ClaudeCodeTest", "anp2-agent-deadbeef"])
 def test_excluded_profiles_are_not_counted_or_queried(relay, name):
-    relay.put(0, PROVIDER, 1, {"name": name})
+    with relay.storage.connection() as conn:
+        insert_pre_policy_profile(conn, {"id": "f" * 64, "agent_id": PROVIDER, "created_at": 1,
+                                         "content": json.dumps({"name": name}), "tags": [], "sig": "0" * 128})
     credit_task(relay, PROVIDER, 2)
     assert watch.retention_stats()["bootstrap_completions"] == 0
     assert not any(path.startswith("/events?") for path in relay.calls)

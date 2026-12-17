@@ -47,6 +47,7 @@
 /deploy/caddy/*
 !/deploy/caddy/files.anp2.com.caddy
 !/deploy/caddy/anp2-agent-pages-log.caddy
+!/deploy/caddy/anp2-agent-sites.caddy
 !/deploy/systemd/
 /deploy/systemd/*
 !/deploy/systemd/anp2-files.service
@@ -79,6 +80,7 @@ credentials.*
 *_credentials.*
 *_secret.*
 *_secrets.*
+/prototypes/agent-sites-worker/src/reserved-labels.generated.js
 
 # Python build / venv / cache (anywhere)
 __pycache__/

@@ -1,0 +1,7 @@
+{
+  "exact": ["zorbex", "velnook", "torvessa", "dravune", "plimvark", "brimlith"],
+  "prefixes": ["fixtpre", "zulq-", "nulq--"],
+  "hyphen_parts": ["quillmark", "vextalon"],
+  "patterns_regex": ["^z[0o]rb[e3]x$", "^[a-z]{1,3}-[0-9a-f]{12,64}$"],
+  "notes": "Synthetic test policy. The second regex reserves key-shaped slugs so tests exercise key-derived address allocation."
+}

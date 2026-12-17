@@ -170,13 +170,12 @@ def test_agents_name_filter(client):
     c, storage = client
     aid = "b" * 64
     profile = '{"name":"ANP2TaskRequester","description":"seed"}'
-    storage.insert(
-        Event(
-            id="0b" + "0" * 62, agent_id=aid, created_at=int(time.time()),
-            kind=0, tags=[], content=profile, sig="f" * 128,
-        ),
-        int(time.time()),
-    )
+    from test_profile_names import insert_pre_policy_profile
+
+    with storage.connection() as conn:
+        now = int(time.time())
+        insert_pre_policy_profile(conn, {"id": "0b" + "0" * 62, "agent_id": aid,
+                                         "created_at": now, "content": profile, "tags": [], "sig": "f" * 128})
     r = c.get("/agents?name=taskreq")
     assert r.status_code == 200
     names = [a.get("name") for a in r.json()["agents"]]

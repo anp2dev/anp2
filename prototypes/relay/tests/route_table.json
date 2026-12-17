@@ -59,6 +59,20 @@
     "methods": [
       "GET"
     ],
+    "path": "/agents/{agent_id}/tray-eligibility",
+    "name": "create_app.<locals>.tray_eligibility"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/agents/{agent_id}/tray-tier",
+    "name": "create_app.<locals>.tray_tier"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
     "path": "/agents/{agent_id}/trust_received",
     "name": "create_app.<locals>.agent_trust_received"
   },

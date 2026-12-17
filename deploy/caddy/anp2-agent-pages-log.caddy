@@ -22,7 +22,7 @@ log agentpages {
 log_name @agentpages log0 agentpages
 
 header @agentpages {
-	Content-Security-Policy "default-src 'none'; img-src 'self' https://files.anp2.com; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+	Content-Security-Policy "default-src 'none'; img-src 'self' https://static.anp2.com; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 	X-Content-Type-Options nosniff
 	Referrer-Policy no-referrer
 }
@@ -30,5 +30,10 @@ header @agentpages {
 @agentpages_ndjson path_regexp ^/a/.*[.]ndjson$
 header @agentpages_ndjson Content-Type "application/x-ndjson; charset=utf-8"
 
-@agentpages_analytics path /a/*/views.json /a/*/access.ndjson
+@agentpages_analytics path /a/*/views.json /a/*/subdomain-views.json /a/*/access.ndjson /a/_sites/*
 header @agentpages_analytics Cache-Control "no-store"
+
+@agent_site_private path /a/.site-owners.json /a/.site-redirects.caddy /a/*/.site /a/*/.site/*
+handle @agent_site_private {
+	respond 404
+}

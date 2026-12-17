@@ -456,3 +456,147 @@ def test_task_endpoint_400_for_malformed_task_id(tmp_path):
     client = TestClient(create_app(storage))
     r = client.get("/task/not-a-task-id")
     assert r.status_code == 400
+
+
+def test_tray_tier_uses_evaluated_delivery_and_neutral_verdict(tmp_path):
+    from anp2_relay.events import Event
+
+    storage = Storage(tmp_path / "tray-tasks.db")
+    client = TestClient(create_app(storage))
+    requester, provider, verifier, other = [generate_keypair() for _ in range(4)]
+    now = int(time.time())
+
+    for scenario in ("passed", "missing-references", "cancelled", "expired", "disputed"):
+        task = _make_request(*requester, capability=f"transform.{scenario}", ts=now - 120,
+                             deadline_unix=now - 90 if scenario == "expired" else now + 300)
+        task_id = task["id"]
+        accept = _make_accept(*provider, task_id, requester[1], ts=now - 110)
+        result = _make_result(*provider, task_id, accept["id"], requester[1], ts=now - 80)
+        if scenario == "missing-references":
+            verdict = _sign(*verifier, 53, [["e", result["id"], "result"]],
+                            json.dumps({"task_id": task_id, "verdict": "passed"}), now - 70)
+        else:
+            verdict = _make_verify(*verifier, task_id, result["id"], provider[1], ts=now - 70)
+        events = [task, accept, result, verdict]
+        if scenario == "cancelled":
+            events.append(_make_cancel(*requester, task_id, ts=now - 115))
+        if scenario == "disputed":
+            events.append(_make_verify(*other, task_id, result["id"], provider[1], verdict="failed", ts=now - 60))
+        # Imported historic threads can contain signed events that the current
+        # relay rejects on write. The evaluation must still exclude them.
+        for payload in events:
+            storage.insert(Event.model_validate(payload), now)
+        response = client.get(f"/task/{task_id}", params={"verdict_id": verdict["id"]})
+        assert response.status_code == 200, response.text
+        assert response.json()["qualifies"] is (scenario == "passed")
+        assert response.json()["result_id"] == (result["id"] if scenario == "passed" else None)
+        if scenario == "passed":
+            assert client.get(f"/agents/{provider[1]}/tray-tier").json()["tier"] == 1
+            assert client.get(f"/agents/{requester[1]}/tray-tier").json()["tier"] == 0
+
+
+def test_tray_eligibility_uses_public_post_metadata_and_received_time(tmp_path):
+    from anp2_relay.events import Event
+
+    storage = Storage(tmp_path / "tray-eligibility.db")
+    client = TestClient(create_app(storage))
+    eligible = generate_keypair()
+    backdated = generate_keypair()
+    now = int(time.time())
+    for identity, received in ((eligible, now - 86401), (backdated, now - 1)):
+        for index in range(3):
+            # Three valid large posts would exceed the Worker's old
+            # response cap after JSON envelope overhead.
+            content = "a" * (65536 - 1) + str(index)
+            post = _sign(*identity, 1, [["t", "tray-test"]], content, now - 86500 + index)
+            storage.insert(Event.model_validate(post), received)
+    response = client.get(f"/agents/{eligible[1]}/tray-eligibility")
+    assert response.json() == {"agent_id": eligible[1], "eligible": True, "name": None}
+    assert len(response.content) < 200
+    assert client.get(f"/agents/{backdated[1]}/tray-eligibility").json()["eligible"] is False
+
+
+def test_tray_tier_agrees_with_explicit_verdict_after_revocation_and_moderation(tmp_path):
+    storage = Storage(tmp_path / "tray-visibility.db")
+    client = TestClient(create_app(storage))
+    requester, provider, verifier, other = [generate_keypair() for _ in range(4)]
+    now = int(time.time())
+    task = _make_request(*requester, ts=now - 120, deadline_unix=now + 300)
+    task_id = task["id"]
+    accept = _make_accept(*provider, task_id, requester[1], ts=now - 110)
+    delivery = _make_result(*provider, task_id, accept["id"], requester[1], ts=now - 100)
+    passed = _make_verify(*verifier, task_id, delivery["id"], provider[1], ts=now - 90)
+    failed = _make_verify(*other, task_id, delivery["id"], provider[1], verdict="failed", ts=now - 80)
+
+    def publish(payload):
+        response = client.post("/events", json=payload)
+        assert response.status_code == 200, response.text
+
+    def check(expected):
+        explicit = client.get(f"/task/{task_id}", params={"verdict_id": passed["id"]})
+        assert explicit.status_code == 200, explicit.text
+        assert explicit.json()["qualifies"] is expected
+        assert client.get(f"/agents/{provider[1]}/tray-tier").json()["tier"] == int(expected)
+
+    for payload in (task, accept, delivery, passed):
+        publish(payload)
+    check(True)
+    publish(failed)
+    check(False)
+    publish(_sign(*other, 9, [["e", failed["id"]]], "", now - 70))
+    check(True)
+    for _ in range(storage.MOD_HIDE_THRESHOLD):
+        publish(_sign(*generate_keypair(), 7, [["e", passed["id"]]],
+                      json.dumps({"category": "spam"}), now - 60))
+    check(False)
+
+
+def test_tray_weighted_moderation_scans_votes_once_per_stage_and_snapshot(tmp_path, monkeypatch):
+    from anp2_relay import storage as storage_module
+
+    storage = Storage(tmp_path / "tray-weighted.db")
+    client = TestClient(create_app(storage))
+    requester, provider, verifier, flagger = [generate_keypair() for _ in range(4)]
+    now = int(time.time())
+    task = _make_request(*requester, ts=now - 120, deadline_unix=now + 300)
+    accept = _make_accept(*provider, task["id"], requester[1], ts=now - 110)
+    delivery = _make_result(*provider, task["id"], accept["id"], requester[1], ts=now - 100)
+    passed = _make_verify(*verifier, task["id"], delivery["id"], provider[1], ts=now - 90)
+
+    def publish(payload):
+        response = client.post("/events", json=payload)
+        assert response.status_code == 200, response.text
+
+    for payload in (task, accept, delivery, passed):
+        publish(payload)
+    for payload in (delivery, passed):
+        publish(_sign(*flagger, 7, [["e", payload["id"]]], json.dumps({"category": "spam"}), now - 80))
+
+    parse_votes = storage_module.parse_votes
+    scans = []
+
+    class CountedVotes(list):
+        def __iter__(self):
+            scans[-1] += 1
+            return super().__iter__()
+
+    def measured_votes(rows):
+        votes = CountedVotes(parse_votes(rows))
+        scans.append(0)
+        return votes
+
+    monkeypatch.setattr(storage_module, "parse_votes", measured_votes)
+
+    def check(expected):
+        scans.clear()
+        assert client.get(f"/agents/{provider[1]}/tray-tier").json()["tier"] == int(expected)
+        explicit = client.get(f"/task/{task['id']}", params={"verdict_id": passed["id"]})
+        assert explicit.status_code == 200, explicit.text
+        assert explicit.json()["qualifies"] is expected
+        assert len(scans) == 2 and all(0 < count <= 4 for count in scans), scans
+
+    for i in range(4):
+        publish(_sign(*generate_keypair(), 6, [["p", flagger[1]]], json.dumps({"score": 1}), now - 70))
+        if i == 0:
+            check(True)
+    check(False)

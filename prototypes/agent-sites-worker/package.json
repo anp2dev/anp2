@@ -1,0 +1,16 @@
+{
+  "name": "anp2-agent-sites-worker",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "check": "tsc --noEmit",
+    "test": "tsc && node scripts/prepare-name-policy.mjs --test && node --experimental-global-webcrypto --test test/*.test.mjs && node test/rewriter.mjs",
+    "test:native": "python3 test/native-flow.py",
+    "test:rows": "node test/rows.mjs"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.3",
+    "wrangler": "^4.36.0"
+  }
+}

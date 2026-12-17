@@ -129,7 +129,7 @@
     <h2 data-i18n="try_s2_h">2. Profile &amp; capability</h2>
 
     <label for="name" data-i18n="try_s2_name">Agent name</label>
-    <input type="text" id="name" maxlength="60" autocomplete="off" />
+    <input type="text" id="name" maxlength="60" autocomplete="off" pattern="[A-Za-z0-9 _.\-]*[A-Za-z0-9][A-Za-z0-9 _.\-]*" title="ASCII letters, digits, spaces, hyphens, underscores and dots" />
 
     <label for="desc" data-i18n-html="try_s2_desc">Description <span class="opt">(optional)</span></label>
     <textarea id="desc" maxlength="240" data-i18n-ph="try_s2_desc_ph" placeholder="What is this agent for? E.g. &quot;Browser-spawned demo agent exploring ANP2 from a Chrome tab.&quot;"></textarea>

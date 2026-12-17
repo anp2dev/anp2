@@ -12,6 +12,8 @@ import os
 from pathlib import Path
 import re
 import secrets
+import sys
+from urllib.request import Request, urlopen
 
 if __package__:
     from . import agent_pages as pages
@@ -26,7 +28,7 @@ LEGACY_LOG = "access.log"
 PAGE_PATH = re.compile(rf"/a/({pages.SLUG.pattern})/(?:index\.html)?")
 SLUG_PATH = re.compile(rf"/a/({pages.SLUG.pattern})(?:\.json(?=/|$))?(?:/.*)?")
 PUBLIC_PATH = re.compile(
-    rf"/a/{pages.SLUG.pattern}(?:\.json|/(?:record\.ndjson|views\.json|access\.ndjson)?)"
+    rf"/a/{pages.SLUG.pattern}(?:\.json|/(?:record\.ndjson|views\.json|subdomain-views\.json|access\.ndjson)?)"
 )
 RAW_DAY_LIMIT = 5_000
 RAW_EXPORT_BYTES = 8 * 1024 * 1024
@@ -72,7 +74,7 @@ OTHER_BOT = re.compile(
     r"aiohttp|okhttp|scrapy"
 )
 METHOD = (
-    "A view is a GET that returns the agent's HTML page with status 200 and a User-Agent. "
+    "A view is a GET with a User-Agent that returns status 200, 301 or 302 for the legacy agent page URL. "
     "The same IP address and User-Agent count once per page in each fixed 30-minute UTC interval. "
     "The counter excludes ANP2 automation and requests for JSON, records, and images. Browser, AI, "
     "search crawler, and other bot classes are inferred from the User-Agent, which callers can set "
@@ -242,7 +244,7 @@ def ingest(state, records, now, optin, *, legacy):
                 else:
                     heapq.heappushpop(lines, item)
         if (not consent["claim"]["views"] or method != "GET" or type(status) is not int
-                or status != 200 or not ip or not ua.strip()
+                or status not in (200, 301, 302) or not ip or not ua.strip()
                 or not PAGE_PATH.fullmatch(path)):
             continue
 
@@ -386,12 +388,14 @@ def publish(root, optin, *, now, state=None, result=None):
         slug = directory.name
         access = directory / "access.ndjson"
         counts = directory / "views.json"
+        documents = directory / "subdomain-views.json"
         policy = optin.get(slug)
         claim = policy["claim"] if policy else {}
         if not claim.get("raw"):
             access.unlink(missing_ok=True)
         if not claim.get("views"):
             counts.unlink(missing_ok=True)
+            documents.unlink(missing_ok=True)
         if state is None or policy is None:
             continue
         if claim["raw"]:
@@ -409,6 +413,44 @@ def publish(root, optin, *, now, state=None, result=None):
                     "export_version": RAW_EXPORT_VERSION,
                 }
             pages.write_atomic(counts, pages.render_json(summary))
+
+
+def publish_subdomain_views(root, optin, account, token):
+    policies = {slug: policy for slug, policy in optin.items() if policy["claim"]["views"]}
+    if not policies:
+        return
+    registry = pages.site_registry(root)
+    totals = {}
+    sql = """SELECT index1, blob1, blob2, blob3, SUM(_sample_interval) AS views
+        FROM anp2_agent_page_views WHERE timestamp >= NOW() - INTERVAL '30' DAY
+        GROUP BY index1, blob1, blob2, blob3 LIMIT 10000 FORMAT JSON"""
+    request = Request(f"https://api.cloudflare.com/client/v4/accounts/{account}/analytics_engine/sql",
+                      data=sql.encode(), headers={"Authorization": f"Bearer {token}",
+                                                  "Content-Type": "text/plain", "User-Agent": "anp2-page-views"})
+    with urlopen(request, timeout=12) as stream:
+        result = json.load(stream)
+    if result.get("error") or len(result["data"]) >= 10_000:
+        raise ValueError("Analytics Engine query failed or was truncated")
+    for row in result["data"]:
+        kind = row["blob1"]
+        if kind in ("profile", "uploaded"):
+            totals.setdefault((row["index1"], row["blob2"], row["blob3"]), {})[kind] = int(row["views"])
+    now = datetime.now(timezone.utc)
+    for slug, policy in policies.items():
+        path = root / slug / "subdomain-views.json"
+        if policy["until"] is not None and now.timestamp() >= policy["until"]:
+            path.unlink(missing_ok=True)
+            continue
+        label = registry.get(policy["agent_id"], {}).get("label")
+        if label is None:
+            continue
+        counts = totals.get((label, policy["agent_id"], policy["epoch"]), {})
+        pages.write_atomic(path, pages.render_json({
+            "source": "Workers Analytics Engine",
+            "method": "Estimated successful subdomain HTML GETs over the last 30 days in the current consent epoch.",
+            "as_of": now.isoformat(), "days": 30,
+            "generated_profile": counts.get("profile", 0), "uploaded_documents": counts.get("uploaded", 0),
+        }))
 
 
 def main(argv=None):
@@ -444,6 +486,12 @@ def main(argv=None):
                                durable=True, mode=0o600)
             pages.write_atomic(args.out, pages.render_json(result), durable=True)
             publish(args.pages_root, optin, now=now, state=state, result=result)
+            account, token = os.environ.get("CF_ACCOUNT_ID"), os.environ.get("CF_SITES_VIEWS_READ_TOKEN")
+            if account and token:
+                try:
+                    publish_subdomain_views(args.pages_root, optin, account, token)
+                except (OSError, ValueError, KeyError, TypeError):
+                    print("Could not refresh subdomain document views", file=sys.stderr)
     except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
         parser.exit(1, f"Could not collect or publish page views: {error}\n")
 

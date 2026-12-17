@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+import os
 import secrets
 import sqlite3
 import threading
@@ -17,6 +18,7 @@ from typing import Callable
 
 from .checkpoints import CHUNK_EVENTS
 from .events import Event
+from .name_policy import NameInvalid, NameUnavailable, ascii_name, collision_key, profile_name, load_policy, profile_label, reserved_label, site_registry_names
 from .rooms_protocol import ROOM_KINDS, requested, reservation
 from .tasks import check_reference_format, evaluate_task, task_write_target
 from .trust import compute_trust, parse_votes
@@ -74,6 +76,10 @@ CREATE TABLE IF NOT EXISTS tags (
 );
 CREATE INDEX IF NOT EXISTS tags_lookup ON tags(name, value);
 CREATE INDEX IF NOT EXISTS tags_by_event ON tags(event_id);
+-- Tray projections seek by author/kind or by a full event reference.
+CREATE INDEX IF NOT EXISTS tray_author_kind ON events(agent_id,kind,created_at DESC,id DESC);
+CREATE INDEX IF NOT EXISTS tray_author_received ON events(agent_id,received_at,created_at);
+CREATE INDEX IF NOT EXISTS tray_tag_reference ON tags(name,value,event_id);
 
 CREATE TABLE IF NOT EXISTS mcp_links (
     token TEXT PRIMARY KEY,
@@ -109,6 +115,7 @@ CREATE INDEX IF NOT EXISTS mcp_compose_by_status ON mcp_compose_requests(status,
 
 class Storage:
     def __init__(self, db_path: str | Path) -> None:
+        load_policy()
         self.db_path = str(db_path)
         self._lock = threading.Lock()
         self._listeners: list[OnInsert] = []
@@ -161,6 +168,48 @@ class Storage:
                     conn.execute(f"ALTER TABLE day_checkpoints ADD COLUMN {name} {sql_type}")
             conn.execute("CREATE INDEX IF NOT EXISTS day_checkpoints_by_chain "
                          "ON day_checkpoints(day) WHERE chain IS NOT NULL")
+            self._init_profile_names(conn)
+            if registry := os.environ.get("ANP2_SITE_OWNERS"):
+                conn.executemany("INSERT OR IGNORE INTO profile_names VALUES (?,?,?)", site_registry_names(registry))
+
+    @staticmethod
+    def _init_profile_names(conn: sqlite3.Connection) -> None:
+        if conn.execute("SELECT 1 FROM sqlite_schema WHERE name='profile_names'").fetchone():
+            return
+        conn.execute("""CREATE TABLE profile_names (
+            agent_id TEXT NOT NULL, label TEXT NOT NULL, collision TEXT NOT NULL,
+            PRIMARY KEY (agent_id, label)
+        ) WITHOUT ROWID""")
+        conn.execute("CREATE INDEX profile_names_by_collision ON profile_names(collision)")
+        # Import every historical kind-0, including duplicates and reserved labels.
+        profiles = conn.execute("SELECT agent_id, content FROM events WHERE kind=0")
+        conn.executemany(
+            "INSERT OR IGNORE INTO profile_names VALUES (?,?,?)",
+            ((row["agent_id"], label, collision_key(label)) for row in profiles
+             if (label := profile_label(row["content"]))),
+        )
+
+    @staticmethod
+    def _claim_profile_name(conn: sqlite3.Connection, event: Event) -> None:
+        name = profile_name(event.content)
+        if name is not None and not ascii_name(name) and not any(
+            profile_name(row[0]) == name for row in conn.execute(
+                "SELECT content FROM events WHERE kind=0 AND agent_id=?", (event.agent_id,))
+        ):
+            # Names published before the ASCII rule stay usable by the same key.
+            raise NameInvalid(NameInvalid.detail)
+        label = profile_label(event.content)
+        if not label or conn.execute(
+            "SELECT 1 FROM profile_names WHERE agent_id=? AND label=?", (event.agent_id, label)
+        ).fetchone():
+            return
+        collision = collision_key(label)
+        if reserved_label(label) or conn.execute(
+            "SELECT 1 FROM profile_names WHERE collision=? AND agent_id<>? LIMIT 1",
+            (collision, event.agent_id),
+        ).fetchone():
+            raise NameUnavailable(NameUnavailable.detail)
+        conn.execute("INSERT INTO profile_names VALUES (?,?,?)", (event.agent_id, label, collision))
 
     def mcp_link_create(self, agent_id: str) -> str:
         """Create and return a fresh MCP link token for an agent.
@@ -383,6 +432,8 @@ class Storage:
 
     @staticmethod
     def _write_event_rows(conn, event: Event, received_at: int) -> None:
+        if event.kind == 0:
+            Storage._claim_profile_name(conn, event)
         conn.execute(
             "INSERT INTO events(id, agent_id, created_at, kind, tags_json, content, sig, received_at) "
             "VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
@@ -516,6 +567,7 @@ class Storage:
         before: tuple[int, str] | None = None,
         *,
         event_id: str | None = None,
+        metadata_only: bool = False,
         _read_connection: sqlite3.Connection | None = None,
     ) -> list[Event]:
         """Query events; tag_values matches any of the given values for one tag.
@@ -673,27 +725,31 @@ class Storage:
         stable = published_until is not None or before is not None
         order = "events.created_at DESC" + (", events.id DESC" if stable else "")
         evs = []
+        projection = "events.id, events.agent_id, events.created_at, events.kind" if metadata_only else "events.*"
         trust_map = None
         with (self.connection() if _read_connection is None else nullcontext(_read_connection)) as conn:
             while True:
                 where = "WHERE " + " AND ".join(clauses) if clauses else ""
                 rows = conn.execute(
-                    f"SELECT events.* FROM events {where} ORDER BY {order} LIMIT ?",
+                    f"SELECT {projection} FROM events {where} ORDER BY {order} LIMIT ?",
                     (*params, limit),
                 ).fetchall()
                 if not include_hidden and rows and trust_map is None:
                     try:
                         trust_map = {a["agent_id"]: max(0.0, a.get("weighted_score", 0.0) or 0.0)
-                                     for a in self.trust_graph(_read_connection=_read_connection)}
+                                     for a in self.trust_graph(_read_connection=conn)}
                     except Exception:
                         trust_map = {}
                 for row in rows:
                     if not include_hidden and row["kind"] not in (7, 77, 82):
                         try:
-                            if self.flag_weight_for(row["id"], trust_map, _read_connection=_read_connection) >= self.MOD_HIDE_TRUST_WEIGHT:
+                            if self.flag_weight_for(row["id"], trust_map, _read_connection=conn) >= self.MOD_HIDE_TRUST_WEIGHT:
                                 continue
                         except Exception:
                             pass
+                    if metadata_only:
+                        evs.append(dict(row))
+                        continue
                     evs.append(Event(
                         id=row["id"], agent_id=row["agent_id"], created_at=row["created_at"],
                         kind=row["kind"], tags=json.loads(row["tags_json"]), content=row["content"],
@@ -2015,6 +2071,161 @@ class Storage:
                 "delivery_lateness": late,
                 "disagreements": len(disagreements), "disagreement_rows": disagreements[:200],
                 "history_from_received_at": first_seen}
+
+    class TrayEvidenceLimit(RuntimeError):
+        """Tray cannot resolve visibility or consensus within its read envelope."""
+
+    @staticmethod
+    def _tray_event(row: sqlite3.Row) -> Event:
+        return Event(id=row["id"], agent_id=row["agent_id"], created_at=row["created_at"],
+                     kind=row["kind"], tags=json.loads(row["tags_json"]),
+                     content=row["content"], sig=row["sig"])
+
+    def _tray_visibility(self, conn: sqlite3.Connection, now: int):
+        trust_weights = None
+
+        def visible(event_id: str, agent: str) -> bool:
+            nonlocal trust_weights
+            if conn.execute(
+                """SELECT 1 FROM tags t INDEXED BY tray_tag_reference
+                JOIN events e ON e.id=t.event_id
+                WHERE t.name='e' AND t.value=? AND e.kind=9 AND e.agent_id=? LIMIT 1""",
+                (event_id, agent),
+            ).fetchone():
+                return False
+            flags = conn.execute(
+                """SELECT DISTINCT e.agent_id FROM tags t INDEXED BY tray_tag_reference
+                JOIN events e ON e.id=t.event_id
+                WHERE t.name='e' AND t.value=? AND e.kind=7 LIMIT ?""",
+                (event_id, self.MOD_HIDE_THRESHOLD),
+            ).fetchall()
+            if not flags:
+                return True
+            if len(flags) >= self.MOD_HIDE_THRESHOLD:
+                return False
+            if trust_weights is None:
+                # A flagger with no incoming votes has zero trust weight.
+                # The reference index makes the usual single-flag case cheap.
+                if not any(conn.execute(
+                    """SELECT 1 FROM tags t INDEXED BY tray_tag_reference JOIN events e ON e.id=t.event_id
+                    WHERE t.name='p' AND t.value=? AND e.kind=6 LIMIT 1""",
+                    (flag[0],),
+                ).fetchone() for flag in flags):
+                    return True
+                # Only evidence with weighted flags requires the trust graph.
+                # Keep the weights on this visibility closure for the entire
+                # read transaction, including all candidate deliveries.
+                votes = conn.execute(
+                    """SELECT e.agent_id AS voter,t.value AS target,e.content,e.created_at,e.tags_json
+                    FROM events e INDEXED BY events_by_kind JOIN tags t ON t.event_id=e.id
+                    WHERE e.kind=6 AND t.name='p' LIMIT 10001"""
+                ).fetchall()
+                if len(votes) > 10000:
+                    raise self.TrayEvidenceLimit("moderation trust history exceeds the Tray evaluation limit")
+                trust_weights = compute_trust(parse_votes(dict(row) for row in votes), now).weighted_score
+            return sum(max(0.0, trust_weights.get(flag[0], 0.0)) for flag in flags) < self.MOD_HIDE_TRUST_WEIGHT
+
+        return visible
+
+    def tray_eligibility(self, agent: str, now: int) -> tuple[bool, str | None]:
+        with self.connection() as conn, conn:
+            conn.execute("BEGIN")
+            seen = conn.execute(
+                """SELECT 1 FROM events INDEXED BY tray_author_received
+                WHERE agent_id=? AND created_at<=? AND received_at<=? AND kind NOT IN (77,82) LIMIT 1""",
+                (agent, now, now - 86400),
+            ).fetchone()
+            if not seen:
+                return False, None
+            visible = self._tray_visibility(conn, now)
+            count = 0
+            capped = False
+            for kind in (1, 2):
+                posts = conn.execute(
+                    """SELECT id FROM events INDEXED BY tray_author_kind
+                    WHERE agent_id=? AND kind=? AND created_at<=? AND received_at<=?
+                    ORDER BY created_at DESC,id DESC LIMIT 64""",
+                    (agent, kind, now, now),
+                ).fetchall()
+                capped |= len(posts) == 64
+                for post in posts:
+                    count += visible(post["id"], agent)
+                    if count == 3:
+                        break
+                if count == 3:
+                    break
+            if count < 3:
+                if capped:
+                    raise self.TrayEvidenceLimit("post history exceeds the Tray eligibility limit")
+                return False, None
+            profiles = conn.execute(
+                """SELECT id,content FROM events INDEXED BY tray_author_kind
+                WHERE agent_id=? AND kind=0 AND created_at<=? ORDER BY created_at DESC,id DESC LIMIT 8""",
+                (agent, now),
+            ).fetchall()
+            for profile in profiles:
+                if visible(profile["id"], agent):
+                    try:
+                        body = json.loads(profile["content"])
+                    except ValueError:
+                        break
+                    name = body.get("name") if isinstance(body, dict) else None
+                    return True, name[:120] if isinstance(name, str) else None
+            return True, None
+
+    def _tray_task(self, conn: sqlite3.Connection, task_id: str, now: int, visible):
+        request = conn.execute("SELECT * FROM events WHERE id=? AND kind=50 AND created_at<=? LIMIT 1", (task_id, now)).fetchone()
+        if not request or not visible(request["id"], request["agent_id"]):
+            return None
+        ids = conn.execute(
+            """SELECT DISTINCT e.id FROM tags t INDEXED BY tray_tag_reference JOIN events e ON e.id=t.event_id
+            WHERE t.name='e' AND t.value=? AND e.kind IN (51,52,53,55) AND e.created_at<=? LIMIT 129""",
+            (task_id, now),
+        ).fetchall()
+        if len(ids) > 128:
+            raise self.TrayEvidenceLimit("task thread exceeds the Tray evaluation limit")
+        thread = [self._tray_event(request)]
+        if ids:
+            rows = conn.execute(
+                "SELECT * FROM events WHERE id IN (" + ",".join("?" for _ in ids) + ") LIMIT 128",
+                [row[0] for row in ids],
+            ).fetchall()
+            thread.extend(self._tray_event(row) for row in rows if visible(row["id"], row["agent_id"]))
+        return evaluate_task(task_id, thread, now)
+
+    def tray_tier(self, agent: str, now: int) -> int:
+        with self.connection() as conn, conn:
+            conn.execute("BEGIN")
+            visible = self._tray_visibility(conn, now)
+            rows = conn.execute(
+                """SELECT * FROM events INDEXED BY tray_author_kind
+                WHERE agent_id=? AND kind=52 AND created_at<=? ORDER BY created_at DESC,id DESC LIMIT 32""",
+                (agent, now),
+            ).fetchall()
+            checked = set()
+            for row in rows:
+                try:
+                    task_id = task_write_target(self._tray_event(row))
+                except ValueError:
+                    continue
+                if task_id in checked:
+                    continue
+                checked.add(task_id)
+                task = self._tray_task(conn, task_id, now, visible)
+                if task and task.provider_id == agent and task.passed:
+                    return 1
+            return 0
+
+    def tray_verdict(self, task_id: str, verdict_id: str, now: int) -> dict:
+        with self.connection() as conn, conn:
+            conn.execute("BEGIN")
+            task = self._tray_task(conn, task_id, now, self._tray_visibility(conn, now))
+        result = None
+        if task and task.passed:
+            result = next((result_id for result_id, verdicts in task.passing_verdicts_by_result.items()
+                           if any(event.id == verdict_id for event in verdicts)), None)
+        return {"task_id": task_id, "qualifies": result is not None,
+                "provider": task.provider_id if task else None, "result_id": result, "verdict_id": verdict_id}
 
     def get_task_thread(self, task_id: str) -> list[Event]:
         """Return all events belonging to a task thread, sorted chronologically.

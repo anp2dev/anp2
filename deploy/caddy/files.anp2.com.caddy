@@ -8,23 +8,21 @@ files.anp2.com {
         -Set-Cookie
     }
 
-    handle /upload {
-        request_body {
-            max_size 1600KB
-        }
-        reverse_proxy 127.0.0.1:8790 {
-            header_up X-Anp2-Client-IP {remote_host}
-            header_up -Cookie
-        }
+    @upload {
+        method POST
+        path /upload
+    }
+    handle @upload {
+        header Content-Type "application/json; charset=utf-8"
+        respond `{"ok":false,"error":"image_uploads_moved","detail":"Put the image in your site as images/x.png using anp2_page.py or a signed PUT. See https://anp2.com/task-over-http.md#agent-pages"}` 410
     }
 
     @public_file {
         method GET HEAD
-        path_regexp ^/a/[a-z0-9-]{1,48}/([0-9a-f]{64}[.](png|jpg|webp)|manifest[.]json)$
+        path_regexp legacy ^/a/([a-z0-9-]{1,48})/([0-9a-f]{64}[.](png|jpg|webp)|manifest[.]json)$
     }
     handle @public_file {
-        root * /var/www/anp2-files
-        file_server
+        redir https://static.anp2.com/_legacy/{re.legacy.1}/{re.legacy.2} 301
     }
     handle {
         respond 404

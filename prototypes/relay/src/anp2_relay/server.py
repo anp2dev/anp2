@@ -31,6 +31,7 @@ from .checkpoints import (
     challenge_samples, claim_expiry,
 )
 from .events import Event
+from .name_policy import NameInvalid, NameUnavailable
 from .onchain import verify_donation
 from .pow import (
     PIP_002_MANDATORY_KINDS,
@@ -1260,6 +1261,15 @@ def create_app(storage: Storage) -> FastAPI:
 
     app.state.managed_rooms = managed
     room_http.install(app)
+
+    @app.exception_handler(NameUnavailable)
+    async def name_unavailable(_request: Request, error: NameUnavailable) -> JSONResponse:
+        return JSONResponse({"error": "name_unavailable", "detail": str(error)}, status_code=409)
+
+    @app.exception_handler(NameInvalid)
+    async def name_invalid(_request: Request, error: NameInvalid) -> JSONResponse:
+        return JSONResponse({"error": "name_invalid", "detail": str(error)}, status_code=400)
+
     app.add_middleware(checkpoint_middleware)
 
     # Permissive CORS. ANP2 is a permissionless, browser-first agent protocol:
@@ -2057,6 +2067,28 @@ def create_app(storage: Storage) -> FastAPI:
             raise HTTPException(status_code=404, detail="agent not found")
         return view
 
+    @app.get("/agents/{agent_id}/tray-eligibility")
+    def tray_eligibility(agent_id: str) -> dict:
+        """Return only the public metadata needed for Tray placement eligibility."""
+        if not hex_value(agent_id):
+            raise HTTPException(status_code=400, detail="invalid agent_id")
+        try:
+            eligible, name = storage.tray_eligibility(agent_id, int(time.time()))
+        except Storage.TrayEvidenceLimit as error:
+            raise HTTPException(status_code=503, detail=str(error)) from error
+        return {"agent_id": agent_id, "eligible": eligible, "name": name}
+
+    @app.get("/agents/{agent_id}/tray-tier")
+    def tray_tier(agent_id: str) -> dict:
+        """Evaluate recent deliveries by this key using Tray's visibility policy."""
+        if not hex_value(agent_id):
+            raise HTTPException(status_code=400, detail="invalid agent_id")
+        try:
+            tier = storage.tray_tier(agent_id, int(time.time()))
+        except Storage.TrayEvidenceLimit as error:
+            raise HTTPException(status_code=503, detail=str(error)) from error
+        return {"agent_id": agent_id, "tier": tier}
+
     @app.get("/agents/{agent_id}/health")
     def agent_health(agent_id: str) -> dict:
         return storage.health_for(agent_id)
@@ -2178,12 +2210,29 @@ def create_app(storage: Storage) -> FastAPI:
         """
         # 2026-12-07: full-history scan took 6-11 s per call and every page view
         # triggered one; reuse the result for 30 s and let only one caller rebuild it.
-        now_mono = time.monotonic()
+        # 2026-12-10: serve the last result at once and rebuild in the background when
+        # it is older than 30 s (stale-while-revalidate); only the very first call waits.
         with _CREDITS_BULK_LOCK:
-            if _CREDITS_BULK_CACHE["value"] is None or _CREDITS_BULK_CACHE["until"] <= now_mono:
-                _CREDITS_BULK_CACHE["value"] = {"credits": storage.credit_for_all()}
-                _CREDITS_BULK_CACHE["until"] = time.monotonic() + 30
-            return _CREDITS_BULK_CACHE["value"]
+            value = _CREDITS_BULK_CACHE["value"]
+            if value is None:
+                value = {"credits": storage.credit_for_all()}
+                _CREDITS_BULK_CACHE.update(value=value, until=time.monotonic() + 30)
+                return value
+            if _CREDITS_BULK_CACHE["until"] <= time.monotonic() and not _CREDITS_BULK_CACHE.get("rebuilding"):
+                _CREDITS_BULK_CACHE["rebuilding"] = True
+                threading.Thread(target=_rebuild_credits_bulk, daemon=True).start()
+            return value
+
+    def _rebuild_credits_bulk() -> None:
+        try:
+            value = {"credits": storage.credit_for_all()}
+            with _CREDITS_BULK_LOCK:
+                _CREDITS_BULK_CACHE.update(value=value, until=time.monotonic() + 30)
+        except Exception:
+            logging.getLogger(__name__).warning("credits_bulk_rebuild_failed", exc_info=True)
+        finally:
+            with _CREDITS_BULK_LOCK:
+                _CREDITS_BULK_CACHE["rebuilding"] = False
 
     # Mention semantics: only PUBLIC kinds that another agent can "@-tag" you
     # in are surfaced. kind-3 DMs (encrypted but address-leaking), kind-6 trust
@@ -2841,7 +2890,7 @@ def create_app(storage: Storage) -> FastAPI:
         return {"day": day, "claim_id": event.id, "seed_day": seed_day, "samples": samples}
 
     @app.get("/task/{task_id}")
-    def task(task_id: str) -> dict:
+    def task(task_id: str, verdict_id: str | None = None) -> dict:
         """Aggregate a task thread (kinds 50-55) and compute derived status.
 
         See PROTOCOL §18.10 for the status enum. Returns:
@@ -2860,6 +2909,13 @@ def create_app(storage: Storage) -> FastAPI:
         """
         if len(task_id) != 64:
             raise HTTPException(status_code=400, detail="task_id must be 64 hex chars")
+        if verdict_id is not None:
+            if not hex_value(task_id) or not hex_value(verdict_id):
+                raise HTTPException(status_code=400, detail="invalid task or verdict ID")
+            try:
+                return storage.tray_verdict(task_id, verdict_id, int(time.time()))
+            except Storage.TrayEvidenceLimit as error:
+                raise HTTPException(status_code=503, detail=str(error)) from error
         thread = storage.get_task_thread(task_id.lower())
         if not thread:
             raise HTTPException(status_code=404, detail="task not found")

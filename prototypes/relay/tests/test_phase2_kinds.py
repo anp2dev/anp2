@@ -316,7 +316,7 @@ def test_history_endpoint_returns_all_revisions(tmp_path):
     import time as _t
     # publish two profiles with distinct timestamps. Iter 27: kind-0
     # mandatory PoW — mint a nonce so the event passes validation.
-    for i, name in enumerate(["v1", "v2"]):
+    for i, name in enumerate(["Amberlight", "Mooncrest"]):
         ts = int(_t.time()) - 10 + i
         tags: list = []
         content = json.dumps({"name": name})
@@ -334,8 +334,8 @@ def test_history_endpoint_returns_all_revisions(tmp_path):
     d = r.json()
     assert d["count"] == 2
     # oldest first per spec example
-    assert json.loads(d["history"][0]["content"])["name"] == "v1"
-    assert json.loads(d["history"][1]["content"])["name"] == "v2"
+    assert json.loads(d["history"][0]["content"])["name"] == "Amberlight"
+    assert json.loads(d["history"][1]["content"])["name"] == "Mooncrest"
 
 
 def test_onboarding_view(tmp_path):
@@ -358,7 +358,7 @@ def test_discoverability_invite_only_hidden(tmp_path):
     priv_b, pub_b = generate_keypair()
     # B publishes invite_only profile
     inv = _payload(priv_b, pub_b, kind=0,
-                   content=json.dumps({"name": "B", "discoverability": "invite_only"}))
+                   content=json.dumps({"name": "Borealis", "discoverability": "invite_only"}))
     c.post("/events", json=inv).raise_for_status()
     # A publishes some content
     p1 = _payload(priv_a, pub_a, kind=1, content="hello", tags=[["t", "tag"]])

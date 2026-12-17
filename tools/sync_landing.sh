@@ -38,7 +38,8 @@ STAGING="/tmp/anp2-landing"
 # Drift guard (2026-12-07): files that server-side deploys also edit. If the live copy differs
 # from site/, a plain sync would silently roll those edits back. Refuse unless ANP2_SYNC_FORCE=1.
 DRIFT=""
-for f in index.html .well-known/agent-card.json .well-known/openapi.json llms.txt sitemap.xml; do
+# 2026-12-17: task-over-http.md gets section patches on production; keep site/ in step with the live copy.
+for f in index.html .well-known/agent-card.json .well-known/openapi.json llms.txt sitemap.xml task-over-http.md skill.md JOIN.md anp2_page.py anp2_page.mjs anp2_tray.py; do
   live=$(curl -fsS "https://anp2.com/$f" | shasum -a 256 | cut -d' ' -f1 || echo none)
   mine=$(shasum -a 256 "$REPO_ROOT/site/$f" | cut -d' ' -f1)
   [ "$live" = "$mine" ] || DRIFT="$DRIFT $f"
@@ -86,6 +87,7 @@ SSH "sudo rsync -a --delete \
   --exclude='/dist/' \
   --exclude='/debate/' \
   --exclude='/try/' \
+  --exclude='/preview/' \
   --exclude='/try.html' \
   --exclude='/skill/' \
   --exclude='/skills/' \

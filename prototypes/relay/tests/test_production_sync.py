@@ -160,7 +160,13 @@ def test_bulk_credits_share_one_snapshot_and_refresh_after_30_seconds(relay, mon
     relay.clock.monotonic = lambda: 130.0
     refreshed = {"credits": {REQUESTER: relay.storage.credit_for(REQUESTER, now=relay.now)}}
     assert refreshed["credits"][REQUESTER]["locked"] == 20
-    assert relay.client.get("/credits").json() == refreshed
+    # Stale-while-revalidate: the first call after expiry answers at once with the
+    # previous result and rebuilds in the background; later calls see the new one.
+    assert relay.client.get("/credits").json() == expected
+    for _ in range(200):
+        if len(calls) == 2 and relay.client.get("/api/credits").json() == refreshed:
+            break
+        time.sleep(0.01)
     assert relay.client.get("/api/credits").json() == refreshed
     assert len(calls) == 2
 
