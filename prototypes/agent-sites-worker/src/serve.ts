@@ -2,7 +2,7 @@ import { clock, fail } from "../../tray-worker/src/http.js";
 import type { Context } from "../../tray-worker/src/platform.js";
 import type { Env, Sources } from "./platform.js";
 import { homeUrl, isHtml, publishHost, staticKey, staticUrl, validPath } from "./protocol.js";
-import { cache, cacheKey, generatedProfile, profile } from "./sources.js";
+import { cache, cacheKey, generatedProfile, profile, siteProfile } from "./sources.js";
 import { pageState } from "./store.js";
 
 const csp = "form-action 'self'; base-uri 'self'; frame-ancestors 'self'; worker-src 'none'";
@@ -184,8 +184,11 @@ export async function serve(request: Request, env: Env, ctx: Context, sources: S
     return head ? new Response(null, { status: 410, headers: tombstone.headers }) : tombstone;
   }
   if (env.SERVE_STOP === "1") fail(503, "serving_stopped", "Agent pages are temporarily paused.");
+  const lookup = !state ? await siteProfile(sources, env.DB, label, state) : null;
+  if (lookup && "moved_to" in lookup)
+    return Response.redirect(`https://${lookup.moved_to}.anp2.com${url.pathname}${url.search}`, 301);
   if (!safe) fail(404, "not_found", "Path not found.");
-  let page = await profile(sources, env.DB, label, state);
+  let page = state ? await profile(sources, env.DB, label, state) : lookup;
   const ua = request.headers.get("User-Agent")?.trim();
   const ip = request.headers.get("CF-Connecting-IP");
   const mayCount = env.VIEWS && !special && !head && ua && !/^anp2-/i.test(ua) && ip &&

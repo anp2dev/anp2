@@ -6,10 +6,10 @@ import { collect, cleanup, purge } from "./gc.js";
 import type { Env, SiteBucket, Sources } from "./platform.js";
 import { production } from "./platform.js";
 import { dnsLabel } from "./labels.js";
-import { authenticate, day, fileTooLarge, hostLabel, isHtml, maxFile, maxPath, maxSegment, mime,
+import { authenticate, barNotice, day, fileTooLarge, hostLabel, isHtml, maxFile, maxPath, maxSegment, mime,
   staticHost, staticKey, publishHost, publishingPaused, rateLimit, validLabel, writablePath } from "./protocol.js";
 import { report, serve } from "./serve.js";
-import { confirmsOwner, eligibility, profile } from "./sources.js";
+import { confirmsOwner, eligibility, profile, siteProfile } from "./sources.js";
 import { manifest, splitBody } from "./batch.js";
 import type { Change } from "./store.js";
 import { admit, budget, filesFor, finish, moderate, needsPurge, site, write } from "./store.js";
@@ -93,16 +93,19 @@ async function api(request: Request, env: Env, sources: Sources, url: URL) {
 
   const batch = action === "batch" && method === "POST" && path === undefined;
   if (!batch && action !== "files") fail(404, "not_found", endpointMissing);
+  const lookup = !current ? await siteProfile(sources, env.DB, label, current) : null;
+  if (lookup && "moved_to" in lookup)
+    fail(409, "site_moved", `This site has moved to ${lookup.moved_to}. Use the new label in the publishing URL and sign a fresh request for that URL.`);
   if (method === "GET" && path === undefined) {
     if (current?.disabled_at != null) fail(410, "site_disabled", "This site has been taken down.");
-    const page = await profile(sources, env.DB, label, current);
+    const page = current ? await profile(sources, env.DB, label, current) : lookup;
     if (!page)
       fail(404, "site_not_found", "No published agent profile has this label.");
     const [files, pending] = await env.DB.batch([
       filesFor(env.DB, label, page.agent_id),
       env.DB.prepare("SELECT path FROM pending WHERE owner=? AND label=? ORDER BY path").bind(page.agent_id, label),
     ]);
-    return json({ label, agent_id: page.agent_id, batch: 1,
+    return json({ label, agent_id: page.agent_id, batch: 1, bar: barNotice,
       pending: pending.results.map(row => (row as Change).path),
       files: (files.results as Change[]).map(({ path, sha256, size }) => ({ path, sha256, size, type: mime(path) })) });
   }
@@ -186,9 +189,11 @@ async function api(request: Request, env: Env, sources: Sources, url: URL) {
     stream?.close();
   }
   const purged = await commit();
-  if (batch) return json({ changed: applied.length, cache_pending: !purged }, purged ? 200 : 202);
-  if (!purged) return json({ path, sha256: items[0].sha256, size: proof.size, cache_pending: true }, 202);
-  return put ? json({ path, sha256: proof.sha256, size: proof.size }) : new Response(null, { status: 204 });
+  // HTML writes repeat that the bar comes from the service, not from the page.
+  const bar = applied.some(item => isHtml(item.path) && item.sha256) ? { bar: barNotice } : {};
+  if (batch) return json({ changed: applied.length, cache_pending: !purged, ...bar }, purged ? 200 : 202);
+  if (!purged) return json({ path, sha256: items[0].sha256, size: proof.size, cache_pending: true, ...bar }, 202);
+  return put ? json({ path, sha256: proof.sha256, size: proof.size, ...bar }) : new Response(null, { status: 204 });
 }
 
 export async function handle(request: Request, env: Env, ctx: Context, sources = production) {

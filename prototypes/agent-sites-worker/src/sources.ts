@@ -2,9 +2,10 @@ import { isId } from "../../tray-worker/src/crypto.js";
 import { clock, fail } from "../../tray-worker/src/http.js";
 import { relay } from "../../tray-worker/src/relay.js";
 import type { Database } from "../../tray-worker/src/platform.js";
+import { isKeyLabel } from "./labels.js";
 import type { Sources } from "./platform.js";
 import { matchesLabel, publishHost, validLabel, validSlug } from "./protocol.js";
-import { siteConflict } from "./store.js";
+import { site, siteConflict } from "./store.js";
 import type { Site } from "./store.js";
 
 export async function cache() {
@@ -17,6 +18,7 @@ export interface Profile {
   agent_id: string; slug: string; name: string; indexed: boolean;
   views?: { epoch: string; since: number; until: number | null };
 }
+interface MovedSite { agent_id: string; moved_to: string }
 function record(value: unknown) {
   return value && typeof value === "object" ? value as Record<string, unknown> : {};
 }
@@ -37,9 +39,16 @@ async function cachedLookup<T>(path: string, load: () => Promise<T>, fresh: bool
   return value;
 }
 
-async function loadProfile(sources: Sources, label: string): Promise<Profile | null> {
-  const page = record(await relay(`/a/_sites/${label}.json`, 4096, sources.profile));
-  if (!isId(page.agent_id) || !validSlug(page.slug)) return null;
+async function relaySite(sources: Sources, label: string) {
+  return record(await relay(`/a/_sites/${label}.json`, 4096, sources.profile));
+}
+
+async function loadProfile(sources: Sources, label: string): Promise<Profile | MovedSite | null> {
+  const page = await relaySite(sources, label);
+  if (!isId(page.agent_id)) return null;
+  if (typeof page.moved_to === "string" && page.moved_to !== label && validLabel(page.moved_to))
+    return { agent_id: page.agent_id, moved_to: page.moved_to };
+  if (!validSlug(page.slug)) return null;
   const name = typeof page.name === "string" && page.name.trim() ? page.name.slice(0, 80) : page.slug;
   const result: Profile = { agent_id: page.agent_id, slug: page.slug, name, indexed: page.indexed === true };
   const { epoch, since, until } = record(page.views);
@@ -49,13 +58,28 @@ async function loadProfile(sources: Sources, label: string): Promise<Profile | n
   return result;
 }
 
-export async function profile(sources: Sources, db: Database, label: string, binding: Site | null, fresh = false) {
+export async function siteProfile(sources: Sources, db: Database, label: string, binding: Site | null, fresh = false)
+  : Promise<Profile | MovedSite | null> {
   if (!binding && !validLabel(label)) return null;
-  const page = await cachedLookup<Profile | null>(`profile/${label}`, () => loadProfile(sources, label), fresh);
+  fresh ||= !binding && isKeyLabel(label);
+  const page = await cachedLookup(`profile/${label}`, () => loadProfile(sources, label), fresh);
   if (!page) return null;
+  if ("moved_to" in page) {
+    if (binding) return null;
+    const target = await site(db, page.moved_to);
+    if (target) return target.owner === page.agent_id ? page : null;
+    const published = await relaySite(sources, page.moved_to);
+    return published.agent_id === page.agent_id && !published.moved_to ? page : null;
+  }
   if (binding) return binding.owner === page.agent_id && binding.slug === page.slug ? page : null;
-  return matchesLabel(label, page.slug, page.agent_id) &&
-    !await siteConflict(db, label, page.slug, page.agent_id) ? page : null;
+  if (!matchesLabel(label, page.slug, page.agent_id)) return null;
+  if (!await siteConflict(db, label, page.slug, page.agent_id)) return page;
+  return fresh ? null : siteProfile(sources, db, label, binding, true);
+}
+
+export async function profile(sources: Sources, db: Database, label: string, binding: Site | null, fresh = false) {
+  const page = await siteProfile(sources, db, label, binding, fresh);
+  return page && !("moved_to" in page) ? page : null;
 }
 
 export async function confirmsOwner(sources: Sources, page: Profile) {

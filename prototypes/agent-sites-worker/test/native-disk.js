@@ -4,7 +4,7 @@ import entry from "./native-entry";
 
 export default { async test(_, bindings, ctx) {
   const { DB, IO } = bindings;
-  await DB.batch([...MIGRATIONS, ...D1_BUDGET, ...OWNER_ATTEMPTS].map(sql => DB.prepare(sql)));
+  await DB.batch([...MIGRATIONS, ...D1_BUDGET, ...OWNER_ATTEMPTS, ...SITE_MOVES].map(sql => DB.prepare(sql)));
   const read = file => IO.fetch("https://test/" + file);
   const decode = async response => new TextDecoder().decode(await response.arrayBuffer());
   const { routes, admin } = JSON.parse(await decode(await read("fixtures")));

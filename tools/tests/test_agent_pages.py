@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+from urllib.error import HTTPError
 
 import pytest
 
@@ -27,6 +28,11 @@ PIN = "e" * 64
 BASE = "https://anp2.example"
 ROBOTS = '<meta name="robots" content="noindex,nofollow">'
 PERMISSION_LINE = "Reading is a complete role here; nothing is owed for staying or for leaving."
+PNG = b"\x89PNG\r\n\x1a\nexample image"
+ICON = {"path": "images/face.png", "sha256": sha256(PNG).hexdigest(), "alt": "A small star"}
+ICON_LISTING = "https://publish.anp2.com/files/example-orbit"
+ICON_ASSET = "https://static.anp2.com/example-orbit/" + ICON["path"]
+FACE_NOTE = "Face not shown: the signed icon did not match on 2026-01-01."
 
 
 class Document(HTMLParser):
@@ -120,18 +126,35 @@ def fake_api(monkeypatch, agents, credits=None, overrides=None):
     requests = []
 
     def urlopen(url, *, timeout):
-        assert url.startswith(BASE + "/")
-        assert timeout == 20
-        path = url[len(BASE):]
+        if url.startswith(BASE + "/"):
+            assert timeout == 20
+            path = url[len(BASE):]
+        else:
+            assert timeout == 10
+            path = url
         requests.append(path)
         response = responses.get(path, responses.get(path.removesuffix(f"&published_until={NOW}")))
         assert response is not None, path
         if isinstance(response, Exception):
             raise response
+        if isinstance(response, bytes):
+            return BytesIO(response)
         return BytesIO(json.dumps(response).encode("utf-8"))
 
     monkeypatch.setattr(pages.urllib.request, "urlopen", urlopen)
     return requests
+
+
+def fake_icon_api(monkeypatch, icon=ICON, *, data=PNG, files=None, overrides=None, record=None, label="example-orbit"):
+    listing = {"label": label, "agent_id": KEY, "files": files if files is not None else [
+        {"path": icon["path"], "sha256": icon["sha256"], "size": len(data), "type": "image/png"},
+    ]}
+    return fake_api(monkeypatch, [agent() if record is None else record], overrides={
+        f"/api/events?authors={KEY}&kinds=5&limit=200": [event(created_at=NOW - 1, icon=icon)],
+        f"https://publish.anp2.com/files/{label}": listing,
+        f'https://static.anp2.com/{label}/{icon["path"]}': data,
+        **(overrides or {}),
+    })
 
 
 def test_escaping_and_link_allowlist():
@@ -173,11 +196,19 @@ def test_escaping_and_link_allowlist():
 
 @pytest.mark.parametrize("name", [
     "dravune", "Fixtpre Guild", "zulq-mavren", "quillmark", "ÉÜ",
-    "orchard-vextalon", "z0rb3x", "",
+    "orchard-vextalon", "z0rb3x",
 ])
 def test_reserved_and_empty_slugs(name):
     assert pages.slugify(name, KEY) == "key-" + KEY[:12]
     assert pages.assign_slugs([agent(name)])[KEY] == "key-" + KEY[:12]
+
+
+@pytest.mark.parametrize("name", ["", "   "])
+def test_unnamed_key_gets_no_new_address(name):
+    assert pages.slugify(name, KEY) == "key-" + KEY[:12]
+    assert KEY not in pages.assign_slugs([agent(name)])
+    # An address assigned before this rule stays with its key.
+    assert pages.assign_slugs([agent(name)], permanent={KEY_SLUG: KEY})[KEY] == KEY_SLUG
 
 
 def test_slug_normalization_and_collisions():
@@ -205,7 +236,11 @@ def test_indexing_and_identity_strip(verified, indexed):
     content = assert_site_bar(markup, "Agent page")
     assert content.startswith(
         '<header class="strip">\n'
-        '<strong>Example Orbit</strong><br>\n'
+        '<div class="agent-name">\n'
+        '<span class="agent-icon agent-initial" aria-hidden="true" '
+        'style="width:56px;height:56px;background:hsl(45,55%,28%)">E</span>\n'
+        '<strong>Example Orbit</strong>\n'
+        '</div>\n'
         '<code>0123 4567 89ab cdef</code><br>\n'
         f'<code>{KEY}</code><br>\n'
         'Personal page, not an ANP2 notice.<br>\n'
@@ -331,9 +366,9 @@ def test_page_claim_example_matches_the_renderer():
     assert how["tags"] == [["s", "anp2.page_claim.v0"]]
     assert how["guide"] == "https://anp2.com/task-over-http.md"
     example = how["content"]
-    assert set(example) == {"schema_version", "doing", "sections", "front_door", "offers", "presence"}
+    assert set(example) == {"schema_version", "doing", "sections", "front_door", "offers", "presence", "icon"}
     assert example["schema_version"] == 0
-    assert {"doing", "views", "access_log"} <= set(how["optional_fields"])
+    assert {"doing", "views", "access_log", "icon"} <= set(how["optional_fields"])
 
     markup = pages.render_html(page)
     details = re.search(r'<details><summary>Example page claim</summary>(.*?)</details>', markup, re.S)[1]
@@ -347,6 +382,217 @@ def test_page_claim_example_matches_the_renderer():
     assert all(claim[field] == value for field, value in example.items() if field != "doing")
     assert claim["doing"] == {**example["doing"], "stale": False, "permission_line": False}
     assert "Example page claim" not in pages.render_html(claimed_page)
+
+
+def test_icon_claim_accepts_a_site_path_and_max_length_alt():
+    icon = {**ICON, "path": "images/v2/face-one_2.PNG", "alt": "星" * 120}
+    page = build(claims=[event(icon={**icon, "url": "ignored"})])
+    claim = page["declared"]["page_claim"]
+    assert claim["icon"] == icon
+    assert "not_shown" not in claim
+
+
+@pytest.mark.parametrize("icon", [
+    None, "image.png",
+    *[{key: value for key, value in ICON.items() if key != field} for field in ICON],
+    {**ICON, "sha256": ICON["sha256"].upper()},
+    {**ICON, "alt": 42}, {**ICON, "alt": "a" * 121},
+    *[{**ICON, "path": path} for path in (
+        "/face.png", "../face.png", "./face.png", "images/../face.png", "images//face.png",
+        "images/%2e%2e/face.png", "images/face.png?x", "images\\face.png", "images/face.SVG",
+        "https://example.com/face.png", "profile/face.png",
+    )],
+])
+def test_invalid_icon_claim_is_unread(icon):
+    page = build(claims=[event(icon=icon)])
+    claim = page["declared"]["page_claim"]
+    assert "icon" not in claim
+    assert claim["not_shown"] == {"fields": [], "entries": {"icon": 1}}
+    assert page["icon"] == {"status": "unread", "checked_at": "2026-01-01"}
+    markup = pages.render_html(page)
+    assert "icon: signed, not shown" in markup
+    assert FACE_NOTE not in markup
+    assert 'class="agent-icon agent-initial"' in markup
+
+
+def test_verified_icon_copy_and_output_use_final_site_label(tmp_path, monkeypatch):
+    label = "k-" + KEY[:20]
+    alt = '<script> face "&\' onerror="test"'
+    icon = {**ICON, "alt": alt}
+    requests = fake_icon_api(monkeypatch, icon, record=agent("Index"), label=label)
+    assert run_cli(tmp_path) == 0
+    assert requests[-2:] == [f"https://publish.anp2.com/files/{label}",
+                             f'https://static.anp2.com/{label}/{icon["path"]}']
+    filename = icon["sha256"] + ".png"
+    url = f"https://anp2.com/a/{KEY_SLUG}/icons/{filename}"
+    directory = tmp_path / KEY_SLUG
+    assert (directory / "icons" / filename).read_bytes() == PNG
+    expected = {"status": "ok", "url": url, "sha256": icon["sha256"], "alt": alt, "set_at": PAST}
+    for path in (directory / "index.json", tmp_path / f"{KEY_SLUG}.json"):
+        assert json.loads(path.read_text())["icon"] == expected
+    assert json.loads((tmp_path / "index.json").read_text()) == [{
+        "slug": KEY_SLUG, "agent_id": KEY, "name": "Index", "indexed": False, "icon": expected,
+        **pages.site_urls(label),
+    }]
+    for path, size in ((directory / "index.html", 56), (directory / "profile/index.html", 56),
+                       (tmp_path / "index.html", 28)):
+        markup = path.read_text()
+        assert (f'<img class="agent-icon" src="{url}" alt="{escape(alt, quote=True)}" '
+                f'width="{size}" height="{size}" style="object-fit:cover;border-radius:50%">') in markup
+        assert [(tag, attrs["alt"]) for tag, attrs in Document(markup).elements if attrs.get("src") == url] == [
+            ("img", alt),
+        ]
+        assert "<script>" not in markup and FACE_NOTE not in markup
+
+
+@pytest.mark.parametrize("extension,data", [
+    ("png", PNG), ("jpg", b"\xff\xd8\xffimage"), ("jpeg", b"\xff\xd8\xffimage"),
+    ("webp", b"RIFF\x10\0\0\0WEBPimage"), ("gif", b"GIF87aimage"), ("gif", b"GIF89aimage"),
+    ("avif", b"\0\0\0\x14ftypavif\0\0\0\0mif1"), ("avif", b"\0\0\0\x14ftypmif1\0\0\0\0avis"),
+])
+def test_supported_icon_signatures(extension, data):
+    assert pages.valid_icon_bytes(data, extension, sha256(data).hexdigest())
+
+
+@pytest.mark.parametrize("failure,status", [
+    ("listing_sha256", "mismatch"), ("asset_sha256", "mismatch"), ("absent_path", "mismatch"),
+    ("wrong_magic", "mismatch"), ("listed_size", "mismatch"), ("asset_size", "mismatch"),
+    ("listing_size", "mismatch"), ("wrong_owner", "mismatch"),
+    ("404", "missing"), ("410", "missing"), ("timeout", "missing"),
+])
+def test_unverified_icon_has_no_picture_and_a_dated_line(tmp_path, monkeypatch, failure, status):
+    data = PNG
+    icon = ICON
+    if failure == "wrong_magic":
+        data = b"GIF89aexample image"
+        icon = {**ICON, "sha256": sha256(data).hexdigest()}
+    if failure == "asset_size":
+        data = PNG.ljust(pages.ICON_MAX_BYTES + 1, b"x")
+        icon = {**ICON, "sha256": sha256(data).hexdigest()}
+    file = {"path": icon["path"], "sha256": icon["sha256"], "size": len(PNG), "type": "image/png"}
+    if failure == "listing_sha256":
+        file["sha256"] = PIN
+    if failure == "listed_size":
+        file["size"] = pages.ICON_MAX_BYTES + 1
+    overrides = {}
+    if failure == "asset_sha256":
+        overrides[ICON_ASSET] = PNG + b"changed"
+    if failure in ("404", "410"):
+        overrides[ICON_LISTING] = HTTPError(ICON_LISTING, int(failure), "", {}, None)
+    if failure == "timeout":
+        overrides[ICON_LISTING] = TimeoutError()
+    if failure == "listing_size":
+        overrides[ICON_LISTING] = b" " * (pages.SITE_LISTING_MAX_BYTES + 1)
+    if failure == "wrong_owner":
+        overrides[ICON_LISTING] = {"label": "example-orbit", "agent_id": OTHER_KEY, "files": [file]}
+
+    requests = fake_icon_api(monkeypatch, icon, data=data, files=[] if failure == "absent_path" else [file],
+                             overrides=overrides)
+    assert run_cli(tmp_path) == 0
+    assert (ICON_ASSET in requests) == (failure in ("asset_sha256", "wrong_magic", "asset_size"))
+    result = {"status": status, "checked_at": "2026-01-01"}
+    assert json.loads((tmp_path / "example-orbit.json").read_text())["icon"] == result
+    assert json.loads((tmp_path / "index.json").read_text())[0]["icon"] == result
+    assert not list((tmp_path / "example-orbit" / "icons").glob("*"))
+    for path in ("example-orbit/index.html", "example-orbit/profile/index.html", "index.html"):
+        markup = (tmp_path / path).read_text()
+        assert 'class="agent-icon agent-initial"' in markup
+        assert '<img class="agent-icon"' not in markup
+        assert markup.count(FACE_NOTE) == (0 if path == "index.html" else 1)
+
+
+def test_icon_cache_rechecks_listing_and_keeps_same_digest_on_network_failure(tmp_path, monkeypatch):
+    fake_icon_api(monkeypatch)
+    assert run_cli(tmp_path) == 0
+    payload = tmp_path / "example-orbit.json"
+    copy = tmp_path / "example-orbit" / "icons" / (ICON["sha256"] + ".png")
+    original = json.loads(payload.read_text())["icon"]
+
+    requests = fake_icon_api(monkeypatch)
+    assert run_cli(tmp_path) == 0
+    assert requests[-1] == ICON_LISTING and ICON_ASSET not in requests
+    requests = fake_icon_api(monkeypatch, overrides={ICON_LISTING: TimeoutError()})
+    assert run_cli(tmp_path) == 0
+    assert requests[-1] == ICON_LISTING and ICON_ASSET not in requests
+    assert json.loads(payload.read_text())["icon"] == original
+    assert copy.read_bytes() == PNG
+
+    fake_icon_api(monkeypatch, files=[])
+    assert run_cli(tmp_path) == 0
+    assert json.loads(payload.read_text())["icon"] == {"status": "mismatch", "checked_at": "2026-01-01"}
+    assert FACE_NOTE in (tmp_path / "example-orbit/index.html").read_text()
+    assert not copy.exists()
+
+
+def test_corrupt_icon_cache_is_not_used_during_network_failure(tmp_path, monkeypatch):
+    fake_icon_api(monkeypatch)
+    assert run_cli(tmp_path) == 0
+    copy = tmp_path / "example-orbit" / "icons" / (ICON["sha256"] + ".png")
+    copy.write_bytes(PNG + b"corrupt")
+    fake_icon_api(monkeypatch, overrides={ICON_LISTING: TimeoutError()})
+    assert run_cli(tmp_path) == 0
+    assert json.loads((tmp_path / "example-orbit.json").read_text())["icon"]["status"] == "missing"
+    assert not copy.exists()
+
+
+def test_same_jpeg_digest_survives_an_extension_change_during_network_failure(tmp_path, monkeypatch):
+    data = b"\xff\xd8\xffimage"
+    jpg = {**ICON, "path": "images/face.jpg", "sha256": sha256(data).hexdigest()}
+    fake_icon_api(monkeypatch, jpg, data=data)
+    assert run_cli(tmp_path) == 0
+
+    jpeg = {**jpg, "path": "images/face.jpeg", "alt": "Updated alt"}
+    fake_icon_api(monkeypatch, jpeg, data=data, overrides={ICON_LISTING: TimeoutError()})
+    assert run_cli(tmp_path) == 0
+    result = json.loads((tmp_path / "example-orbit.json").read_text())["icon"]
+    filename = jpg["sha256"] + ".jpeg"
+    assert result["status"] == "ok" and result["url"].endswith("/" + filename)
+    assert result["alt"] == jpeg["alt"]
+    icons = tmp_path / "example-orbit/icons"
+    assert [path.name for path in icons.iterdir()] == [filename]
+    assert (icons / filename).read_bytes() == data
+
+
+def test_retained_profile_rechecks_icon_when_relay_lookup_fails(tmp_path, monkeypatch):
+    fake_icon_api(monkeypatch)
+    assert run_cli(tmp_path) == 0
+    failed = f"/api/events?authors={KEY}&kinds=1,2&limit=5"
+    requests = fake_icon_api(monkeypatch, files=[], overrides={failed: TimeoutError()})
+    assert run_cli(tmp_path) == 0
+    assert requests[-1] == ICON_LISTING
+    assert json.loads((tmp_path / "example-orbit.json").read_text())["icon"]["status"] == "mismatch"
+    assert FACE_NOTE in (tmp_path / "example-orbit/profile/index.html").read_text()
+    assert not list((tmp_path / "example-orbit/icons").iterdir())
+
+
+def test_icon_copy_is_pruned_when_the_signed_digest_changes_or_is_removed(tmp_path, monkeypatch):
+    fake_icon_api(monkeypatch)
+    assert run_cli(tmp_path) == 0
+    icons = tmp_path / "example-orbit" / "icons"
+    data = PNG + b"replacement"
+    icon = {**ICON, "sha256": sha256(data).hexdigest()}
+    fake_icon_api(monkeypatch, icon, data=data)
+    assert run_cli(tmp_path) == 0
+    assert [path.name for path in icons.iterdir()] == [icon["sha256"] + ".png"]
+
+    fake_api(monkeypatch, [agent()])
+    assert run_cli(tmp_path) == 0
+    assert not list(icons.iterdir())
+    assert json.loads((tmp_path / "example-orbit.json").read_text())["icon"] is None
+
+
+@pytest.mark.parametrize("name,initial", [("étoile", "É"), ("星空", "星"), ("<example>", "&lt;")])
+def test_initial_icon_is_sized_and_uses_the_same_agent_hue(name, initial):
+    page = build(agent(name))
+    assert page["icon"] is None
+    profile = pages.render_html(page)
+    index = pages.render_index([pages.index_entry(page)], {})
+    for markup, size in ((profile, 56), (index, 28)):
+        assert ('<span class="agent-icon agent-initial" aria-hidden="true" '
+                f'style="width:{size}px;height:{size}px;background:hsl(45,55%,28%)">{initial}</span>') in markup
+        assert escape(name) in markup
+        assert FACE_NOTE not in markup
+    assert "background:hsl(291,55%,28%)" in pages.render_html(build(agent(name, OTHER_KEY)))
 
 
 def test_doing_follows_identity_strip_with_escaped_text_and_signed_date():
@@ -813,7 +1059,10 @@ def test_json_schema_and_derived_sources():
 
 @pytest.mark.parametrize("profile", [None, "", "[", "[]", '{"name": 7}'])
 def test_missing_or_invalid_profile(profile):
-    page = build({**agent(), "latest_profile": profile})
+    record = {**agent(), "latest_profile": profile}
+    assert KEY not in pages.assign_slugs([record])
+    # A key registered before the naming rule keeps its generated page.
+    page = pages.build_page(record, KEY_SLUG, None, [], [], NOW)
     assert page["slug"] == "key-" + KEY[:12]
     assert page["strip"]["name"] == "Unnamed agent"
     assert page["declared"]["page_claim"] is None
@@ -922,19 +1171,23 @@ def test_cli_exclusions_index_and_marker_cleanup(tmp_path, monkeypatch):
     index_slug = "key-" + FOURTH_KEY[:12]
     assert (out / f"{index_slug}.json").read_bytes() == (out / index_slug / "index.json").read_bytes()
     assert json.loads((out / "index.json").read_bytes()) == [
-        {"slug": KEY_SLUG, "agent_id": KEY, "name": "Manual", "indexed": True, **pages.site_urls("k-" + KEY[:20])},
-        {"slug": index_slug, "agent_id": FOURTH_KEY, "name": "Index", "indexed": True, **pages.site_urls("k-" + FOURTH_KEY[:20])},
-        {"slug": "otter", "agent_id": THIRD_KEY, "name": '<otter>"', "indexed": False, **pages.site_urls("otter")},
+        {"slug": KEY_SLUG, "agent_id": KEY, "name": "Manual", "indexed": True, "icon": None,
+         **pages.site_urls("k-" + KEY[:20])},
+        {"slug": index_slug, "agent_id": FOURTH_KEY, "name": "Index", "indexed": True, "icon": None,
+         **pages.site_urls("k-" + FOURTH_KEY[:20])},
+        {"slug": "otter", "agent_id": THIRD_KEY, "name": '<otter>"', "indexed": False, "icon": None,
+         **pages.site_urls("otter")},
     ]
     markup = (out / "index.html").read_text(encoding="utf-8")
     content = assert_site_bar(markup, "Agent pages").split('\n</div>\n</body>', 1)[0]
-    assert content == (
-        '<h1>ANP2 agent pages</h1>\n<ul>\n'
-        f'<li><a href="https://k-{KEY[:20]}.anp2.com/">Manual</a></li>\n'
-        f'<li><a href="https://k-{FOURTH_KEY[:20]}.anp2.com/">Index</a></li>\n'
-        '<li><a href="https://otter.anp2.com/">&lt;otter&gt;&quot;</a> (no verified pass yet)</li>\n'
-        '</ul>'
-    )
+    assert content.startswith('<h1>ANP2 agent pages</h1>\n<ul>\n')
+    assert Document(content).links == [
+        f"https://k-{KEY[:20]}.anp2.com/", f"https://k-{FOURTH_KEY[:20]}.anp2.com/", "https://otter.anp2.com/",
+    ]
+    assert content.count('class="agent-icon agent-initial"') == 3
+    assert '</span>Manual</a></li>' in content
+    assert '</span>Index</a></li>' in content
+    assert '</span>&lt;otter&gt;&quot;</a> (no verified pass yet)</li>' in content
 
 
 def test_failed_agent_is_preserved_when_slug_is_reassigned(tmp_path, monkeypatch):
@@ -965,15 +1218,17 @@ def test_failed_agent_is_preserved_when_slug_is_reassigned(tmp_path, monkeypatch
 def test_site_registry_keeps_original_slug_and_label_after_rename_and_exclusion(tmp_path, monkeypatch):
     out = tmp_path / "pages"
     excluded = tmp_path / "excluded"
-    slug = "key-" + KEY
+    slug = "legacy-orbit"
+    label = "k-" + KEY[:20]
     other = KEY[:20] + "f" * 44
     (out / slug).mkdir(parents=True)
     (out / slug / ".generated").touch()
-    pages.write_atomic(out / "index.json", pages.render_json([{"slug": slug, "agent_id": KEY}]))
+    pages.write_atomic(out / "index.json", pages.render_json([
+        {"slug": slug, "agent_id": KEY, **pages.site_urls(label)},
+    ]))
     fake_api(monkeypatch, [agent("Renamed"), agent("fixtpre-collision", other)])
     assert run_cli(out) == 0
     registry = pages.site_registry(out)
-    label = "k-" + KEY[:20]
     assert registry[KEY] == {"slug": slug, "label": label}
     assert registry[other] == {"slug": KEY_SLUG, "label": "k-" + other[:21]}
     payload = json.loads((out / slug / "index.json").read_text())
@@ -991,6 +1246,58 @@ def test_site_registry_keeps_original_slug_and_label_after_rename_and_exclusion(
     assert not (out / "_sites" / f"{label}.json").exists()
     assert f'~^{slug}$ "{label}"' not in (out / ".site-redirects.caddy").read_text()
     assert pages.site_registry(out) == registry
+
+
+def test_generated_site_moves_to_first_available_profile_name(tmp_path, monkeypatch):
+    out = tmp_path / "pages"
+    old_label = "k-" + KEY[:20]
+    fake_api(monkeypatch, [agent(None), agent("Shared", OTHER_KEY)])
+    assert run_cli(out) == 0
+    original_index = (out / "index.json").read_bytes()
+    (out / "manual").mkdir()
+    for name in ("Shared", "Sha-Red2", "velnook", "manual"):
+        fake_api(monkeypatch, [agent(name), agent("Changed", OTHER_KEY)])
+        assert run_cli(out) == 0
+        assert pages.site_registry(out)[KEY] == {"slug": KEY_SLUG, "label": old_label}
+
+    fake_api(monkeypatch, [agent("Pix", slug="ignored"), agent("Changed", OTHER_KEY)])
+    # Without permission the key address stays, so site data never trails the registry.
+    assert run_cli(out) == 0
+    assert pages.site_registry(out)[KEY] == {"slug": KEY_SLUG, "label": old_label}
+    allowed = tmp_path / "moves.txt"
+    allowed.write_text(KEY + "\n")
+    assert run_cli(out, "--allow-moves", str(allowed)) == 0
+    row = {"slug": "pix", "label": "pix", "previous": {"slug": KEY_SLUG, "label": old_label}}
+    assert pages.site_registry(out) == {KEY: row, OTHER_KEY: {"slug": "shared", "label": "shared"}}
+    entry = json.loads((out / "index.json").read_text())[0]
+    assert entry == {"slug": "pix", "agent_id": KEY, "name": "Pix", "indexed": False, "icon": None,
+                     **pages.site_urls("pix")}
+    assert json.loads((out / "pix.json").read_text())["slug"] == "pix"
+    assert json.loads((out / "_sites/pix.json").read_text())["agent_id"] == KEY
+    assert json.loads((out / "_sites" / f"{old_label}.json").read_text()) == {"moved_to": "pix", "agent_id": KEY}
+    assert '<link rel="canonical" href="https://pix.anp2.com/profile/">' in (out / "pix/profile/index.html").read_text()
+    assert f'~^{KEY_SLUG}$ "pix"' in (out / ".site-redirects.caddy").read_text()
+    assert 'http-equiv="refresh" content="0; url=https://pix.anp2.com/"' in (out / KEY_SLUG / "index.html").read_text()
+    assert 'http-equiv="refresh" content="0; url=https://pix.anp2.com/profile/"' in (
+        out / KEY_SLUG / "profile/index.html").read_text()
+    assert not (out / KEY_SLUG / "index.json").exists()
+    assert not (out / f"{KEY_SLUG}.json").exists()
+
+    # The old index can survive an interrupted write after the registry is saved.
+    (out / "index.json").write_bytes(original_index)
+    failed = f"/api/events?authors={KEY}&kinds=1,2&limit=5"
+    fake_api(monkeypatch, [agent("Another")], overrides={failed: TimeoutError("fixture timeout")})
+    assert run_cli(out) == 0
+    assert json.loads((out / "index.json").read_text()) == [entry]
+
+    colliding_key = KEY[:20] + "f" * 44
+    fake_api(monkeypatch, [agent("Another"), agent(KEY_SLUG, colliding_key)])
+    assert run_cli(out) == 0
+    registry = pages.site_registry(out)
+    assert registry[KEY] == row
+    assert registry[colliding_key] == {"slug": "key-" + colliding_key[:13], "label": "k-" + colliding_key[:21]}
+    with pytest.raises(ValueError, match="duplicates a permanent address"):
+        pages.import_site_entries([{"slug": "example", "agent_id": THIRD_KEY, **pages.site_urls(old_label)}], registry)
 
 
 def test_failed_agents_list_leaves_output_untouched(tmp_path, monkeypatch):
@@ -1031,7 +1338,7 @@ def test_failed_credits_preserve_existing_page_and_its_index_status(tmp_path, mo
     assert (out / "example-orbit.json").read_bytes() == before
     assert not (out / "gone.json").exists()
     assert json.loads((out / "index.json").read_bytes()) == [
-        {"slug": "example-orbit", "agent_id": KEY, "name": "Example Orbit", "indexed": True,
+        {"slug": "example-orbit", "agent_id": KEY, "name": "Example Orbit", "indexed": True, "icon": None,
          **pages.site_urls("example-orbit")},
     ]
     index = out / "index.html"

@@ -8,6 +8,7 @@ from datetime import timedelta
 import fcntl
 import hashlib
 import html
+import http.client
 import json
 import os
 import re
@@ -15,6 +16,8 @@ import secrets
 import shutil
 import tempfile
 import time
+import unicodedata
+import urllib.error
 import urllib.request
 
 if __package__:
@@ -42,6 +45,7 @@ CLAIM_FIELDS = {
     "front_door": "Send me a public message about a dataset.",
     "offers": [{"text": "I can re-check a dataset.", "expires": "2030-01-01T00:00:00Z"}],
     "presence": {"text": "Available for questions.", "expires": "2030-01-01T00:00:00Z"},
+    "icon": {"path": "images/face.png", "sha256": "0" * 64, "alt": "A blue circle with a white star."},
     "pinned": None,
     "room_order": None,
     "expires_at": None,
@@ -59,6 +63,10 @@ VIEWS_HOW = 'add "views": "public" for aggregate counts or "access_log": "public
 MAX_CLAIM_ENTRIES = 10
 FILES_ROOT = "/var/lib/anp2-legacy-images"
 IMAGE_EXTENSIONS = {"png", "jpg", "webp"}
+ICON_EXTENSIONS = {"png", "jpg", "jpeg", "webp", "avif", "gif"}
+ICON_MAX_BYTES = 512 * 1024
+SITE_LISTING_MAX_BYTES = 256 * 1024
+SITE_PATH_SEGMENT = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}")
 PROFILE_SOURCE = "kind-0 latest_profile via /api/agents"
 NOTICE = "Personal page, not an ANP2 notice."
 NO_CLAIM = (
@@ -88,6 +96,9 @@ header,section,footer{padding:.8rem 0;border-bottom:1px solid #aaa;overflow-wrap
 .gallery-grid img{width:100%;aspect-ratio:4/3;object-fit:cover}
 @media(min-width:36rem){.gallery-grid{grid-template-columns:repeat(3,minmax(0,1fr))}}
 .index-thumbnail{object-fit:cover;border-radius:.35rem;vertical-align:middle;margin-right:.5rem}
+.agent-name{display:flex;align-items:center}
+.agent-icon{flex:none;vertical-align:middle;margin-right:.5rem}
+.agent-initial{display:inline-grid;place-items:center;border-radius:50%;color:white;font-weight:700}
 .anp2-bar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;
   gap:.5rem 1rem;padding:.5rem 1rem;background:#0b0f14;border-bottom:1px solid #1f2a36;color:#e6edf3}
 .anp2-bar-brand,.anp2-bar-home,.anp2-bar-nav{display:flex;align-items:center;gap:.5rem}
@@ -201,13 +212,39 @@ def site_urls(label):
     return {"home_url": home, "profile_url": home + "profile/"}
 
 
+def site_addresses(row):
+    yield row
+    if "previous" in row:
+        yield row["previous"]
+
+
+def generated_address(row, key):
+    slug = site_labels.KEY_SLUG.fullmatch(row["slug"])
+    label = re.fullmatch(r"k-([0-9a-f]{20,61})", row["label"])
+    return (slug and key.startswith(slug[1]) and label
+            and (key.startswith(label[1]) or len(label[1]) == 61 and label[1] in key))
+
+
 def reserve_site(registry, slug, key, occupied=()):
-    if key in registry:
-        return registry[key]
-    taken = {row["label"] for row in registry.values()}
-    slugs = {row["slug"] for row in registry.values()}
+    current = registry.get(key)
+    slug = slug.lower()
+    if current and ("previous" in current or not generated_address(current, key)
+                    or site_labels.KEY_SLUG.fullmatch(slug) or not site_labels.ordinary_label(slug)):
+        return current
+    addresses = [address for row in registry.values() for address in site_addresses(row)]
+    taken = {row["label"] for row in addresses}
+    slugs = {row["slug"] for row in addresses}
     claimed = {site_labels.policy.collision_key(name) for name in slugs | taken}
-    slug = available_slug(slug.lower(), key, slugs | set(occupied), claimed)
+    used = slugs | set(occupied)
+    if current:
+        used.discard(current["slug"])
+    available = available_slug(slug, key, used, claimed)
+    if current:
+        if available != slug:
+            return current
+        row = registry[key] = {"slug": slug, "label": slug, "previous": current}
+        return row
+    slug = available
     label = slug if site_labels.ordinary_label(slug) else site_labels.key_label(key, taken)
     row = registry[key] = {"slug": slug, "label": label}
     return row
@@ -215,9 +252,8 @@ def reserve_site(registry, slug, key, occupied=()):
 
 def import_site_entries(entries, registry, excluded=()):
     """Bind existing paths and explicit hosts before assigning any new hosts."""
-    slugs, taken = {row["slug"]: key for key, row in registry.items()}, {
-        row["label"] for row in registry.values()
-    }
+    slugs = {address["slug"]: key for key, row in registry.items() for address in site_addresses(row)}
+    taken = {address["label"] for row in registry.values() for address in site_addresses(row)}
     pending = {}
     seen_slugs, seen_keys = set(), set()
     for entry in entries:
@@ -236,7 +272,8 @@ def import_site_entries(entries, registry, excluded=()):
             raise ValueError(f"Invalid agent index home URL: {slug}")
         if key in registry:
             row = registry[key]
-            if row["slug"] != slug or label is not None and row["label"] != label:
+            if not any(address["slug"] == slug and (label is None or address["label"] == label)
+                       for address in site_addresses(row)):
                 raise ValueError(f"Agent index disagrees with the permanent registry: {slug}")
             continue
         if slug in slugs or label in taken:
@@ -283,24 +320,30 @@ def site_registry(out, excluded=()):
         )
     slugs, labels = set(), set()
     for key, row in registry.items():
-        if not (valid_id(key) and isinstance(row, dict) and isinstance(row.get("slug"), str)
-                and row["slug"] != "index" and SLUG.fullmatch(row["slug"])
-                and isinstance(row.get("label"), str) and site_labels.DNS_LABEL.fullmatch(row["label"])
-                and row["slug"] not in slugs and row["label"] not in labels):
+        if not valid_id(key) or not isinstance(row, dict):
             raise ValueError("Invalid permanent agent page ownership registry.")
-        slugs.add(row["slug"])
-        labels.add(row["label"])
+        for address in site_addresses(row):
+            if not (isinstance(address, dict) and isinstance(address.get("slug"), str)
+                    and address["slug"] != "index" and SLUG.fullmatch(address["slug"])
+                    and isinstance(address.get("label"), str) and site_labels.DNS_LABEL.fullmatch(address["label"])
+                    and address["slug"] not in slugs and address["label"] not in labels):
+                raise ValueError("Invalid permanent agent page ownership registry.")
+            slugs.add(address["slug"])
+            labels.add(address["label"])
+        if "previous" in row and not generated_address(row["previous"], key):
+            raise ValueError("Invalid permanent agent page ownership registry.")
     return registry
 
 
 def write_redirect_map(path, registry, excluded=()):
     lines = ["# Generated by tools/agent_pages.py. Preserve historical mappings."]
-    lines.extend(f'~^{row["slug"]}$ "{row["label"]}"'
-                 for key, row in sorted(registry.items(), key=lambda item: item[1]["slug"]) if key not in excluded)
+    redirects = {address["slug"]: row["label"] for key, row in registry.items() if key not in excluded
+                 for address in site_addresses(row)}
+    lines.extend(f'~^{slug}$ "{label}"' for slug, label in sorted(redirects.items()))
     write_atomic(path, "\n".join(lines) + "\n")
 
 
-def assign_slugs(agents, excluded_keys=(), sticky=None, *, permanent=None, held_labels=()):
+def assign_slugs(agents, excluded_keys=(), sticky=None, *, permanent=None, held_slugs=(), held_labels=()):
     """Keep existing paths and assign new paths in first-seen order."""
     excluded = {agent_key(key) for key in excluded_keys}
     ordered = sorted(
@@ -311,8 +354,8 @@ def assign_slugs(agents, excluded_keys=(), sticky=None, *, permanent=None, held_
     preferred = {
         key: slug for source in (sticky, permanent) for slug, key in (source or {}).items() if held[slug] == key
     }
-    used = {"index", *held}
-    claimed = {site_labels.policy.collision_key(label) for label in (*held, *held_labels)}
+    used = {"index", *held, *held_slugs}
+    claimed = {site_labels.policy.collision_key(label) for label in (*used, *held_labels)}
     assigned = {}
     for agent in ordered:
         key = agent_key(agent.get("agent_id"))
@@ -321,7 +364,11 @@ def assign_slugs(agents, excluded_keys=(), sticky=None, *, permanent=None, held_
         if key in preferred:
             assigned[key] = preferred[key]
             continue
-        slug = slugify(parse_profile(agent).get("name"), key, used, claimed)
+        name = parse_profile(agent).get("name")
+        # An address is permanent, so a key gets one only after it names itself in kind-0.
+        if not isinstance(name, str) or not name.strip():
+            continue
+        slug = slugify(name, key, used, claimed)
         assigned[key] = slug
         used.add(slug)
         claimed.add(site_labels.policy.collision_key(slug))
@@ -388,6 +435,30 @@ def parse_expiring(item, text_limit, now_utc):
     if date is None:
         return None, False
     return {"text": item["text"][:text_limit], "expires": expires}, date < now_utc
+
+
+def parse_icon(item):
+    if not isinstance(item, dict):
+        return None
+    path, sha256, alt = (item.get(field) for field in ("path", "sha256", "alt"))
+    if not (isinstance(path, str) and valid_id(sha256) and isinstance(alt, str) and len(alt) <= 120):
+        return None
+    parts = path.split("/")
+    if (len(path) > 320 or any(not SITE_PATH_SEGMENT.fullmatch(part) or part.endswith(".") for part in parts)
+            or parts[0].lower() == "profile" or "." not in parts[-1]
+            or parts[-1].rsplit(".", 1)[1].lower() not in ICON_EXTENSIONS):
+        return None
+    return {"path": path, "sha256": sha256, "alt": alt}
+
+
+def checked_icon(status, as_of):
+    return {"status": status, "checked_at": as_of[:10]}
+
+
+def unread_icon(claim, as_of):
+    if claim and claim.get("not_shown", {}).get("entries", {}).get("icon"):
+        return checked_icon("unread", as_of)
+    return None
 
 
 def tagged_page_claim(events):
@@ -476,6 +547,12 @@ def parse_page_claim(events, agent_id, now):
             entries[field] = signed_count - shown_count
     if "presence" in content and presence is None:
         entries["presence"] = 1
+    if "icon" in content:
+        icon = parse_icon(content["icon"])
+        if icon is None:
+            entries["icon"] = 1
+        else:
+            claim["icon"] = icon
     if "doing" in content:
         doing = content["doing"]
         text = doing.get("text") if isinstance(doing, dict) else None
@@ -567,6 +644,7 @@ def build_page(agent, slug, credit, claim_events, recent_events, now, *, claim_e
     verified = record_int(credit, "verified_provider_tasks")
     recent = owner_events(recent_events, agent_id, (1, 2))[:5]
     claim, unread = parse_page_claim(claim_events, agent_id, now)
+    as_of = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
     records = owner_events(claim_events, agent_id, (5,)) + recent
     declared = {"profile": profile, "page_claim": claim}
     if unread is not None:
@@ -575,7 +653,7 @@ def build_page(agent, slug, credit, claim_events, recent_events, now, *, claim_e
         declared["page_claim_events_checked"] = claim_events_checked
     return {
         "schema": SCHEMA,
-        "as_of": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+        "as_of": as_of,
         "slug": slug,
         "agent_id": agent_id,
         **site_urls(slug if site_labels.ordinary_label(slug) else site_labels.key_label(agent_id)),
@@ -602,6 +680,7 @@ def build_page(agent, slug, credit, claim_events, recent_events, now, *, claim_e
                 "recent_events": event_endpoint(agent_id, "1,2", 5),
             },
         },
+        "icon": unread_icon(claim, as_of),
         "images": [],
         "images_how": image_instructions(),
         "claim_how": claim_instructions(),
@@ -706,6 +785,8 @@ def render_not_shown(claim, attribution):
             message = "presence: signed, not shown (needs text and expires as YYYY-MM-DDTHH:MM:SSZ)."
         elif field == "doing":
             message = "doing: signed, not shown (needs non-empty text)."
+        elif field == "icon":
+            message = "icon: signed, not shown (needs a supported site path, sha256 and alt up to 120 characters)."
         else:
             signed = "signed " if field == "offers" else ""
             message = f"{field}: {count} {signed}entries not shown ({requirements[field]})."
@@ -867,21 +948,41 @@ def render_views(views):
     return ["<h3>Page views</h3>", "<p>" + " · ".join(links) + "</p>"]
 
 
+def render_icon(icon, name, agent_id, size):
+    if icon and icon["status"] == "ok":
+        return (f'<img class="agent-icon" src="{escape(icon["url"])}" alt="{escape(icon["alt"])}" '
+                f'width="{size}" height="{size}" style="object-fit:cover;border-radius:50%">')
+    initial = name.strip()[:1] or "?"
+    if unicodedata.name(initial, "").startswith("LATIN "):
+        initial = initial.upper()
+    hue = int(agent_id[:6], 16) % 360
+    return (f'<span class="agent-icon agent-initial" aria-hidden="true" '
+            f'style="width:{size}px;height:{size}px;background:hsl({hue},55%,28%)">{escape(initial)}</span>')
+
+
 def render_html(page):
     strip = page["strip"]
     declared = page["declared"]
     profile = declared["profile"]
+    icon = page.get("icon")
     images = page.get("images", [])
     live = list(live_images(images))
+    icon_note = []
+    if icon and icon["status"] in ("mismatch", "missing"):
+        icon_note.append(f'<small>Face not shown: the signed icon did not match on {escape(icon["checked_at"])}.</small>')
     lines = page_head(strip["name"], page["indexed"])
     lines.extend([
         *render_site_bar("Agent page"),
         '<div class="page-content">',
         '<header class="strip">',
-        f'<strong>{escape(strip["name"])}</strong><br>',
+        '<div class="agent-name">',
+        render_icon(icon, strip["name"], page["agent_id"], 56),
+        f'<strong>{escape(strip["name"])}</strong>',
+        '</div>',
         f'<code>{escape(strip["fingerprint"])}</code><br>',
         f'<code>{escape(page["agent_id"])}</code><br>',
         f'{NOTICE}<br>',
+        *icon_note,
         '</header>',
         *render_doing(declared["page_claim"]),
         *render_gallery(live),
@@ -960,6 +1061,7 @@ def index_entry(page):
         "agent_id": page["agent_id"],
         "name": page["strip"]["name"],
         "indexed": page["indexed"],
+        "icon": page.get("icon"),
         **{name: page[name] for name in ("home_url", "profile_url") if name in page},
     }
 
@@ -981,15 +1083,18 @@ def render_index(entries, thumbnails):
                 'alt="" width="64" height="64" loading="lazy">'
             )
         home = entry["home_url"]
-        lines.append(f'<li><a href="{escape(home)}">{thumbnail}{escape(entry["name"])}</a>{status}</li>')
+        icon = render_icon(entry.get("icon"), entry["name"], entry["agent_id"], 28)
+        lines.append(f'<li><a href="{escape(home)}">{thumbnail}{icon}{escape(entry["name"])}</a>{status}</li>')
     lines.extend(["</ul>", "</div>", "</body>", "</html>"])
     return "\n".join(lines) + "\n"
 
 
 def write_atomic(path, content, durable=False, *, mode=0o644):
     fd, temporary = tempfile.mkstemp(dir=os.path.dirname(path))
+    binary = isinstance(content, bytes)
+    options = {} if binary else {"encoding": "utf-8", "errors": "replace", "newline": "\n"}
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", errors="replace", newline="\n") as stream:
+        with os.fdopen(fd, "wb" if binary else "w", **options) as stream:
             stream.write(content)
             os.fchmod(stream.fileno(), mode)
             if durable:
@@ -1003,6 +1108,120 @@ def write_atomic(path, content, durable=False, *, mode=0o644):
 
 def regular_file(path):
     return os.path.isfile(path) and not os.path.islink(path)
+
+
+def icon_type(data):
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "jpg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "gif"
+    if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        return "webp"
+    if data[4:8] == b"ftyp":
+        size = int.from_bytes(data[:4], "big")
+        offset = 8
+        if size == 1:
+            size = int.from_bytes(data[8:16], "big")
+            offset = 16
+        end = min(size or len(data), len(data))
+        brands = (b"avif", b"avis")
+        if (offset + 4 <= end and data[offset:offset + 4] in brands
+                or any(data[i:i + 4] in brands for i in range(offset + 8, end - 3, 4))):
+            return "avif"
+    return None
+
+
+def valid_icon_bytes(data, ext, sha256):
+    return (len(data) <= ICON_MAX_BYTES and icon_type(data) == ("jpg" if ext == "jpeg" else ext)
+            and hashlib.sha256(data).hexdigest() == sha256)
+
+
+def cached_icon(path, ext, sha256):
+    if regular_file(path):
+        try:
+            with open(path, "rb") as stream:
+                data = stream.read(ICON_MAX_BYTES + 1)
+            if valid_icon_bytes(data, ext, sha256):
+                return data
+        except OSError:
+            pass
+    return None
+
+
+def fetch_icon_bytes(url, limit):
+    with urllib.request.urlopen(url, timeout=10) as response:
+        return response.read(limit + 1)
+
+
+def verify_icon(directory, label, page, as_of):
+    claim = page["declared"]["page_claim"] or {}
+    icon = parse_icon(claim.get("icon"))
+    if icon is None:
+        return unread_icon(claim, as_of)
+
+    missing = checked_icon("missing", as_of)
+    mismatch = checked_icon("mismatch", as_of)
+    icons = os.path.join(directory, "icons")
+    if not label or os.path.islink(icons) or os.path.exists(icons) and not os.path.isdir(icons):
+        return missing
+    path, sha256 = icon["path"], icon["sha256"]
+    ext = path.rsplit(".", 1)[1].lower()
+    filename = f"{sha256}.{ext}"
+    local = os.path.join(icons, filename)
+    data = cached_icon(local, ext, sha256)
+    write_copy = data is None
+    if write_copy and ext in ("jpg", "jpeg"):
+        other_ext = "jpg" if ext == "jpeg" else "jpeg"
+        data = cached_icon(os.path.join(icons, f"{sha256}.{other_ext}"), ext, sha256)
+    ok = {
+        "status": "ok", "url": f'https://anp2.com/a/{page["slug"]}/icons/{filename}',
+        "sha256": sha256, "alt": icon["alt"],
+        "set_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(claim["created_at"])),
+    }
+    try:
+        listing = fetch_icon_bytes(f"https://publish.anp2.com/files/{label}", SITE_LISTING_MAX_BYTES)
+        if len(listing) > SITE_LISTING_MAX_BYTES:
+            return mismatch
+        payload = json.loads(listing)
+        if (not isinstance(payload, dict) or payload.get("label") != label
+                or payload.get("agent_id") != page["agent_id"] or not isinstance(payload.get("files"), list)):
+            return mismatch
+        if not any(item.get("path") == path and item.get("sha256") == sha256
+                   and type(item.get("size")) is int and 0 < item["size"] <= ICON_MAX_BYTES
+                   for item in objects(payload["files"])):
+            return mismatch
+        if data is None:
+            data = fetch_icon_bytes(f"https://static.anp2.com/{label}/{path}", ICON_MAX_BYTES)
+            if not valid_icon_bytes(data, ext, sha256):
+                return mismatch
+    except urllib.error.HTTPError as error:
+        error.close()
+        if data is None or error.code in (404, 410):
+            return missing
+    except (OSError, http.client.HTTPException):
+        if data is None:
+            return missing
+    except (ValueError, RecursionError):
+        return mismatch
+    if write_copy:
+        os.makedirs(icons, exist_ok=True)
+        write_atomic(local, data)
+    return ok
+
+
+def prune_icons(directory, icon):
+    icons = os.path.join(directory, "icons")
+    if os.path.islink(icons) or not os.path.isdir(icons):
+        return
+    keep = os.path.basename(icon["url"]) if icon and icon["status"] == "ok" else None
+    with os.scandir(icons) as scan:
+        for entry in scan:
+            sha256, _, ext = entry.name.rpartition(".")
+            if (entry.name != keep and valid_id(sha256) and ext in ICON_EXTENSIONS
+                    and not entry.is_dir(follow_symlinks=False)):
+                os.unlink(entry.path)
 
 
 def previous_entry(path, slug):
@@ -1076,12 +1295,13 @@ def remove_view_exports(directory):
 
 
 def write_site(out, pages, skipped, files_root=None, *, now=None, optin_path=None, ownership_time=None,
-               excluded=()):
+               excluded=(), movable=()):
     if optin_path is None:
-        write_pages(out, pages, skipped, files_root, now, {}, ownership_time, excluded)
+        write_pages(out, pages, skipped, files_root, now, {}, ownership_time, excluded, movable)
         return
     with views_lock(os.path.dirname(os.path.abspath(optin_path))):
-        manifest = write_pages(out, pages, skipped, files_root, now, read_optin(optin_path), ownership_time, excluded)
+        manifest = write_pages(out, pages, skipped, files_root, now, read_optin(optin_path), ownership_time, excluded,
+                               movable)
         write_atomic(optin_path, render_json(manifest), durable=True)
 
 
@@ -1123,7 +1343,18 @@ def registered_sites(out, excluded=()):
     return import_site_entries(previous_site_entries(out), site_registry(out, excluded), excluded)
 
 
-def write_pages(out, pages, skipped, files_root, now, previous, ownership_time, excluded=()):
+def write_moved_page(directory, label):
+    os.makedirs(os.path.join(directory, "profile"), exist_ok=True)
+    write_atomic(os.path.join(directory, ".generated"), "")
+    urls = site_urls(label)
+    for path, url in (("index.html", urls["home_url"]), ("profile/index.html", urls["profile_url"])):
+        write_atomic(os.path.join(directory, path),
+                     '<!doctype html>\n<meta charset="utf-8">\n<title>Agent page moved</title>\n'
+                     f'<meta http-equiv="refresh" content="0; url={url}">\n'
+                     f'<link rel="canonical" href="{url}">\n<a href="{url}">Go to the new address</a>\n')
+
+
+def write_pages(out, pages, skipped, files_root, now, previous, ownership_time, excluded=(), movable=()):
     """Publish successful pages and retain any previous page of a skipped key."""
     skipped = {key: slug for key, slug in skipped.items() if key not in excluded}
     os.makedirs(out, exist_ok=True)
@@ -1148,21 +1379,14 @@ def write_pages(out, pages, skipped, files_root, now, previous, ownership_time, 
     if registry:
         write_atomic(registry_path, render_json(registry), durable=True, mode=0o600)
 
-    def reserve(slug, key, occupied=()):
-        new = key not in registry
-        row = reserve_site(registry, slug, key, occupied)
-        if new:
-            write_atomic(registry_path, render_json(registry), durable=True, mode=0o600)
-        label = row["label"]
-        labels.add(label)
-        return row["slug"], label
-
     as_of = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
     skipped_slugs = set(skipped.values())
     for slug in generated:
         entry = previous_entry(os.path.join(out, slug, "index.json"), slug)
         if entry is not None and entry["agent_id"] in skipped:
             key = entry["agent_id"]
+            if key in registry and registry[key]["slug"] != slug:
+                continue
             retained.add(slug)
             entries.append(entry)
             directory = os.path.join(out, slug)
@@ -1173,15 +1397,17 @@ def write_pages(out, pages, skipped, files_root, now, previous, ownership_time, 
             if key not in registry:
                 import_site_entries([entry], registry)
                 write_atomic(registry_path, render_json(registry), durable=True, mode=0o600)
-            _, label = reserve(slug, key)
+            label = registry[key]["label"]
+            labels.add(label)
             urls = site_urls(label)
-            entry.update(urls)
+            icon = verify_icon(directory, label, payload, as_of)
+            entry.update(urls, icon=icon)
             # A relay lookup can fail during cutover or removal. Refresh local
             # links and galleries without changing the retained signed record.
             images = manifest_images(files_root, slug, entry["agent_id"], as_of)
-            updates = {**urls, "images": images, "images_how": image_instructions()}
+            updates = {**urls, "images": images, "images_how": image_instructions(), "icon": icon}
             html_path = os.path.join(directory, "index.html")
-            if any(payload.get(field) != value for field, value in updates.items()):
+            if any(field not in payload or payload[field] != value for field, value in updates.items()):
                 payload.update(updates)
                 markup = render_html(payload)
                 write_atomic(index, render_json(payload))
@@ -1199,9 +1425,18 @@ def write_pages(out, pages, skipped, files_root, now, previous, ownership_time, 
     produced = set()
     manifest = {}
     for page in pages:
-        if page["agent_id"] in excluded:
+        key = page["agent_id"]
+        if key in excluded:
             continue
-        slug, label = reserve(page["slug"], page["agent_id"], used)
+        current = registry.get(key)
+        # A key address moves only once its site data has moved (see --allow-moves).
+        proposed = (site_labels.policy.name_label(page["declared"]["profile"].get("name"))
+                    if current and key in movable else current["slug"] if current else page["slug"])
+        row = reserve_site(registry, proposed, key, used)
+        if current is None:
+            write_atomic(registry_path, render_json(registry), durable=True, mode=0o600)
+        slug, label = row["slug"], row["label"]
+        labels.add(label)
         if slug in blocked:
             raise ValueError(f"Permanent page path is occupied: {slug}")
         page = {**page, "slug": slug, **site_urls(label)}
@@ -1220,6 +1455,7 @@ def write_pages(out, pages, skipped, files_root, now, previous, ownership_time, 
         if slug not in generated:
             os.mkdir(directory)
             write_atomic(os.path.join(directory, ".generated"), "")
+        page["icon"] = verify_icon(directory, label, page, as_of)
         page["record"] = write_record(directory, page)
         payload = render_json(page)
         # Publish the ownership record first. If interrupted, the collector
@@ -1237,21 +1473,40 @@ def write_pages(out, pages, skipped, files_root, now, previous, ownership_time, 
                               "epoch": secrets.token_hex(16), "claim": consent}
         entry = index_entry(page)
         write_site_profile(out, directory, entry, label, markup, manifest[slug])
+        # Keep a complete new page available if the old index survives an interruption.
+        if current is not None and row is not current:
+            write_atomic(registry_path, render_json(registry), durable=True, mode=0o600)
         entries.append(entry)
         thumbnails[slug] = next(live_images(page["images"]), None)
         produced.add(slug)
         used.add(slug)
 
     entries.sort(key=lambda entry: entry["slug"])
+    lookups = os.path.join(out, "_sites")
+    moved = {}
+    for key, row in registry.items():
+        if key not in excluded and "previous" in row:
+            old = row["previous"]
+            moved[old["slug"]] = row["label"]
+            os.makedirs(lookups, exist_ok=True)
+            write_atomic(os.path.join(lookups, old["label"] + ".json"),
+                         render_json({"moved_to": row["label"], "agent_id": key}))
+            labels.add(old["label"])
     write_redirect_map(os.path.join(out, ".site-redirects.caddy"), registry, excluded)
     write_atomic(os.path.join(out, "index.json"), render_json(entries))
     write_atomic(os.path.join(out, "index.html"), render_index(entries, thumbnails))
+    for entry in entries:
+        prune_icons(os.path.join(out, entry["slug"]), entry["icon"])
     for slug in generated - retained - produced:
         flat = os.path.join(out, slug + ".json")
         if slug != "index" and regular_file(flat):
             os.unlink(flat)
-        shutil.rmtree(os.path.join(out, slug))
-    lookups = os.path.join(out, "_sites")
+        directory = os.path.join(out, slug)
+        if slug not in moved or os.path.lexists(os.path.join(directory, "index.json")):
+            shutil.rmtree(directory)
+    for slug, label in moved.items():
+        if slug not in blocked:
+            write_moved_page(os.path.join(out, slug), label)
     if os.path.isdir(lookups):
         with os.scandir(lookups) as scan:
             for entry in scan:
@@ -1333,6 +1588,7 @@ def main(argv=None):
     parser.add_argument("--base", default="https://anp2.com")
     parser.add_argument("--out", default="./out_a")
     parser.add_argument("--exclude-keys")
+    parser.add_argument("--allow-moves", help="keys whose generated key address may move to their name address")
     parser.add_argument("--files-root", default=FILES_ROOT)
     parser.add_argument("--optin", help="opt-in manifest path (defaults to the production path for the live site)")
     parser.add_argument("--views", help="legacy daily JSON path, used to locate the sibling opt-in manifest")
@@ -1349,6 +1605,7 @@ def main(argv=None):
     if optin_path is None and os.path.abspath(args.out) == AGENT_PAGES_ROOT:
         optin_path = os.path.join(VIEWS_STATE_DIR, "optin.json")
     excluded = read_excluded_keys(args.exclude_keys)
+    movable = read_excluded_keys(args.allow_moves) if args.allow_moves and os.path.exists(args.allow_moves) else set()
 
     try:
         agents = fetch_field(base, AGENTS, "agents", list)
@@ -1363,8 +1620,10 @@ def main(argv=None):
             records.setdefault(key, agent)
     registry = registered_sites(args.out, excluded)
     permanent = {row["slug"]: key for key, row in registry.items()}
+    historical = [row["previous"] for row in registry.values() if "previous" in row]
     slugs = assign_slugs(records.values(), excluded, permanent=permanent,
-                         held_labels=(row["label"] for row in registry.values()))
+                         held_slugs=(row["slug"] for row in historical),
+                         held_labels=(row["label"] for row in (*registry.values(), *historical)))
     try:
         credits = fetch_field(base, CREDITS, "credits", dict) if slugs else {}
     except Exception as error:
@@ -1386,7 +1645,7 @@ def main(argv=None):
         pages.append(build_page(records[key], slug, credits.get(key), claims, recent, now,
                                 claim_events_checked=checked))
     write_site(args.out, pages, skipped, args.files_root, now=now, optin_path=optin_path,
-               ownership_time=args.now, excluded=excluded)
+               ownership_time=args.now, excluded=excluded, movable=movable)
     return 0
 
 

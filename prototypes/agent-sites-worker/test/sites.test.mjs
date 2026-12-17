@@ -15,6 +15,7 @@ import { collect } from "../dist/agent-sites-worker/src/gc.js";
 import { authenticate, day, emptyHash, fresh, hostLabel, matchesLabel, maxFile, maxFileMiB, rateLimit, validLabel, writablePath } from "../dist/agent-sites-worker/src/protocol.js";
 import { cacheKey } from "../dist/agent-sites-worker/src/sources.js";
 import { begin, finish } from "../dist/agent-sites-worker/src/store.js";
+import { moveSite } from "../scripts/move-site-label.mjs";
 
 const url = "https://publish.anp2.com";
 const seconds = () => Math.floor(Date.now() / 1000);
@@ -39,7 +40,7 @@ function database(t, seed = []) {
     local("../migrations/0001_sites.sql"), local("../migrations/0002_site_name_indexes.sql"),
     local("../migrations/0003_pilot_owners.sql"), local("../migrations/0004_capacity.sql"), ...seed,
     local("../migrations/0005_change_sets.sql"), local("../migrations/0006_d1_budget.sql"),
-    local("../migrations/0007_owner_attempts.sql")],
+    local("../migrations/0007_owner_attempts.sql"), local("../migrations/0008_site_moves.sql")],
     { stdio: ["pipe", "pipe", "inherit"] });
   const queue = [];
   const lines = createInterface({ input: child.stdout });
@@ -120,6 +121,7 @@ function fixture(t, slug = "sample-orbit", label = slug, owner = identity()) {
   let eligible = true;
   let views;
   let canonical = owner.key;
+  const siteRecords = new Map();
   t.mock.method(globalThis, "fetch", async (input, options) => {
     const target = new URL(input);
     if (target.host === "api.cloudflare.com") {
@@ -131,6 +133,7 @@ function fixture(t, slug = "sample-orbit", label = slug, owner = identity()) {
     assert.equal(target.origin, "https://anp2.com");
     if (target.pathname === `/api/agents/${owner.key}/tray-eligibility`)
       return Response.json({ agent_id: owner.key, eligible });
+    if (siteRecords.has(target.pathname)) return Response.json(siteRecords.get(target.pathname));
     if (active && target.pathname === `/a/_sites/${label}.json`)
       return Response.json({ slug, agent_id: owner.key, name: "Sample", views });
     if (active && target.pathname === `/a/${slug}.json`)
@@ -147,11 +150,124 @@ function fixture(t, slug = "sample-orbit", label = slug, owner = identity()) {
   const put = (value, authorization = proof(owner, path, "PUT", value), headers = {}) =>
     mutate(path, "PUT", value, authorization, headers);
   return { env, owner, admin, path, put, mutate, call, purges,
+    siteRecord(label, record) { siteRecords.set(`/a/_sites/${label}.json`, record); },
     replaceCanonical(key) { canonical = key; },
     exclude() { active = false; }, publishProfile() { active = true; },
     unqualify() { eligible = false; }, setPurgeStatus(status) { purgeStatus = status; },
     consent(value) { views = value; } };
 }
+
+test("a moved label redirects public requests and points publishing clients to the new label", async t => {
+  const f = fixture(t);
+  const old = "k-" + f.owner.key.slice(0, 20);
+  f.siteRecord(old, { moved_to: "sample-orbit", agent_id: f.owner.key });
+  const endpoint = `https://${old}.anp2.com/profile/?x=%2F&x=2`;
+  for (const method of ["GET", "HEAD"]) {
+    const response = await f.call(endpoint, { method });
+    assert.equal(response.status, 301);
+    assert.equal(response.headers.get("Location"), "https://sample-orbit.anp2.com/profile/?x=%2F&x=2");
+  }
+  const api = await f.call(`${url}/files/${old}/index.html`, { method: "PUT" });
+  assert.equal(api.status, 409);
+  const error = await api.json();
+  assert.equal(error.error, "site_moved");
+  assert.match(error.detail, /sample-orbit/);
+
+  const insert = (label, owner, slug) => f.env.DB.prepare("INSERT INTO sites(label,owner,slug) VALUES(?,?,?)")
+    .bind(label, owner, slug).run();
+  await insert("sample-orbit", identity().key, "sample-orbit");
+  assert.equal((await f.call(endpoint)).status, 404);
+  // A D1 owner can confirm the target even when the target lookup is missing.
+  await insert("other-orbit", f.owner.key, "other-orbit");
+  f.siteRecord(old, { moved_to: "other-orbit", agent_id: f.owner.key });
+  assert.equal((await f.call(endpoint)).headers.get("Location"), "https://other-orbit.anp2.com/profile/?x=%2F&x=2");
+  f.siteRecord(old, { moved_to: "evil.example", agent_id: f.owner.key });
+  assert.equal((await f.call(endpoint)).status, 404);
+});
+
+test("the move script verifies both buckets, renames D1 once, and resumes cleanup", async t => {
+  const f = fixture(t);
+  const { DB } = f.env;
+  const owner = f.owner.key;
+  const from = "k-" + owner.slice(0, 20);
+  const to = "sample-orbit";
+  const slug = "key-" + owner.slice(0, 12);
+  const query = async (sql, ...args) => (await DB.prepare(sql).bind(...args).all()).results;
+  const items = [{ path: "asset.json", size: 4, sha256: hash("test"), token: "asset-token", bytes: 0, slot: 0 }];
+  const active = {
+    job: { label: from, expires: 1, cache: 0, items },
+    cache: { label: from, expires: 1, cache: 1, items },
+    independent: { label: "independent", expires: 1, cache: 1, items },
+  };
+  await query("INSERT INTO sites(label,owner,slug,revision) VALUES(?,?,?,7)", from, owner, slug);
+  await query("INSERT INTO files VALUES(?,?,?,?,?)", from, "asset.json", hash("test"), 4, "asset-token");
+  await query("INSERT INTO attempts(day,owner,count,seen,active) VALUES(1,?,3,?,?)",
+    owner, '{"original":123}', JSON.stringify(active));
+  await query("INSERT INTO nonces VALUES(?,?,unixepoch())", owner, "legacy-proof");
+  await query("INSERT INTO daily VALUES(1,42,7)");
+  await query("UPDATE inventory SET bytes=4");
+  await query("INSERT INTO settings VALUES('STOP','1')");
+  await assert.rejects(query("UPDATE sites SET label=? WHERE owner=?", to, owner), /registry_permanent/);
+
+  const buckets = {
+    "anp2-sites": new Map([[`${from}/dir/index.html`, "<p>hello</p>"]]),
+    "anp2-sites-static": new Map([[`${from}/asset.json`, "test"]]),
+  };
+  let corrupt = true, interrupt = true;
+  const r2 = {
+    list: (bucket, prefix) => [...buckets[bucket]].filter(([key]) => key.startsWith(prefix))
+      .map(([key, bytes]) => ({ key, size: Buffer.byteLength(bytes), etag: hash(bytes) })),
+    digest(bucket, key) {
+      const bytes = buckets[bucket].get(key);
+      return { size: Buffer.byteLength(bytes), sha256: hash(bytes), metadata: { token: "asset-token" } };
+    },
+    copy(bucket, key, target) {
+      const bytes = buckets[bucket].get(key);
+      buckets[bucket].set(target, corrupt ? bytes.replace("hello", "other") : bytes);
+    },
+    async remove(bucket, key) {
+      assert.equal((await query("SELECT label FROM sites WHERE owner=?", owner))[0].label, to);
+      if (bucket === "anp2-sites-static" && interrupt) throw new Error("interrupted cleanup");
+      buckets[bucket].delete(key);
+    },
+  };
+  const lookup = label => label === from ? { agent_id: owner, moved_to: to } : { agent_id: owner, slug: to };
+  const move = apply => moveSite({ owner, from, to, apply }, { d1: query, r2, lookup, log() {} });
+  await move(false);
+  assert.ok(Object.values(buckets).every(bucket => bucket.size === 1));
+  await query("UPDATE attempts SET active=json_set(active,'$.job.expires',unixepoch()+600) WHERE owner=?", owner);
+  await assert.rejects(move(true), /outstanding uploads/);
+  assert.ok(Object.values(buckets).every(bucket => bucket.size === 1));
+  await query("UPDATE attempts SET active=? WHERE owner=?", JSON.stringify(active), owner);
+  await assert.rejects(move(true), /SHA-256/);
+  assert.equal((await query("SELECT label FROM sites WHERE owner=?", owner))[0].label, from);
+  assert.ok(buckets["anp2-sites"].has(`${from}/dir/index.html`));
+  buckets["anp2-sites"].delete(`${to}/dir/index.html`);
+  corrupt = false;
+  await assert.rejects(move(true), /interrupted cleanup/);
+  assert.deepEqual(await query("SELECT label,slug,revision FROM sites WHERE owner=?", owner), [{ label: to, slug: to, revision: 7 }]);
+  assert.deepEqual(await query("SELECT label,path,token FROM files"), [{ label: to, path: "asset.json", token: "asset-token" }]);
+  assert.deepEqual(await query("SELECT label FROM pending ORDER BY label"), [{ label: "independent" }, { label: to }, { label: to }]);
+  assert.deepEqual(await query("SELECT label FROM completion"), [{ label: to }]);
+  const [attempt] = await query("SELECT count,seen,active FROM attempts WHERE owner=?", owner);
+  assert.deepEqual(attempt, { count: 3, seen: '{"original":123}', active: JSON.stringify({
+    ...active, job: { ...active.job, label: to }, cache: { ...active.cache, label: to },
+  }) });
+  assert.deepEqual(await query("SELECT writes,puts FROM daily WHERE day=1"), [{ writes: 42, puts: 7 }]);
+  assert.deepEqual(await query("SELECT bytes FROM inventory"), [{ bytes: 4 }]);
+  assert.deepEqual(await query("SELECT nonce FROM nonces WHERE owner=?", owner), [{ nonce: "legacy-proof" }]);
+  await assert.rejects(query("INSERT INTO sites(label,owner,slug) VALUES(?,?,?)", from, identity().key, "untaken"), /registry_permanent/);
+  await assert.rejects(query("INSERT INTO sites(label,owner,slug) VALUES(?,?,?)", "untaken", identity().key, slug), /registry_permanent/);
+  interrupt = false;
+  await move(true);
+  await query("DELETE FROM settings WHERE name='STOP'");
+  await move(true);
+  assert.deepEqual([...buckets["anp2-sites"]], [[`${to}/dir/index.html`, "<p>hello</p>"]]);
+  assert.deepEqual([...buckets["anp2-sites-static"]], [[`${to}/asset.json`, "test"]]);
+  const listing = await f.call(`${url}/files/${to}`);
+  assert.equal(listing.status, 200);
+  assert.equal((await listing.json()).files[0].path, "asset.json");
+});
 
 test("every Sites error call supplies a detail and limit errors give numeric bounds", () => {
   checkErrorDetails(ts, new URL("../src/", import.meta.url));

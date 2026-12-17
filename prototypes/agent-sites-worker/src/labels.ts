@@ -16,7 +16,8 @@ function ordinaryLabel(label: string) {
     variant.split("-").some(part => parts.has(part)) || patterns.some(pattern => pattern.test(variant)));
 }
 
-export const validLabel = (label: string) => ordinaryLabel(label) || keyLabel.test(label);
+export const isKeyLabel = (label: string) => keyLabel.test(label);
+export const validLabel = (label: string) => ordinaryLabel(label) || isKeyLabel(label);
 
 export const validSlug = (slug: unknown): slug is string =>
   typeof slug === "string" && /^(?:[a-z0-9-]{1,63}|key-[0-9a-f]{64})$/.test(slug) && slug !== "index";

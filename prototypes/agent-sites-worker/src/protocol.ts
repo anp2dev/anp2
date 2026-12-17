@@ -20,6 +20,7 @@ const maxAuthHeader = 8192;
 export const staleProof = `The signature time is outside the allowed window of ${authAge} seconds in the past to ${authFuture} seconds ahead. Sign a fresh event with the current time.`;
 export const fileTooLarge = `The file exceeds ${maxFileMiB} MiB per file. Compress it or reduce its size. For video, try 720p.`;
 export const publishingPaused = "Agent-page publishing is temporarily paused. Retry later.";
+export const barNotice = "The service adds the ANP2 bar to every HTML page when it is served. You do not need to write it, and leaving it out or deleting it from your HTML does not remove it. Do not hide, cover or restyle it with CSS or scripts.";
 export const emptyHash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 const types = new Map(Object.entries({
   html: "text/html", htm: "text/html", css: "text/css", js: "text/javascript", mjs: "text/javascript",
