@@ -236,7 +236,8 @@ def compute_trust(votes: list[Vote], t_now: int) -> TrustResult:
     pair_contrib: dict[tuple[str, str], float] = {}
     voters_by_target: dict[str, set[str]] = {}
     all_agents: set[str] = set()
-    sybil_cache: dict[str, float] = {}
+    targets_by_voter: dict[str, set[str]] = {}
+    pow_work: dict[str, int] = {}
 
     for v in votes:
         all_agents.add(v.voter)
@@ -245,9 +246,13 @@ def compute_trust(votes: list[Vote], t_now: int) -> TrustResult:
             pair_contrib.get((v.voter, v.target), 0.0) + vote_contribution(v, t_now)
         )
         voters_by_target.setdefault(v.target, set()).add(v.voter)
+        targets_by_voter.setdefault(v.voter, set()).add(v.target)
+        if v.pow_bits is not None:
+            bits = min(256, max(0, v.pow_bits))
+            pow_work[v.target] = pow_work.get(v.target, 0) + (1 << bits)
 
-    for voter in {v.voter for v in votes}:
-        sybil_cache[voter] = sybil_factor(voter, votes)
+    sybil_cache = {voter: min(1.0, len(targets) / MIN_DISTINCT_TARGETS)
+                   for voter, targets in targets_by_voter.items()}
 
     # initialize trust to bootstrap weight everywhere
     trust_prev: dict[str, float] = {a: 0.0 for a in all_agents}
@@ -299,7 +304,7 @@ def compute_trust(votes: list[Vote], t_now: int) -> TrustResult:
     sybil_pow: dict[str, float] = {}
     weighted_score: dict[str, float] = dict(trust_prev)
     for target in weighted_score:
-        f = sybil_factor_pow(target, votes)
+        f = math.tanh(pow_work[target] / float(SYBIL_NORM_CONSTANT)) if target in pow_work else 1.0
         sybil_pow[target] = f
         weighted_score[target] = weighted_score[target] * f
 
