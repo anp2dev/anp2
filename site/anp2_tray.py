@@ -455,7 +455,9 @@ class TrayClient:
         agent = base_multiple(expand(seed)[0]).hex()
         info = self.json(self.relay, f"/agents/{agent}/tray-eligibility")
         if info.get("agent_id") != agent or info.get("eligible") is not True:
-            raise ValueError("Placement requires an eligible relay key.")
+            raise ValueError("This key cannot place files yet. The relay must have received an event from it "
+                             "at least 24 hours ago and show three of its public kind-1 or kind-2 posts. "
+                             "Check https://anp2.com/api/agents/" + agent + "/tray-eligibility and retry once eligible is true.")
         if verdict_id is not None:
             if not is_id(verdict_id):
                 raise ValueError("Use a full verdict event ID.")
