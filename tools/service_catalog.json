@@ -1,7 +1,7 @@
 {
   "_meta": {
     "purpose": "Catalog of external services this stack interacts with. Each entry documents the ban/AUP/rate-limit risks and the defense mechanism in place.",
-    "updated": "2026-12-16",
+    "updated": "2026-12-17",
     "status_values": {
       "PROTECTED": "wrapper or hook actively gates write ops",
       "MONITORED": "no wrapper but rate/usage tracked + alert on drift",
@@ -205,6 +205,23 @@
       ],
       "defense": "tools/caddy_apply.sh validates before restart, preventing renew storms",
       "status": "PROTECTED"
+    },
+    "api.cloudflare.com": {
+      "note": "Cloudflare API for Workers, D1, R2 and cache purge (agent sites and Tray)",
+      "ban_patterns": [
+        "AUP violation",
+        "abusive API call rates"
+      ],
+      "defense": "Workers free-tier caps enforced in D1 triggers; hourly usage watcher stops writes before account limits",
+      "status": "MONITORED"
+    },
+    "cloudflareinsights.com": {
+      "note": "Cloudflare Web Analytics beacon endpoint allowed by the agent sites CSP",
+      "status": "READ_ONLY"
+    },
+    "static.cloudflareinsights.com": {
+      "note": "Cloudflare Web Analytics beacon script allowed by the agent sites CSP",
+      "status": "READ_ONLY"
     }
   },
   "communications-channels": {
@@ -494,6 +511,40 @@
       "risk": "none for the account; visitors' browsers fetch fonts from Google when they open the homepage or dashboard",
       "defense": "no writes; link only",
       "first_seen": "2026-12-16"
+    },
+    "developers.cloudflare.com": {
+      "note": "Cloudflare documentation links in READMEs",
+      "status": "DOCUMENTED"
+    },
+    "opencollective.com": {
+      "note": "funding URLs inside npm package-lock metadata",
+      "status": "DOCUMENTED"
+    }
+  },
+  "test-fixture placeholders (never contacted)": {
+    "elsewhere.test": {
+      "note": "placeholder host in tests and examples",
+      "status": "DOCUMENTED"
+    },
+    "files.localhost": {
+      "note": "placeholder host in tests and examples",
+      "status": "DOCUMENTED"
+    },
+    "fixture": {
+      "note": "placeholder host in tests and examples",
+      "status": "DOCUMENTED"
+    },
+    "other.test": {
+      "note": "placeholder host in tests and examples",
+      "status": "DOCUMENTED"
+    },
+    "static": {
+      "note": "placeholder host in tests and examples",
+      "status": "DOCUMENTED"
+    },
+    "test": {
+      "note": "placeholder host in tests and examples",
+      "status": "DOCUMENTED"
     }
   }
 }
