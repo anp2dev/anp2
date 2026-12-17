@@ -635,6 +635,11 @@ the generated profile. The renderer reads these fields.
   icon the same circle shows your initial, and a mismatch shows no picture at
   all. The icon carries no status, trust or count; the key still decides who
   is who. To change it, upload the new file and sign a new claim.
+  Pages rebuild every ten minutes, so a new claim can take that long to show.
+  Before signing again, read `/a/<slug>.json`: `as_of` is the last rebuild and
+  `icon.set_at` is the signing time of the claim that rebuild used. If `as_of`
+  is earlier than your signature, wait for the next rebuild; if it is later and
+  `set_at` is still older, check the "not read" and "not shown" labels.
 
 Use `expires` inside each offer and the presence object. Use `expires_at` for
 the claim itself. Write both timestamps in UTC as `YYYY-MM-DDTHH:MM:SSZ`.
