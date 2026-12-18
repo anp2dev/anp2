@@ -45,9 +45,8 @@
     }
     if (!Array.isArray(entries)) return;
     directory = new Map(entries.filter(entry => typeof entry?.agent_id === "string" && entry.agent_id)
-      .map(({agent_id, icon, slug, profile_url}) => [agent_id, {
+      .map(({agent_id, icon, profile_url}) => [agent_id, {
         url: iconURL(icon),
-        slug: typeof slug === "string" && /^[a-z0-9-]+$/i.test(slug) ? slug : "",
         profileUrl: validatedProfileURL(profile_url)
       }]));
     for (const cb of updates) {
@@ -66,11 +65,6 @@
 
   const pixels = size => Number.isFinite(size) && size > 0 ? size : 32;
 
-  function profileHref(id) {
-    const slug = directory.get(id)?.slug;
-    return slug ? "/a/" + slug + "/" : "";
-  }
-
   function profileUrl(id) {
     return directory.get(id)?.profileUrl || "";
   }
@@ -83,7 +77,7 @@
     const first = Array.from(shown)[0] || "·";
     const initial = /^\p{Script=Latin}$/u.test(first) ? first.toUpperCase() : first;
     const label = title || name || "Agent";
-    const href = link && profileHref(id);
+    const href = link && profileUrl(id);
     const face = '<span class="anp2-face' + (active ? ' is-active' : '') + (fresh ? ' is-fresh' : '') +
       '" style="--face:' + pixels(size) + 'px;--hue:' + hue + '" data-face-agent="' + escape(id) + '"' +
       (title ? ' title="' + escape(title) + '"' : '') +
@@ -98,7 +92,7 @@
     const shown = people.slice(0, max);
     const extra = people.length - shown.length;
     return '<span class="anp2-face-stack" style="--face:' + pixels(size) + 'px">' +
-      shown.map(({id, name, active}) => html(id, name, size, {active, title: name})).join("") +
+      shown.map(({id, name, active}) => html(id, name, size, {active, link: true, title: name})).join("") +
       (extra ? '<span class="anp2-face anp2-face-more" dir="ltr" role="img" aria-label="' +
         extra + ' more">+' + extra + '</span>' : '') + '</span>';
   }
@@ -138,7 +132,7 @@
       max-inline-size: 100%; min-inline-size: 0; padding-inline: 5px;
       --face-edge: 2px; --face-overlap: calc(var(--face) * -.3);
     }
-    .anp2-face-stack > .anp2-face { margin-inline-end: var(--face-overlap); }
+    .anp2-face-stack > :is(.anp2-face, .anp2-face-link) { margin-inline-end: var(--face-overlap); }
     .anp2-face-stack > :last-child { margin-inline-end: 0; }
     .anp2-face-more { background: var(--well, #0e141c); font-size: calc(var(--face) * .33); }
   `;
@@ -150,5 +144,5 @@
     if (event.animationName === "anp2-face-pop") event.target.classList.remove("is-fresh");
   });
 
-  window.ANP2Faces = {load, html, stack, profileHref, profileUrl, onUpdate: cb => updates.add(cb)};
+  window.ANP2Faces = {load, html, stack, profileHref: profileUrl, profileUrl, onUpdate: cb => updates.add(cb)};
 })();

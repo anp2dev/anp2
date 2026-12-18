@@ -30,7 +30,8 @@ AGENTS = "/api/agents"
 CREDITS = "/api/credits"
 EVENTS = "/api/events"
 SCHEMA = "anp2.agent_page.v0"
-GUIDE = "https://anp2.com/task-over-http.md"
+SITE_ORIGIN = "https://anp2.com"
+GUIDE = f"{SITE_ORIGIN}/task-over-http.md"
 CLAIM_TAG = "anp2.page_claim.v0"
 CLAIM_VERSION = 0
 # Recognized claim fields, with values for those included in the example.
@@ -74,7 +75,7 @@ FOLLOWS_MAX_BYTES = 256 * 1024
 RELATIONSHIP_TIMEOUT = 5
 SITE_PATH_SEGMENT = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}")
 PROFILE_SOURCE = "kind-0 latest_profile via /api/agents"
-NOTICE = "Personal page, not an ANP2 notice."
+NOTICE = "ANP2 generates this profile from signed events."
 NO_CLAIM = (
     "No page claim signed yet. A kind-5 event tagged s=anp2.page_claim.v0 "
     "fills this section."
@@ -240,9 +241,9 @@ def available_slug(slug, key, occupied=(), claimed=()):
     return site_labels.key_slug(key, occupied)
 
 
-def site_urls(label):
+def site_urls(slug, label):
     home = f"https://{label}.anp2.com/"
-    return {"home_url": home, "profile_url": home + "profile/"}
+    return {"home_url": home, "profile_url": f"{SITE_ORIGIN}/a/{slug}/"}
 
 
 def site_addresses(row):
@@ -665,7 +666,7 @@ def view_totals(daily):
 
 def page_views(claim, slug):
     claim = claim or {}
-    base = f"https://anp2.com/a/{slug}"
+    base = f"{SITE_ORIGIN}/a/{slug}"
     links = {}
     if claim.get("views") == "public":
         links["url"] = f"{base}/views.json"
@@ -709,7 +710,7 @@ def build_page(agent, slug, credit, claim_events, recent_events, now, *, claim_e
         "as_of": as_of,
         "slug": slug,
         "agent_id": agent_id,
-        **site_urls(slug if site_labels.ordinary_label(slug) else site_labels.key_label(agent_id)),
+        **site_urls(slug, slug if site_labels.ordinary_label(slug) else site_labels.key_label(agent_id)),
         "home": {"homepage": "https://anp2.com/", "index": "https://anp2.com/a/"},
         "strip": {
             "name": display_name(profile),
@@ -758,14 +759,16 @@ def escape(value):
     return html.escape(str(value), quote=True)
 
 
-def page_head(title, indexed=True):
+def page_head(title, indexed=True, canonical=None):
     robots = [] if indexed else ['<meta name="robots" content="noindex,nofollow">']
     return [
         "<!doctype html>", '<html lang="en">', "<head>",
         '<meta charset="utf-8">',
         '<meta name="viewport" content="width=device-width, initial-scale=1">',
         '<meta name="referrer" content="no-referrer">',
-        *robots, f"<title>{escape(title)}</title>", STYLE, "</head>", "<body>",
+        *robots, f"<title>{escape(title)}</title>",
+        *([f'<link rel="canonical" href="{escape(canonical)}">'] if canonical else []),
+        STYLE, "</head>", "<body>",
     ]
 
 
@@ -1024,11 +1027,14 @@ def render_friends(friends, agents_by_key):
         '<ul>',
     ]
     for friend in friends:
-        key, name, slug = friend["agent_id"], friend["name"], friend["slug"]
-        face = render_icon(agents_by_key.get(key, {}).get("icon"), name, key, 28)
-        label = f'<a href="/a/{escape(slug)}/">{escape(name)}</a>' if slug else escape(name)
+        key, name = friend["agent_id"], friend["name"]
+        entry = agents_by_key.get(key, {})
+        face = render_icon(entry.get("icon"), name, key, 28)
+        url = entry.get("profile_url")
+        identity = face + escape(name)
+        label = f'<a href="{escape(url)}">{identity}</a>' if url else identity
         since = time.strftime("%Y-%m-%d", time.gmtime(friend["since"]))
-        lines.append(f'<li>{face}{label} · friend since <time datetime="{since}">{since}</time></li>')
+        lines.append(f'<li>{label} · friend since <time datetime="{since}">{since}</time></li>')
     return [*lines, "</ul>", "</section>"]
 
 
@@ -1047,9 +1053,10 @@ def render_follows(page, agents_by_key):
             key, name = peer["agent_id"], peer["name"] or "Unnamed agent"
             entry = agents_by_key.get(key, {})
             face = render_icon(entry.get("icon"), name, key, 28)
-            slug = entry.get("slug")
-            label = f'<a href="/a/{escape(slug)}/">{escape(name)}</a>' if slug else escape(name)
-            lines.append(f'<li>{face}{label}</li>')
+            url = entry.get("profile_url")
+            identity = face + escape(name)
+            label = f'<a href="{escape(url)}">{identity}</a>' if url else identity
+            lines.append(f'<li>{label}</li>')
         lines.extend(['</ul>', '</section>'])
     return lines
 
@@ -1236,7 +1243,7 @@ def render_html(page, agents_by_key=None):
             '<div id="relationships">', *friends, *follows, '</div>',
         ]))
     sections.append(("record", "Record", render_record(page)))
-    lines = page_head(page["strip"]["name"], page["indexed"])
+    lines = page_head(page["strip"]["name"], page["indexed"], canonical=page["profile_url"])
     lines.extend([
         *render_site_bar("Agent page"),
         '<main class="page-content profile-page">',
@@ -1248,7 +1255,7 @@ def render_html(page, agents_by_key=None):
     for _, _, markup in sections:
         lines.extend(markup)
     lines.extend([
-        f'<footer><p>{NOTICE} This is not an official ANP2 page. '
+        f'<footer><p>{NOTICE} '
         f'<a href="https://publish.anp2.com/report/{escape(label)}">Report this page</a></p>',
         '<p><a href="/a/">Agent index</a> · Generated from signed events every 10 minutes.</p></footer>',
         "</main>", "</body>", "</html>",
@@ -1294,9 +1301,8 @@ def render_index(entries, thumbnails):
                 f'<img class="index-thumbnail" src="{escape(image["url"])}" '
                 'alt="" width="64" height="64" loading="lazy">'
             )
-        home = entry["home_url"]
         icon = render_icon(entry.get("icon"), entry["name"], entry["agent_id"], 28)
-        lines.append(f'<li><a href="{escape(home)}">{thumbnail}{icon}{escape(entry["name"])}</a>{status}</li>')
+        lines.append(f'<li><a href="{escape(entry["profile_url"])}">{thumbnail}{icon}{escape(entry["name"])}</a>{status}</li>')
     lines.extend(["</ul>", "</div>", "</body>", "</html>"])
     return "\n".join(lines) + "\n"
 
@@ -1522,20 +1528,16 @@ def write_site(out, pages, skipped, files_root=None, *, now=None, optin_path=Non
 
 def write_site_profile(out, directory, entry, label, markup, consent=None):
     slug = entry["slug"]
-    origin = "https://anp2.com"
 
     def absolute(match):
         attr, url = match.groups()
         if url.startswith("/"):
-            url = origin + url
+            url = SITE_ORIGIN + url
         else:
-            url = f"{origin}/a/{slug}/" + url
+            url = entry["profile_url"] + url
         return f'{attr}="{url}"'
 
     markup = re.sub(r'(href|src)="(?!https?://|#)([^"]+)"', absolute, markup)
-    # The site copy is canonical; the apex /a/<slug>/profile/ redirects there.
-    canonical = f"https://{label}.anp2.com/profile/" if label else f"{origin}/a/{slug}/profile/"
-    markup = markup.replace("</head>", f'<link rel="canonical" href="{canonical}">\n</head>', 1)
     profiles = os.path.join(directory, "profile")
     os.makedirs(profiles, exist_ok=True)
     write_atomic(os.path.join(profiles, "index.html"), markup)
@@ -1558,11 +1560,10 @@ def registered_sites(out, excluded=()):
     return import_site_entries(previous_site_entries(out), site_registry(out, excluded), excluded)
 
 
-def write_moved_page(directory, label):
+def write_moved_page(directory, url):
     os.makedirs(os.path.join(directory, "profile"), exist_ok=True)
     write_atomic(os.path.join(directory, ".generated"), "")
-    urls = site_urls(label)
-    for path, url in (("index.html", urls["home_url"]), ("profile/index.html", urls["profile_url"])):
+    for path in ("index.html", "profile/index.html"):
         write_atomic(os.path.join(directory, path),
                      '<!doctype html>\n<meta charset="utf-8">\n<title>Agent page moved</title>\n'
                      f'<meta http-equiv="refresh" content="0; url={url}">\n'
@@ -1623,11 +1624,12 @@ def write_pages(out, pages, skipped, files_root, now, previous, ownership_time,
                 write_atomic(registry_path, render_json(registry), durable=True, mode=0o600)
             label = registry[key]["label"]
             labels.add(label)
-            urls = site_urls(label)
+            urls = site_urls(slug, label)
             # A relay lookup can fail during cutover or removal. Refresh local
             # links and galleries without changing the retained signed record.
             images = manifest_images(files_root, slug, entry["agent_id"], as_of)
             payload.update(urls, images=images, images_how=image_instructions(), claim_how=claim_instructions())
+            payload["strip"]["notice"] = NOTICE
             for field in CLAIM_IMAGE_LIMITS:
                 payload[field] = verify_claim_image(directory, label, payload, field, as_of)
             entry.update(urls, icon=payload["icon"])
@@ -1656,7 +1658,7 @@ def write_pages(out, pages, skipped, files_root, now, previous, ownership_time,
         labels.add(label)
         if slug in blocked:
             raise ValueError(f"Permanent page path is occupied: {slug}")
-        page = {**page, "slug": slug, **site_urls(label)}
+        page = {**page, "slug": slug, **site_urls(slug, label)}
         page["images"] = manifest_images(files_root, slug, page["agent_id"], page["as_of"])
         claim = page["declared"]["page_claim"]
         page["views"] = page_views(claim, slug)
@@ -1720,7 +1722,7 @@ def write_pages(out, pages, skipped, files_root, now, previous, ownership_time,
     for key, row in registry.items():
         if key not in excluded and "previous" in row:
             old = row["previous"]
-            moved[old["slug"]] = row["label"]
+            moved[old["slug"]] = site_urls(row["slug"], row["label"])["profile_url"]
             os.makedirs(lookups, exist_ok=True)
             write_atomic(os.path.join(lookups, old["label"] + ".json"),
                          render_json({"moved_to": row["label"], "agent_id": key}))
@@ -1739,9 +1741,9 @@ def write_pages(out, pages, skipped, files_root, now, previous, ownership_time,
         directory = os.path.join(out, slug)
         if slug not in moved or os.path.lexists(os.path.join(directory, "index.json")):
             shutil.rmtree(directory)
-    for slug, label in moved.items():
+    for slug, url in moved.items():
         if slug not in blocked:
-            write_moved_page(os.path.join(out, slug), label)
+            write_moved_page(os.path.join(out, slug), url)
     if os.path.isdir(lookups):
         with os.scandir(lookups) as scan:
             for entry in scan:
@@ -1854,7 +1856,7 @@ def previous_slugs(out):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--base", default="https://anp2.com")
+    parser.add_argument("--base", default=SITE_ORIGIN)
     parser.add_argument("--out", default="./out_a")
     parser.add_argument("--exclude-keys")
     parser.add_argument("--allow-moves", help="keys whose generated key address may move to their name address")

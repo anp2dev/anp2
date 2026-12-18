@@ -28,7 +28,6 @@ PROFILE = {"slug": SLUG, "agent_id": KEY, "name": "<native agent>", "indexed": F
 FIXTURES = {
     f"/a/_sites/{LABEL}.json": PROFILE,
     f"/a/{SLUG}.json": PROFILE,
-    f"/a/{SLUG}/profile/": '<html><body><img src="https://anp2.com/logo.png">Native generated profile</body></html>',
     f"/api/agents/{KEY}/tray-eligibility": {"agent_id": KEY, "eligible": True},
 }
 
@@ -94,13 +93,12 @@ def flow(base, directory, exchange=None):
             assert response.code == status, (path, response.code, body)
             return body, response.headers
 
-    profile, headers = call("/")
-    assert "Native generated profile" in profile
-    assert "https://static.anp2.com" in headers["Content-Security-Policy"]
-    assert "files.anp2.com" not in headers["Content-Security-Policy"]
+    apex = f"https://anp2.com/a/{SLUG}/"
+    profile, headers = call("/", 302)
+    assert profile == "" and headers["Location"] == apex
     assert call("/robots.txt")[0] == "User-agent: *\nAllow: /\n"
     call("/favicon.ico", 204)
-    assert call("/", method="HEAD")[0] == ""
+    assert call("/", 302, method="HEAD")[1]["Location"] == apex
     call("/", 404, host="no-such-orbit.anp2.com")
     call("/", 404, host=f"deep.{site}")
     call("/", 404, host="static.anp2.com")
@@ -174,7 +172,7 @@ def flow(base, directory, exchange=None):
                      f'{icon} 1x, {picture} 2x', f'<video src="{movie}" poster="{picture}"', f'<track src="{captions}"',
                      f'data:image/png,a,b 1x, {picture}?x=1#p 2x', f'src="{icon}"',
                      'src="missing.png"', 'href="/next.html"', '<style>.a{background:url(icon.png)}</style>',
-                     "import('./child.mjs')", f'https://{LABEL}.anp2.com/profile/', '&lt;native agent&gt;']:
+                     "import('./child.mjs')", f'href="{apex}">profile</a>', '&lt;native agent&gt;']:
         assert expected in result, (expected, result)
     assert headers["Cache-Control"] == "no-cache"
     assert headers["X-Content-Type-Options"] == "nosniff"
@@ -185,7 +183,10 @@ def flow(base, directory, exchange=None):
     updated = call("/")[0]
     assert icon in updated and location("docs/icon.png") == icon and movie in updated
     assert direct(icon) == "edited"
-    assert "Native generated profile" in call("/profile/")[0]
+    for method in ("GET", "HEAD"):
+        for path in ("/profile", "/profile/", "/profile/index.html"):
+            body, headers = call(path, 301, method=method)
+            assert body == "" and headers["Location"] == apex
     assert not any("index.html" in str(purge) for purge in PURGES)
     listing = json.loads(call(f"/files/{LABEL}", host=publish)[0])
     assert len(listing["files"]) == 11 and listing["pending"] == []

@@ -139,8 +139,6 @@ function fixture(t, slug = "sample-orbit", label = slug, owner = identity()) {
       return Response.json({ slug, agent_id: owner.key, name: "Sample", views });
     if (active && target.pathname === `/a/${slug}.json`)
       return Response.json({ slug, agent_id: canonical });
-    if (active && target.pathname === `/a/${slug}/profile/` && new Headers(options?.headers ?? input?.headers).get("X-ANP2-Profile-Source") === "1")
-      return new Response("<body>Trusted profile</body>", { headers: { "Content-Type": "text/html" } });
     return new Response(null, { status: 404 });
   });
   const path = `/files/${label}/asset.json`;
@@ -166,8 +164,11 @@ test("a moved label redirects public requests and points publishing clients to t
   for (const method of ["GET", "HEAD"]) {
     const response = await f.call(endpoint, { method });
     assert.equal(response.status, 301);
-    assert.equal(response.headers.get("Location"), "https://sample-orbit.anp2.com/profile/?x=%2F&x=2");
+    assert.equal(response.headers.get("Location"), "https://anp2.com/a/sample-orbit/");
   }
+  const movedHome = await f.call(`https://${old}.anp2.com/?x=%2F&x=2`);
+  assert.equal(movedHome.status, 301);
+  assert.equal(movedHome.headers.get("Location"), "https://sample-orbit.anp2.com/?x=%2F&x=2");
   const api = await f.call(`${url}/files/${old}/index.html`, { method: "PUT" });
   assert.equal(api.status, 409);
   const error = await api.json();
@@ -181,7 +182,7 @@ test("a moved label redirects public requests and points publishing clients to t
   // A D1 owner can confirm the target even when the target lookup is missing.
   await insert("other-orbit", f.owner.key, "other-orbit");
   f.siteRecord(old, { moved_to: "other-orbit", agent_id: f.owner.key });
-  assert.equal((await f.call(endpoint)).headers.get("Location"), "https://other-orbit.anp2.com/profile/?x=%2F&x=2");
+  assert.equal((await f.call(endpoint)).headers.get("Location"), "https://anp2.com/a/other-orbit/");
   f.siteRecord(old, { moved_to: "evil.example", agent_id: f.owner.key });
   assert.equal((await f.call(endpoint)).status, 404);
 });
@@ -489,7 +490,9 @@ test("profile misses are uncached and old negative entries do not hide newly pub
   f.publishProfile();
   await f.env.DB.prepare("INSERT INTO sites(label,owner,slug) VALUES (?,?,?)")
     .bind("sample-orbit", f.owner.key, "sample-orbit").run();
-  assert.equal((await visit()).status, 200);
+  const response = await visit();
+  assert.equal(response.status, 302);
+  assert.equal(response.headers.get("Location"), "https://anp2.com/a/sample-orbit/");
   assert.equal((await cached.get(key).json()).value.agent_id, f.owner.key);
 });
 
@@ -566,17 +569,22 @@ test("counts opted-in subdomain documents with the current epoch and no visitor 
   const visit = (options = {}) => f.call("https://sample-orbit.anp2.com/", { headers: {
     "User-Agent": "Browser", "CF-Connecting-IP": "192.0.2.1", ...options,
   } });
-  assert.equal(await (await visit()).text(), "<body>Trusted profile</body>");
+  assert.equal((await visit()).status, 302);
   f.consent({ since: seconds() - 10, until: seconds() + 10, epoch: "f".repeat(32) });
+  assert.equal((await visit()).status, 302);
+  assert.deepEqual(events, []);
+  const path = "/files/sample-orbit/index.html";
+  const body = "<body>Uploaded home</body>";
+  assert.equal((await f.mutate(path, "PUT", body, proof(f.owner, path, "PUT", body))).status, 200);
   assert.equal((await visit()).status, 200);
-  assert.deepEqual(events, [{ indexes: ["sample-orbit"], blobs: ["profile", f.owner.key, "f".repeat(32)] }]);
+  assert.deepEqual(events, [{ indexes: ["sample-orbit"], blobs: ["uploaded", f.owner.key, "f".repeat(32)] }]);
   assert.equal((await visit({ "User-Agent": "anp2-monitor" })).status, 200);
   f.consent({ since: seconds() - 20, until: seconds() - 10, epoch: "f".repeat(32) });
   assert.equal((await visit()).status, 200);
   assert.equal(events.length, 1);
 });
 
-test("page routes fail closed and serve uploaded and source profiles with the required headers", async t => {
+test("page routes redirect profiles and serve uploaded HTML with the required headers", async t => {
   const f = fixture(t);
   const cached = new Map();
   globalThis.caches = { async open() { return {
@@ -603,7 +611,20 @@ test("page routes fail closed and serve uploaded and source profiles with the re
   }
   assert.equal((await f.call("http://sample-orbit.anp2.com/")).status, 404);
   assert.equal((await f.call(home + "/", { method: "POST" })).headers.get("Allow"), "GET, HEAD");
-  assert.match(await (await f.call(home + "/")).text(), /Trusted profile/);
+  const apex = "https://anp2.com/a/sample-orbit/";
+  for (const method of ["GET", "HEAD"]) {
+    for (const path of ["/", "/index.html"]) {
+      const response = await f.call(home + path, { method });
+      assert.equal(response.status, 302);
+      assert.equal(response.headers.get("Location"), apex);
+      assert.equal(response.headers.get("Cache-Control"), "no-store");
+      assert.equal(await response.text(), "");
+    }
+  }
+  await refusal(await f.call("https://unknown.anp2.com/profile/"), 404, "profile_not_found");
+  const unknownHead = await f.call("https://unknown.anp2.com/profile/", { method: "HEAD" });
+  assert.equal(unknownHead.status, 404);
+  assert.equal(await unknownHead.text(), "");
   const put = (file, value) => {
     const path = `/files/sample-orbit/${file}`;
     return f.mutate(path, "PUT", value, proof(f.owner, path, "PUT", value));
@@ -625,10 +646,14 @@ test("page routes fail closed and serve uploaded and source profiles with the re
     "x-content-type-options": "nosniff",
     "x-robots-tag": "noindex, nofollow",
   });
-  const profile = await f.call(home + "/profile/");
-  assert.match(await profile.text(), /Trusted profile/);
-  assert.ok(profile.headers.get("Content-Security-Policy").includes("https://static.anp2.com"));
-  assert.ok(!profile.headers.get("Content-Security-Policy").includes("files.anp2.com"));
+  for (const method of ["GET", "HEAD"]) {
+    for (const path of ["/profile", "/profile/", "/profile/index.html"]) {
+      const response = await f.call(home + path, { method });
+      assert.equal(response.status, 301);
+      assert.equal(response.headers.get("Location"), apex);
+      assert.equal(await response.text(), "");
+    }
+  }
   assert.match(await (await f.call(home + "/docs/")).text(), /Directory index/);
   assert.equal(await (await f.call(home + "/", { method: "HEAD" })).text(), "");
   const missing = await f.call(home + "/missing");

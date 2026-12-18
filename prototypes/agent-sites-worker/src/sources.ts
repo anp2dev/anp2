@@ -3,6 +3,7 @@ import { clock, fail } from "../../tray-worker/src/http.js";
 import { relay } from "../../tray-worker/src/relay.js";
 import type { Database } from "../../tray-worker/src/platform.js";
 import { isKeyLabel } from "./labels.js";
+import { production } from "./platform.js";
 import type { Sources } from "./platform.js";
 import { matchesLabel, publishHost, validLabel, validSlug } from "./protocol.js";
 import { site, siteConflict } from "./store.js";
@@ -18,7 +19,9 @@ export interface Profile {
   agent_id: string; slug: string; name: string; indexed: boolean;
   views?: { epoch: string; since: number; until: number | null };
 }
-interface MovedSite { agent_id: string; moved_to: string }
+interface MovedSite { agent_id: string; moved_to: string; slug?: string }
+
+export const profileUrl = (slug: string) => `${production.profile}/a/${slug}/`;
 function record(value: unknown) {
   return value && typeof value === "object" ? value as Record<string, unknown> : {};
 }
@@ -67,9 +70,10 @@ export async function siteProfile(sources: Sources, db: Database, label: string,
   if ("moved_to" in page) {
     if (binding) return null;
     const target = await site(db, page.moved_to);
-    if (target) return target.owner === page.agent_id ? page : null;
+    if (target) return target.owner === page.agent_id ? { ...page, slug: target.slug } : null;
     const published = await relaySite(sources, page.moved_to);
-    return published.agent_id === page.agent_id && !published.moved_to ? page : null;
+    if (published.agent_id !== page.agent_id || published.moved_to) return null;
+    return validSlug(published.slug) ? { ...page, slug: published.slug } : page;
   }
   if (binding) return binding.owner === page.agent_id && binding.slug === page.slug ? page : null;
   if (!matchesLabel(label, page.slug, page.agent_id)) return null;
@@ -95,23 +99,4 @@ export async function eligibility(sources: Sources, owner: string) {
       fail(502, "relay_unavailable", "Publishing eligibility is temporarily unavailable. Retry later.");
     return decision.eligible ? true : null;
   }, false) === true;
-}
-
-export async function generatedProfile(sources: Sources, page: Profile, head: boolean) {
-  const store = await cache();
-  const key = cacheKey(`generated-v3/${page.agent_id}/${page.slug}`);
-  const hit = await store?.match(key).catch(() => undefined);
-  if (hit) return hit;
-  const response = await fetch(`${sources.profile}/a/${page.slug}/profile/`, {
-    method: head ? "HEAD" : "GET", redirect: "manual", signal: AbortSignal.timeout(6000),
-    // The apex redirects public visitors to the site; this header asks for the source.
-    headers: { Accept: "text/html", "X-ANP2-Profile-Source": "1" },
-  });
-  if (response.status === 404) return null;
-  if (!response.ok || !/^text\/html\b/i.test(response.headers.get("Content-Type") ?? ""))
-    fail(502, "profile_unavailable", "The generated profile is temporarily unavailable.");
-  if (!head && store) await store.put(key, new Response(response.clone().body, {
-    headers: { "Cache-Control": "max-age=600" },
-  })).catch(() => {});
-  return response;
 }

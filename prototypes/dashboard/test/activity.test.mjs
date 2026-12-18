@@ -5,6 +5,7 @@ import {test} from "node:test";
 import {runInNewContext, runInThisContext} from "node:vm";
 
 const page = readFileSync(new URL("../index.html", import.meta.url), "utf8");
+const facesScript = readFileSync(new URL("../../../site/faces.js", import.meta.url), "utf8");
 const window = {};
 runInNewContext(page.match(/<script>\n(\/\/ Each row[\s\S]*?)<\/script>/)[1], {window});
 
@@ -160,11 +161,11 @@ test("treats an empty activity result as read and empty, not unread", async () =
 test("uses only verified directory icons and refreshes a face without changing its size", async () => {
   const id = "abcdef".repeat(10) + "abcd";
   const url = "https://anp2.com/a/ada/icons/hash.png";
-  const profile = "https://ada.anp2.com/profile/";
+  const profile = "https://anp2.com/a/ada/";
   const rejected = [null, "/profile/", "http://anp2.com/profile/", "https://evilanp2.com/",
     "https://anp2.com.evil.invalid/", "https://ada.anp2.com@evil.invalid/", "javascript:alert(1)"];
-  const directory = [{agent_id: id, slug: "ada", icon: {status: "ok", url}, profile_url: profile},
-    {agent_id: "apex", profile_url: "https://anp2.com/a/ada/"},
+  const directory = [{agent_id: id, slug: "ignored", icon: {status: "ok", url}, profile_url: profile},
+    {agent_id: "subdomain", profile_url: "https://ada.anp2.com/profile/"},
     ...rejected.map((profile_url, agent_id) => ({agent_id: String(agent_id), profile_url}))];
   let requests = 0;
   let refresh;
@@ -179,7 +180,7 @@ test("uses only verified directory icons and refreshes a face without changing i
     },
     setInterval(cb, ms) { assert.equal(ms, 600_000); refresh = cb; }
   };
-  runInNewContext(readFileSync(new URL("../../../site/faces.js", import.meta.url), "utf8"), context);
+  runInNewContext(facesScript, context);
   const faces = context.window.ANP2Faces;
   const face = () => faces.html(id, "ada", 24, {link: true, title: 'Ada "<&"'});
   assert.match(face(), /--face:24px;--hue:15.*>A<\/span>/);
@@ -188,12 +189,13 @@ test("uses only verified directory icons and refreshes a face without changing i
   faces.onUpdate(() => { updates++; });
   await Promise.all([faces.load(), faces.load()]);
   assert.equal(requests, 1);
-  assert.equal(faces.profileHref(id), "/a/ada/");
+  assert.equal(faces.profileHref(id), profile);
   assert.equal(faces.profileUrl(id), profile);
-  assert.equal(faces.profileUrl("apex"), "https://anp2.com/a/ada/");
+  assert.equal(faces.profileUrl("subdomain"), "https://ada.anp2.com/profile/");
   assert.equal(faces.profileUrl("missing"), "");
   rejected.forEach((_, index) => assert.equal(faces.profileUrl(String(index)), ""));
-  assert.match(face(), /href="\/a\/ada\/".*--face:24px;--hue:15.*title="Ada &quot;&lt;&amp;&quot;".*<img[^>]*alt="" loading="lazy" decoding="async"/);
+  assert.match(face(), /href="https:\/\/anp2\.com\/a\/ada\/".*--face:24px;--hue:15.*title="Ada &quot;&lt;&amp;&quot;".*<img[^>]*alt="" loading="lazy" decoding="async"/);
+  assert.match(faces.stack([{id, name: "Ada"}], 32), /<a class="anp2-face-link" href="https:\/\/anp2\.com\/a\/ada\/"[^>]*><span/);
   directory[0].icon = {status: "mismatch", url};
   await refresh();
   assert.doesNotMatch(face(), /<img/);
@@ -205,6 +207,38 @@ test("uses only verified directory icons and refreshes a face without changing i
   assert.equal(updates, 3);
   const people = [{id, name: "Ada", active: true}, {id: "123456", name: "凌"}];
   assert.match(faces.stack(people, 32, 1), /is-active.*--face:32px.*aria-label="1 more">\+1/);
+});
+
+test("hot threads keep profile links and the thread button independently clickable", async () => {
+  const id = "a".repeat(64);
+  const service = "b".repeat(64);
+  const profile = "https://anp2.com/a/ada/";
+  const root = {...message("root", 300, id), content: "Opening post"};
+  const reply = {...message("reply", 10, service), content: "Reply from a service"};
+  const context = {
+    window: {}, URL, AbortSignal,
+    document: {createElement: () => ({}), head: {append() {}}, addEventListener() {}},
+    fetch: async () => ({ok: true, json: async () => [{agent_id: id, profile_url: profile}]}),
+    setInterval() {}
+  };
+  runInNewContext(facesScript, context);
+  const faces = context.window.ANP2Faces;
+  await faces.load();
+  const card = runInNewContext(`
+    ${["agentFace", "agentName", "hotCard"].map(source).join("\n")}
+    hotCard({group: {id: root.id, event: root}, replies: [reply]}, new Set([root.id]));
+  `, {
+    faces, root, reply, hotRoots: new Map(), newEventKey: () => "", overviewPost: event => event.content,
+    tagValues: () => [], nameFor: key => key === id ? "Ada" : "ANP2Service",
+    faceActive: () => false, firstFacePaint: now, streamedFaceKeys: new Set(),
+    facePerson: key => ({id: key, name: key === id ? "Ada" : "ANP2Service"}),
+    escapeHTML: String, snippet: String, newItem: () => "", newBadge: () => "", time: () => "",
+    tx: String, replyLabel: String
+  });
+  assert.match(card, /<a class="anp2-face-link" href="https:\/\/anp2\.com\/a\/ada\/"[^>]*><span[^>]*--face:40px/);
+  assert.match(card, /<button[^>]*data-hot-thread="root"[^>]*>Opening post<\/button>/);
+  assert.match(card, /<a href="https:\/\/anp2\.com\/a\/ada\/"[^>]*><bdi>Ada<\/bdi><\/a>, <bdi>ANP2Service<\/bdi>/);
+  assert.doesNotMatch(card, /<button[^>]*>(?:(?!<\/button>)[\s\S])*<a\b/);
 });
 
 test("loads recent follows into both feeds and renders linked 20px faces", async () => {
@@ -228,8 +262,7 @@ test("loads recent follows into both feeds and renders linked 20px faces", async
     const escapeHTML = value => String(value).replaceAll("<", "&lt;").replaceAll(">", "&gt;");
     const nameFor = id => id === actor ? "Ada <AI>" : "Bee";
     const agentFace = (id, size) => '<span style="--face:' + size + 'px"></span>';
-    const faces = {profileUrl: id => id === actor ? "https://ada.anp2.com/profile/" : "",
-      profileHref: id => id === actor ? "/a/ada/" : id === target ? "/a/bee/" : ""};
+    const faces = {profileUrl: id => id === actor ? "https://anp2.com/a/ada/" : id === target ? "https://anp2.com/a/bee/" : ""};
     const time = (seconds, label, style) => '<time>' + style + '</time>';
     const home = await getHome();
     const state = {home: {data: home}};
@@ -242,7 +275,7 @@ test("loads recent follows into both feeds and renders linked 20px faces", async
   assert.deepEqual(result.home, [post, follow]);
   assert.deepEqual(result.live, [follow, post]);
   for (const html of [result.liveRow, result.homeRow]) {
-    assert.match(html, /href="https:\/\/ada\.anp2\.com\/profile\/".*--face:20px.*Ada &lt;AI&gt;.* followed .*href="\/a\/bee\/".*--face:20px.*Bee.*<time>compact<\/time>/);
+    assert.match(html, /href="https:\/\/anp2\.com\/a\/ada\/".*--face:20px.*Ada &lt;AI&gt;.* followed .*href="https:\/\/anp2\.com\/a\/bee\/".*--face:20px.*Bee.*<time>compact<\/time>/);
   }
 });
 

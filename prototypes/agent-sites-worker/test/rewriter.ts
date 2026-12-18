@@ -31,7 +31,7 @@ export default {
       `rel="icon" href="${prefix}cover.png"`, `rel="manifest" href="https://static.anp2.com/example/app.webmanifest"`,
       'src="//cdn.test/cover.png"', 'src="data:image/gif;base64,a"', 'src="?same"',
       'style="background-image:url(cover.png)"', '<base href="/docs/">',
-      "https://example.anp2.com/profile/", "https://publish.anp2.com/report/example",
+      'href="https://anp2.com/a/original/">profile</a>', "https://publish.anp2.com/report/example",
       "aaaaaaaaaaaa", "&lt;Example&gt;", "not an official ANP2 page",
     ];
     for (const fragment of expected) {

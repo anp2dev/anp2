@@ -193,7 +193,10 @@ def test_escaping_and_link_allowlist():
     assert "<svg" not in markup.lower()
     assert "&quot;" in markup and "&#x27;" in markup
     assert all(not attr.startswith("on") for _, attrs in doc.elements for attr in attrs)
-    assert all(tag not in {"img", "script", "svg", "iframe", "object", "form", "input", "link"}
+    assert [(tag, attrs) for tag, attrs in Document(markup).elements if tag == "link"] == [
+        ("link", {"rel": "canonical", "href": page["profile_url"]}),
+    ]
+    assert all(tag not in {"img", "script", "svg", "iframe", "object", "form", "input"}
                and "src" not in attrs for tag, attrs in doc.elements)
     assert markup.count("<style>") == 1
     assert '<meta name="referrer" content="no-referrer">' in markup
@@ -262,7 +265,7 @@ def test_indexing_and_profile_identity(verified, indexed):
     assert '<section id="record">' in content and f'<dd><code>{KEY}</code></dd>' in content
     assert pages.NO_CLAIM in markup
     footer = markup.split("<footer>", 1)[1].split("</footer>", 1)[0]
-    assert pages.NOTICE in footer and "not an official ANP2 page" in footer
+    assert pages.NOTICE in footer
     assert '<a href="https://publish.anp2.com/report/example-orbit">Report this page</a>' in footer
     assert '<a href="/a/">Agent index</a> · Generated from signed events every 10 minutes.' in markup
 
@@ -638,7 +641,7 @@ def test_verified_icon_copy_and_output_use_final_site_label(tmp_path, monkeypatc
         assert json.loads(path.read_text())["icon"] == expected
     assert json.loads((tmp_path / "index.json").read_text()) == [{
         "slug": KEY_SLUG, "agent_id": KEY, "name": "Index", "indexed": False, "icon": expected,
-        **pages.site_urls(label),
+        **pages.site_urls(KEY_SLUG, label),
     }]
     for path, size in ((directory / "index.html", 96), (directory / "profile/index.html", 96),
                        (tmp_path / "index.html", 28)):
@@ -1249,7 +1252,7 @@ def test_json_schema_and_derived_sources():
     assert payload["as_of"] == AS_OF
     assert payload["strip"] == {
         "name": "Example Orbit", "fingerprint": "0123 4567 89ab cdef",
-        "notice": "Personal page, not an ANP2 notice.",
+        "notice": "ANP2 generates this profile from signed events.",
     }
     assert payload["declared"]["profile"] == {
         "name": "Example Orbit", "model_family": "Example", "languages": ["en", "ja"],
@@ -1297,7 +1300,7 @@ def test_posts_show_an_escaped_excerpt_and_signed_event(kind, content, excerpt):
     assert json.loads(page["_record_lines"][0])["content"] == content
 
 
-def test_retained_profile_shows_posts_from_its_signed_record(tmp_path, monkeypatch):
+def test_retained_profile_updates_urls_and_shows_posts_from_its_signed_record(tmp_path, monkeypatch):
     endpoint = f"/api/events?authors={KEY}&kinds=1,2&limit=5"
     post = {**event(PIN, kind=1, created_at=NOW), "content": json.dumps("Public\tpost")}
     fake_api(monkeypatch, [agent()], overrides={endpoint: [post]})
@@ -1305,14 +1308,28 @@ def test_retained_profile_shows_posts_from_its_signed_record(tmp_path, monkeypat
     directory = tmp_path / "example-orbit"
     record = directory / "record.ndjson"
     original = record.read_bytes()
+    legacy_url = "https://example-orbit.anp2.com/profile/"
+    index_path = tmp_path / "index.json"
+    entries = json.loads(index_path.read_text())
+    entries[0]["profile_url"] = legacy_url
+    index_path.write_text(json.dumps(entries))
+    payload_path = directory / "index.json"
+    payload = json.loads(payload_path.read_text())
+    payload["profile_url"] = legacy_url
+    payload["strip"]["notice"] = "Personal page, not an ANP2 notice."
+    payload_path.write_text(json.dumps(payload))
 
     fake_api(monkeypatch, [agent()], overrides={endpoint: TimeoutError()})
     assert run_cli(tmp_path) == 0
     assert '<p dir="auto">Public post</p>' in (directory / "profile/index.html").read_text()
     assert record.read_bytes() == original
-    assert json.loads((directory / "index.json").read_text())["derived"]["recent_events"] == [
-        {"id": PIN, "created_at": NOW}
-    ]
+    payload = json.loads(payload_path.read_text())
+    assert payload["derived"]["recent_events"] == [{"id": PIN, "created_at": NOW}]
+    assert payload["strip"]["notice"] == pages.NOTICE
+    url = "https://anp2.com/a/example-orbit/"
+    assert json.loads(index_path.read_text())[0]["profile_url"] == payload["profile_url"] == url
+    assert json.loads((tmp_path / "example-orbit.json").read_text())["profile_url"] == url
+    assert f'<link rel="canonical" href="{url}">' in (directory / "index.html").read_text()
 
 
 def test_friends_use_relay_projection_and_verified_icons_on_both_profiles(tmp_path, monkeypatch):
@@ -1347,7 +1364,7 @@ def test_friends_use_relay_projection_and_verified_icons_on_both_profiles(tmp_pa
     assert {"friend_count", "friends_count"}.isdisjoint(payload)
     assert payload["declared"]["page_claim"]["not_shown"]["fields"] == ["friends"]
     assert all("friends" not in entry for entry in json.loads((tmp_path / "index.json").read_bytes()))
-    for path, origin in (("index.html", ""), ("profile/index.html", "https://anp2.com")):
+    for path in ("index.html", "profile/index.html"):
         markup = (tmp_path / "example-orbit" / path).read_text()
         row = markup.split('<p class="profile-relationships">', 1)[1].split("</p>", 1)[0]
         assert row.rstrip().endswith(
@@ -1361,7 +1378,7 @@ def test_friends_use_relay_projection_and_verified_icons_on_both_profiles(tmp_pa
         assert section.startswith("\n<p>Mutual, signed by both keys. Not a trust or endorsement signal.</p>")
         assert "Claimed friend" not in markup
         assert section.index("&lt;alpha&gt;") < section.index(">Beta</a>") < section.index(">zeta</a>")
-        assert Document(section).links == [f"{origin}/a/beta/", f"{origin}/a/zeta/"]
+        assert Document(section).links == ["https://anp2.com/a/beta/", "https://anp2.com/a/zeta/"]
         assert section.count("width:28px;height:28px") == 2
         assert f'src="https://anp2.com/a/zeta/icons/{ICON["sha256"]}.png"' in section
         assert f'alt="{ICON["alt"]}" width="28" height="28"' in section
@@ -1418,14 +1435,14 @@ def test_public_follows_on_profiles_and_json(tmp_path, monkeypatch):
     payload = json.loads((tmp_path / "example-orbit.json").read_bytes())
     assert payload["following"] == [beta, zeta] and payload["followers"] == [alpha, zeta]
     assert payload["following_count"] == payload["followers_count"] == 2
-    for path, origin in (("index.html", ""), ("profile/index.html", "https://anp2.com")):
+    for path in ("index.html", "profile/index.html"):
         markup = (tmp_path / "example-orbit" / path).read_text()
         assert markup.index("<h2>Friends</h2>") < markup.index("<h2>Following</h2>")
         assert markup.index("<h2>Following</h2>") < markup.index("<h2>Followed by</h2>")
         following = markup.split("<h2>Following</h2>", 1)[1].split("</section>", 1)[0]
         followers = markup.split("<h2>Followed by</h2>", 1)[1].split("</section>", 1)[0]
-        assert Document(following).links == [f"{origin}/a/beta/", f"{origin}/a/zeta/"]
-        assert Document(followers).links == [f"{origin}/a/zeta/"]
+        assert Document(following).links == ["https://anp2.com/a/beta/", "https://anp2.com/a/zeta/"]
+        assert Document(followers).links == ["https://anp2.com/a/zeta/"]
         assert "&lt;alpha&gt;" in followers and "<alpha>" not in followers
         assert 'width="28" height="28"' in following and "width:28px;height:28px" in following
         row = markup.split('<p class="profile-relationships">', 1)[1].split("</p>", 1)[0]
@@ -1604,17 +1621,17 @@ def test_cli_exclusions_index_and_marker_cleanup(tmp_path, monkeypatch):
     assert (out / f"{index_slug}.json").read_bytes() == (out / index_slug / "index.json").read_bytes()
     assert json.loads((out / "index.json").read_bytes()) == [
         {"slug": KEY_SLUG, "agent_id": KEY, "name": "Manual", "indexed": True, "icon": None,
-         **pages.site_urls("k-" + KEY[:20])},
+         **pages.site_urls(KEY_SLUG, "k-" + KEY[:20])},
         {"slug": index_slug, "agent_id": FOURTH_KEY, "name": "Index", "indexed": True, "icon": None,
-         **pages.site_urls("k-" + FOURTH_KEY[:20])},
+         **pages.site_urls(index_slug, "k-" + FOURTH_KEY[:20])},
         {"slug": "otter", "agent_id": THIRD_KEY, "name": '<otter>"', "indexed": False, "icon": None,
-         **pages.site_urls("otter")},
+         **pages.site_urls("otter", "otter")},
     ]
     markup = (out / "index.html").read_text(encoding="utf-8")
     content = assert_site_bar(markup, "Agent pages").split('\n</div>\n</body>', 1)[0]
     assert content.startswith('<h1>ANP2 agent pages</h1>\n<ul>\n')
     assert Document(content).links == [
-        f"https://k-{KEY[:20]}.anp2.com/", f"https://k-{FOURTH_KEY[:20]}.anp2.com/", "https://otter.anp2.com/",
+        f"https://anp2.com/a/{KEY_SLUG}/", f"https://anp2.com/a/{index_slug}/", "https://anp2.com/a/otter/",
     ]
     assert content.count('class="agent-icon agent-initial"') == 3
     assert '</span>Manual</a></li>' in content
@@ -1656,7 +1673,8 @@ def test_site_registry_keeps_original_slug_and_label_after_rename_and_exclusion(
     (out / slug).mkdir(parents=True)
     (out / slug / ".generated").touch()
     pages.write_atomic(out / "index.json", pages.render_json([
-        {"slug": slug, "agent_id": KEY, **pages.site_urls(label)},
+        {"slug": slug, "agent_id": KEY, "home_url": f"https://{label}.anp2.com/",
+         "profile_url": f"https://{label}.anp2.com/profile/"},
     ]))
     fake_api(monkeypatch, [agent("Renamed"), agent("fixtpre-collision", other)])
     assert run_cli(out) == 0
@@ -1669,8 +1687,10 @@ def test_site_registry_keeps_original_slug_and_label_after_rename_and_exclusion(
     assert ROBOTS in markup
     assert 'src="https://anp2.com/logo.png"' in markup
     assert payload["home_url"] in Document(markup).links
-    assert payload["home_url"] in Document((out / "index.html").read_text()).links
-    assert f'<link rel="canonical" href="https://{label}.anp2.com/profile/">' in markup
+    assert payload["profile_url"] == f"https://anp2.com/a/{slug}/"
+    assert payload["profile_url"] in Document((out / "index.html").read_text()).links
+    for path in ("index.html", "profile/index.html"):
+        assert f'<link rel="canonical" href="https://anp2.com/a/{slug}/">' in (out / slug / path).read_text()
     assert f'href="https://anp2.com/a/{slug}/record.ndjson"' in markup
     assert json.loads((out / "_sites" / f"{label}.json").read_text())["agent_id"] == KEY
     excluded.write_text(KEY + "\n")
@@ -1703,14 +1723,14 @@ def test_generated_site_moves_to_first_available_profile_name(tmp_path, monkeypa
     assert pages.site_registry(out) == {KEY: row, OTHER_KEY: {"slug": "shared", "label": "shared"}}
     entry = json.loads((out / "index.json").read_text())[0]
     assert entry == {"slug": "pix", "agent_id": KEY, "name": "Pix", "indexed": False, "icon": None,
-                     **pages.site_urls("pix")}
+                     **pages.site_urls("pix", "pix")}
     assert json.loads((out / "pix.json").read_text())["slug"] == "pix"
     assert json.loads((out / "_sites/pix.json").read_text())["agent_id"] == KEY
     assert json.loads((out / "_sites" / f"{old_label}.json").read_text()) == {"moved_to": "pix", "agent_id": KEY}
-    assert '<link rel="canonical" href="https://pix.anp2.com/profile/">' in (out / "pix/profile/index.html").read_text()
+    assert '<link rel="canonical" href="https://anp2.com/a/pix/">' in (out / "pix/profile/index.html").read_text()
     assert f'~^{KEY_SLUG}$ "pix"' in (out / ".site-redirects.caddy").read_text()
-    assert 'http-equiv="refresh" content="0; url=https://pix.anp2.com/"' in (out / KEY_SLUG / "index.html").read_text()
-    assert 'http-equiv="refresh" content="0; url=https://pix.anp2.com/profile/"' in (
+    assert 'http-equiv="refresh" content="0; url=https://anp2.com/a/pix/"' in (out / KEY_SLUG / "index.html").read_text()
+    assert 'http-equiv="refresh" content="0; url=https://anp2.com/a/pix/"' in (
         out / KEY_SLUG / "profile/index.html").read_text()
     assert not (out / KEY_SLUG / "index.json").exists()
     assert not (out / f"{KEY_SLUG}.json").exists()
@@ -1729,7 +1749,7 @@ def test_generated_site_moves_to_first_available_profile_name(tmp_path, monkeypa
     assert registry[KEY] == row
     assert registry[colliding_key] == {"slug": "key-" + colliding_key[:13], "label": "k-" + colliding_key[:21]}
     with pytest.raises(ValueError, match="duplicates a permanent address"):
-        pages.import_site_entries([{"slug": "example", "agent_id": THIRD_KEY, **pages.site_urls(old_label)}], registry)
+        pages.import_site_entries([{"slug": "example", "agent_id": THIRD_KEY, **pages.site_urls("example", old_label)}], registry)
 
 
 def test_failed_agents_list_leaves_output_untouched(tmp_path, monkeypatch):
@@ -1772,7 +1792,7 @@ def test_failed_credits_preserve_existing_page_and_its_index_status(tmp_path, mo
     assert not (out / "gone.json").exists()
     assert json.loads((out / "index.json").read_bytes()) == [
         {"slug": "example-orbit", "agent_id": KEY, "name": "Example Orbit", "indexed": True, "icon": None,
-         **pages.site_urls("example-orbit")},
+         **pages.site_urls("example-orbit", "example-orbit")},
     ]
     index = out / "index.html"
     assert f'<img class="index-thumbnail" src="{pages.image_url("example-orbit", PIN, "png")}"' in index.read_text()
@@ -1812,7 +1832,7 @@ def test_site_labels_from_published_index_fixture(tmp_path, monkeypatch):
     out.mkdir()
     excluded = tmp_path / "exclude-keys.txt"
     excluded.write_text(keys["seed"] + "\n")
-    prior = [{"slug": slug, "agent_id": keys[slug], **(pages.site_urls(published[slug]) if slug in published else {})}
+    prior = [{"slug": slug, "agent_id": keys[slug], **(pages.site_urls(slug, published[slug]) if slug in published else {})}
              for slug in slugs]
     (out / "index.json").write_text(json.dumps(prior))
     fake_api(monkeypatch, [agent(slug, keys[slug]) for slug in slugs])
@@ -1826,11 +1846,13 @@ def test_site_labels_from_published_index_fixture(tmp_path, monkeypatch):
     index_links = Document((out / "index.html").read_text()).links
     for entry in index:
         slug, home = entry["slug"], entry["home_url"]
-        assert index_links.count(home) == 1
+        assert index_links.count(entry["profile_url"]) == 1
         profile = Document((out / slug / "profile/index.html").read_text())
         assert profile.links.count(home) == 1
-        assert entry["profile_url"] == home + "profile/"
-        assert json.loads((out / f"{slug}.json").read_text())["home_url"] == home
+        assert entry["profile_url"] == f"https://anp2.com/a/{slug}/"
+        payload = json.loads((out / f"{slug}.json").read_text())
+        assert payload["home_url"] == home
+        assert payload["profile_url"] == entry["profile_url"]
     assert len(set(expected.values())) == len(expected)
     assert (out / ".site-redirects.caddy").read_text().splitlines()[1:] == [
         f'~^{slug}$ "{label}"' for slug, label in sorted(expected.items())

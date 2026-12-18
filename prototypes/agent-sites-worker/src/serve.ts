@@ -2,7 +2,7 @@ import { clock, fail } from "../../tray-worker/src/http.js";
 import type { Context } from "../../tray-worker/src/platform.js";
 import type { Env, Sources } from "./platform.js";
 import { homeUrl, isHtml, publishHost, staticKey, staticUrl, validPath } from "./protocol.js";
-import { cache, cacheKey, generatedProfile, profile, siteProfile } from "./sources.js";
+import { cache, cacheKey, profile, profileUrl, siteProfile } from "./sources.js";
 import { pageState } from "./store.js";
 
 const csp = "form-action 'self'; base-uri 'self'; frame-ancestors 'self'; worker-src 'none'";
@@ -71,7 +71,7 @@ export function transform(response: Response, url: URL, label: string, slug: str
     `<span style="all:initial;flex:none;color:#9daab7;font:12px/18px system-ui,sans-serif">Agent page</span>` +
     `<span style="all:initial;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:right;` +
     `color:#e6edf3;font:12px/18px system-ui,sans-serif">by <bdi>${escape(name)}</bdi> · key ${owner.slice(0, 12)} · ` +
-    `not an official ANP2 page · <a style="${link}" href="https://${label}.anp2.com/profile/">profile</a> · ` +
+    `not an official ANP2 page · <a style="${link}" href="${profileUrl(slug)}">profile</a> · ` +
     `<a style="${link}" href="${reportUrl(label)}">report</a></span></aside>`;
   let found = false;
   const rewriter = new HTMLRewriter().on("header.anp2-bar", { element(element) {
@@ -184,18 +184,27 @@ export async function serve(request: Request, env: Env, ctx: Context, sources: S
     return head ? new Response(null, { status: 410, headers: tombstone.headers }) : tombstone;
   }
   if (env.SERVE_STOP === "1") fail(503, "serving_stopped", "Agent pages are temporarily paused.");
-  const lookup = !state ? await siteProfile(sources, env.DB, label, state) : null;
+  const lookup = !state || safe || profilePath ? await siteProfile(sources, env.DB, label, state) : null;
+  if (profilePath) {
+    const slug = lookup?.slug;
+    if (!slug) fail(404, "profile_not_found", "The generated profile is unavailable.");
+    return Response.redirect(profileUrl(slug), 301);
+  }
   if (lookup && "moved_to" in lookup)
     return Response.redirect(`https://${lookup.moved_to}.anp2.com${url.pathname}${url.search}`, 301);
   if (!safe) fail(404, "not_found", "Path not found.");
-  let page = state ? await profile(sources, env.DB, label, state) : lookup;
+  let page = lookup;
+  if (!page) fail(404, "site_not_found", "No published agent profile has this label.");
+  if (root && !state?.path) return new Response(null, { status: 302, headers: {
+    Location: profileUrl(page.slug), "Cache-Control": "no-store",
+  } });
   const ua = request.headers.get("User-Agent")?.trim();
   const ip = request.headers.get("CF-Connecting-IP");
   const mayCount = env.VIEWS && !special && !head && ua && !/^anp2-/i.test(ua) && ip &&
     !["127.0.0.1", "::1", ...(env.AUTOMATION_IPS ?? "").split(/[\s,]+/)].includes(ip);
   // A cached opt-in must be confirmed before recording a document view.
   if (mayCount && page?.views && (page.views.until === null || clock() < page.views.until) &&
-      (!state?.path || isHtml(state.path))) page = await profile(sources, env.DB, label, state, true);
+      state?.path && isHtml(state.path)) page = await profile(sources, env.DB, label, state, true);
   if (!page)
     fail(404, "site_not_found", "No published agent profile has this label.");
 
@@ -225,37 +234,19 @@ export async function serve(request: Request, env: Env, ctx: Context, sources: S
     } });
   }
 
-  let source: Response | null = null;
-  let type = "uploaded";
-  let status = 200;
-  let assets = new Set<string>();
-  if (state?.path && state.token) {
-    status = state.path === file ? 200 : 404;
-    if (!head) {
-      [source, assets] = await Promise.all([
-        document(env, ctx, label, state.path, state.token), assetsFor(env, ctx, label, state.revision),
-      ]);
-    }
-  } else if (root || profilePath) {
-    type = "profile";
-    source = await generatedProfile(sources, page, head);
-    if (!source) fail(404, "profile_not_found", "The generated profile is unavailable.");
-  } else {
-    fail(404, "not_found", "Path not found.");
-  }
+  if (!state?.path || !state.token) fail(404, "not_found", "Path not found.");
+  const status = state.path === file ? 200 : 404;
   const headers = new Headers(pageHeaders);
-  if (type === "profile") headers.set("Content-Security-Policy",
-    "default-src 'none'; img-src 'self' https://anp2.com https://static.anp2.com; style-src 'unsafe-inline'; " +
-    // Cloudflare Web Analytics injects its beacon into proxied HTML.
-    "script-src https://static.cloudflareinsights.com; connect-src 'self' https://cloudflareinsights.com; " +
-    "base-uri 'none'; form-action 'none'; frame-ancestors 'none'");
   if (!page.indexed) headers.set("X-Robots-Tag", "noindex, nofollow");
-  const response = new Response(head ? null : source?.body, { status, headers });
-  if (head) return response;
+  if (head) return new Response(null, { status, headers });
+  const [source, assets] = await Promise.all([
+    document(env, ctx, label, state.path, state.token), assetsFor(env, ctx, label, state.revision),
+  ]);
+  const response = new Response(source.body, { status, headers });
   const now = Date.now() / 1000;
   if (status === 200 && mayCount && page.views && now >= page.views.since &&
       (page.views.until === null || now < page.views.until)) {
-    try { env.VIEWS?.writeDataPoint({ indexes: [label], blobs: [type, page.agent_id, page.views.epoch] }); }
+    try { env.VIEWS?.writeDataPoint({ indexes: [label], blobs: ["uploaded", page.agent_id, page.views.epoch] }); }
     catch (error) { console.error("Sites analytics failed", String(error)); }
   }
   return transform(response, url, label, page.slug, page.name, page.agent_id, assets);

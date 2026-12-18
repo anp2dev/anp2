@@ -56,7 +56,7 @@ test("returns the ten newest arrivals first even when the input is unsorted", ()
 const dashboardSource = name => page.match(new RegExp(`^  function ${name}\\([^\\n]*\\) \\{[\\s\\S]*?^  }`, "m"))[0];
 const withProfile = arrival.agent_id;
 const withoutProfile = "b".repeat(64);
-const profile = "https://ada.anp2.com/profile/";
+const profile = "https://anp2.com/a/ada/";
 
 test("renders native profile links and keeps the dashboard fallback for other agents", () => {
   let click;
@@ -134,7 +134,7 @@ test("rechecks the current agent deep link after the directory loads and on hash
     },
     window: {addEventListener(type, listener) { hashchange = listener; }},
     navigate: (view, detail, {write, initial}) => navigations.push([view, detail?.id, write, initial]),
-    paintLiveFeed() {}, paintView() { repaints++; }, paintRail() {}, paintVisitSummary() {}, tickFaces() {}
+    paintLiveFeed() {}, paintView() { repaints++; }, paintRail() {}, paintLatest() {}, paintFeedback() {}, tickFaces() {}
   });
   assert.deepEqual(navigations, [["agents", withProfile, false, true]]);
   assert.deepEqual(redirects, []);

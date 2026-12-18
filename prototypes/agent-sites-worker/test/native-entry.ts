@@ -41,7 +41,8 @@ export default {
     const response = await handle(new Request(url, request), { ...env, DB }, ctx, {
       profile: env.FIXTURE, relay: `${env.FIXTURE}/api`, purgeEndpoint: `${env.FIXTURE}/purge`,
     });
-    response.headers.set("X-Test-D1-Rows-Written", String(rows));
-    return response;
+    const headers = new Headers(response.headers);
+    headers.set("X-Test-D1-Rows-Written", String(rows));
+    return new Response(response.body, { status: response.status, headers });
   },
 };

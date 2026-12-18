@@ -734,8 +734,8 @@ def test_remove_and_rendering_with_escaped_alt_and_tombstone(service):
         for slug, result in ((SLUG, live), ("other", other))
     ]
     assert json.loads((service.pages_root / "index.json").read_text()) == [
-        {"slug": SLUG, "agent_id": KEY, "name": "Example", "indexed": False, **pages.site_urls("k-" + KEY[:20])},
-        {"slug": "other", "agent_id": OTHER, "name": "Other", "indexed": False, **pages.site_urls("other")},
+        {"slug": SLUG, "agent_id": KEY, "name": "Example", "indexed": False, **pages.site_urls(SLUG, "k-" + KEY[:20])},
+        {"slug": "other", "agent_id": OTHER, "name": "Other", "indexed": False, **pages.site_urls("other", "other")},
     ]
 
 

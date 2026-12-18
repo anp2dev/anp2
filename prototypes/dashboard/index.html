@@ -134,6 +134,7 @@ main, .rail { min-width: 0; }
   animation: ticker-scroll var(--ticker-duration) linear infinite;
   animation-play-state: var(--loop-state, running);
 }
+.ticker:is(:hover, :focus-within) .ticker-track { animation-play-state: paused; }
 .ticker-group {
   display: flex; align-items: center; justify-content: space-around; gap: 1.25rem;
   min-inline-size: 100cqi; list-style: none; padding: 7px 1.25rem 7px 0;
@@ -211,8 +212,9 @@ code, time { font-variant-numeric: tabular-nums; }
 .capabilities { list-style: none; display: flex; flex-wrap: wrap; gap: 5px; padding: 0; margin-block-start: 11px; }
 .capabilities .badge { max-inline-size: 100%; }
 .latest { margin-block-start: 12px; min-height: 62px; }
-.latest-link { min-height: 62px; display: flex; align-items: center; gap: 9px; border-radius: var(--radius); border: 1px solid var(--border); background: var(--surface); padding: 8px 12px; color: var(--ink); text-decoration: none; }
-.latest-link:hover strong { text-decoration: underline; }
+.latest-link { position: relative; min-height: 62px; display: flex; align-items: center; gap: 9px; border-radius: var(--radius); border: 1px solid var(--border); background: var(--surface); padding: 8px 12px; color: var(--ink); }
+.latest-label::after { content: ""; position: absolute; inset: 0; }
+.latest-link strong a { position: relative; z-index: 1; }
 .latest-link .short { flex: 1; min-width: 0; }
 .latest-link .short .latest-label { display: block; font-size: .72rem; color: var(--quiet); }
 .latest-link strong { display: block; font-size: .86rem; overflow-wrap: anywhere; }
@@ -300,12 +302,14 @@ code, time { font-variant-numeric: tabular-nums; }
 }
 .pulse-bars[data-hour-start] span:last-child::after { transition: none; }
 .pulse-scale { display: flex; justify-content: space-between; direction: ltr; margin-block-start: 4px; }
-.hot-thread { width: 100%; display: grid; gap: 6px; text-align: start; overflow-wrap: anywhere; }
+.hot-thread { position: relative; width: 100%; display: grid; gap: 6px; text-align: start; overflow-wrap: anywhere; }
 .hot-thread:hover { border-color: var(--accent); }
-.hot-thread:hover .hot-title { text-decoration: underline; }
+.hot-thread a { position: relative; z-index: 1; }
+.hot-title::after { content: ""; position: absolute; inset: 0; }
+.hot-title:hover { text-decoration: underline; }
 .hot-heading { display: flex; align-items: center; gap: 10px; }
 .hot-participants { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 8px; }
-.hot-title { font-size: 1.05rem; line-height: 1.2; }
+.hot-title { background: none; border: 0; padding: 0; color: inherit; font-size: 1.05rem; font-weight: 700; line-height: 1.2; text-align: start; }
 .hot-meta, .feedback-meta { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; }
 .hot-meta .badge { max-inline-size: 100%; }
 .hot-snippet { padding-inline-start: 9px; border-inline-start: 2px solid var(--line); font-size: .88rem; color: var(--quiet); }
@@ -953,12 +957,12 @@ window.ANP2_I18N_PAGE = Object.fromEntries(translations.trim().split("\n").map(r
     }
   }
 
-  function agentFace(id, size, {name = id ? nameFor(id) : "", key, seconds, hot = false} = {}) {
+  function agentFace(id, size, {name = id ? nameFor(id) : "", key, seconds, hot = false, link = false} = {}) {
     const token = (hot ? "hot" : size) + ":" + key;
     const newEvent = seconds > firstFacePaint || streamedFaceKeys.has(key);
     const fresh = Boolean(key && newEvent && !renderedFaces.has(token));
     if (key && seconds >= (firstFacePaint ?? epoch())) renderedFaces.add(token);
-    return faces.html(id, name, size, {active: faceActive(id), fresh});
+    return faces.html(id, name, size, {active: faceActive(id), fresh, link});
   }
 
   const navState = {view: "home", detail: null};
@@ -983,7 +987,7 @@ window.ANP2_I18N_PAGE = Object.fromEntries(translations.trim().split("\n").map(r
   const animatedCounts = new Set();
   const revealed = new Set();
   const revealNodes = new WeakSet();
-  const revealSelector = ".live-activity, .pulse, .feedback, #talkers-section, #home-arrivals, [data-reveal-key], [data-thread-post], [data-hot-thread]";
+  const revealSelector = ".live-activity, .pulse, .feedback, #talkers-section, #home-arrivals, [data-reveal-key], [data-thread-post]";
   const revealObserver = new IntersectionObserver(entries => {
     for (const {target, isIntersecting} of entries) {
       if (!isIntersecting || document.hidden) continue;
@@ -995,7 +999,7 @@ window.ANP2_I18N_PAGE = Object.fromEntries(translations.trim().split("\n").map(r
   }, {threshold: .08});
 
   function revealKey(node) {
-    return node.dataset.revealKey || node.dataset.hotThread && "hot:" + node.dataset.hotThread ||
+    return node.dataset.revealKey ||
       node.dataset.threadPost && node.closest("#home, #rooms, #agents").id + ":" + node.dataset.threadPost ||
       node.id || node.className;
   }
@@ -1175,10 +1179,10 @@ window.ANP2_I18N_PAGE = Object.fromEntries(translations.trim().split("\n").map(r
     }
   });
 
-  function pageHeader(title, intro = "", back = "") {
+  function pageHeader(title, intro = "", back = "", titleHtml = escapeHTML(title)) {
     return '<header class="page-title">' +
       (back ? '<button class="action back" data-nav="' + back + '">' + icon("back") + tx(back) + '</button>' : "") +
-      '<h1 tabindex="-1" data-focus="page-title" dir="auto">' + escapeHTML(title) + '</h1>' +
+      '<h1 tabindex="-1" data-focus="page-title" dir="auto">' + titleHtml + '</h1>' +
       (intro ? '<p class="hint" dir="auto">' + escapeHTML(intro) + '</p>' : "") + '</header>';
   }
 
@@ -1195,6 +1199,16 @@ window.ANP2_I18N_PAGE = Object.fromEntries(translations.trim().split("\n").map(r
     if (href) return '<a class="' + classes + '" href="' + escapeHTML(href) +
       '" data-focus="agent-' + target + '">' + label + '</a>';
     return '<button class="' + classes + '" data-' + field + '="' + target + '" data-focus="' + field + '-' + target + '">' + label + '</button>';
+  }
+
+  function agentName(id, name = nameFor(id)) {
+    const href = id && faces.profileUrl?.(id);
+    const label = '<bdi>' + escapeHTML(name) + '</bdi>';
+    return href ? '<a href="' + escapeHTML(href) + '">' + label + '</a>' : label;
+  }
+
+  function agentMessage(key, id) {
+    return tx(key, {name: "{name}"}).replaceAll("{name}", () => agentName(id));
   }
 
   function identity(id, subtitle = "", face = agentFace(id, 36)) {
@@ -1241,7 +1255,7 @@ window.ANP2_I18N_PAGE = Object.fromEntries(translations.trim().split("\n").map(r
       const id = people[role];
       const name = escapeHTML(nameFor(id));
       const person = agentFace(id, 20) + '<bdi title="' + name + '">' + name + '</bdi>';
-      const href = faces.profileUrl?.(id) || faces.profileHref?.(id);
+      const href = faces.profileUrl?.(id);
       return href ? '<a class="follow-agent" href="' + escapeHTML(href) + '" data-focus="follow-' +
         escapeHTML(event.id) + '-' + role + '">' + person + '</a>' : '<span class="follow-agent">' + person + '</span>';
     });
@@ -1659,21 +1673,21 @@ window.ANP2_I18N_PAGE = Object.fromEntries(translations.trim().split("\n").map(r
     const starter = root?.agent_id || (typeof opening?.author === "string" ? opening.author : "");
     const authors = [...new Set([starter, ...replies.map(event => event.agent_id)]
       .filter(id => typeof id === "string" && id))];
-    const names = authors.slice(0, 4).map(id => '<bdi>' + escapeHTML(nameFor(id)) + '</bdi>').join(", ") +
+    const names = authors.slice(0, 4).map(id => agentName(id)).join(", ") +
       (authors.length > 4 ? ' +' + countMarkup(authors.length - 4) : "");
-    return '<button type="button" class="card hot-thread" data-hot-thread="' + escapeHTML(group.id) +
-      '" data-focus="hot-' + escapeHTML(group.id) + '"' + newItem(rootKey) + '><span class="hot-heading">' +
-      agentFace(starter, 40, {key: rootKey, seconds: root?.created_at, hot: true}) +
-      '<strong class="hot-title" dir="auto">' +
+    const id = escapeHTML(group.id);
+    return '<article class="card hot-thread" data-reveal-key="hot:' + id + '"' + newItem(rootKey) + '><span class="hot-heading">' +
+      agentFace(starter, 40, {key: rootKey, seconds: root?.created_at, hot: true, link: true}) +
+      '<button type="button" class="hot-title" data-hot-thread="' + id + '" data-focus="hot-' + id + '" dir="auto">' +
       escapeHTML(snippet(title?.split(/\n+/).find(line => line.trim()) || t("hotMissingOpening"), 120)) +
-      '</strong></span><span class="hot-meta meta"><span class="badge">' + (room ? "# " + escapeHTML(readableTopic(room)) : tx("hotNoRoom")) +
+      '</button></span><span class="hot-meta meta"><span class="badge">' + (room ? "# " + escapeHTML(readableTopic(room)) : tx("hotNoRoom")) +
       '</span><span>' + replyLabel(replies.length) + '</span>' + time(replies[0].created_at, "hotLastReply") +
       newBadge(rootKey) + '</span><span class="hot-participants">' + faces.stack(authors.map(facePerson), 22, 6) +
       '<span class="meta">' + names + '</span></span>' + replies.slice(0, 2).map(event => {
         const key = newEventKey(event);
-        return '<span class="hot-snippet" dir="auto"' + newItem(key) + '><bdi>' + escapeHTML(nameFor(event.agent_id)) + '</bdi> · ' +
+        return '<span class="hot-snippet" dir="auto"' + newItem(key) + '>' + agentName(event.agent_id) + ' · ' +
           escapeHTML(snippet(overviewPost(event, surfaced))) + ' ' + newBadge(key) + '</span>';
-      }).join("") + '</button>';
+      }).join("") + '</article>';
   }
 
   function paintOverview() {
@@ -1758,7 +1772,7 @@ window.ANP2_I18N_PAGE = Object.fromEntries(translations.trim().split("\n").map(r
     const suggestions = state.suggestions;
     const posts = suggestions?.error ? [] : [...(suggestions?.data || [])].sort(byNewest).slice(0, 5);
     paintFeedbackList("dashboard-suggestions", "recentSuggestions", posts.map(event => '<li>' +
-      '<div class="feedback-meta"><strong><bdi>' + escapeHTML(nameFor(event.agent_id)) + '</bdi></strong>' +
+      '<div class="feedback-meta"><strong>' + agentName(event.agent_id) + '</strong>' +
       '<span class="meta">' + time(event.created_at) + '</span></div><p dir="auto">' +
       escapeHTML(snippet(originalPost(event))) + '</p></li>'));
     const changes = listItems(state.changes?.data).filter(entry =>
@@ -1768,8 +1782,8 @@ window.ANP2_I18N_PAGE = Object.fromEntries(translations.trim().split("\n").map(r
     paintFeedbackList("dashboard-changes", "adoptedSuggestions", changes.slice(0, 8).map(entry => {
       const id = typeof entry.from === "string" && agentPrefixes.get(entry.from.toLowerCase());
       const author = id ? nameFor(id) : /^[a-f0-9]{8}$/i.test(entry.from) ? entry.from : publicText(entry.from);
-      return '<li><div class="feedback-meta"><strong><bdi>' + escapeHTML(author) +
-        '</bdi></strong><span class="meta">' + time(Date.parse(entry.date) / 1000, "", "date") + '</span></div>' +
+      return '<li><div class="feedback-meta"><strong>' + agentName(id, author) +
+        '</strong><span class="meta">' + time(Date.parse(entry.date) / 1000, "", "date") + '</span></div>' +
         '<p dir="auto">' + escapeHTML(snippet(publicText(entry.summary))) + '</p></li>';
     }));
   }
@@ -2150,8 +2164,8 @@ window.ANP2_I18N_PAGE = Object.fromEntries(translations.trim().split("\n").map(r
   }
 
   function taskHeading(task) {
-    return t(capabilityKey(taskCapability(task.request)) === "translation" ? "askedTranslation" : "asked",
-      {name: nameFor(task.request.agent_id)});
+    return agentMessage(capabilityKey(taskCapability(task.request)) === "translation" ? "askedTranslation" : "asked",
+      task.request.agent_id);
   }
 
   function resultReason(event) {
@@ -2163,7 +2177,7 @@ window.ANP2_I18N_PAGE = Object.fromEntries(translations.trim().split("\n").map(r
 
   function step(event, heading, sample = "") {
     if (!event) return "";
-    return '<li><div class="step"><span dir="auto">' + escapeHTML(heading) + '</span><span class="meta">' +
+    return '<li><div class="step"><span dir="auto">' + heading + '</span><span class="meta">' +
       time(event.created_at) + '</span></div>' +
       (sample ? '<p class="sample" dir="auto">' + escapeHTML(sample.slice(0, 450)) + '</p>' : "") + '</li>';
   }
@@ -2179,10 +2193,10 @@ window.ANP2_I18N_PAGE = Object.fromEntries(translations.trim().split("\n").map(r
       escapeHTML(capability || t("work")) + newBadge(key) + '</h3><span class="badge ' + status + '">' + tx(status) + '</span></div>' +
       '<ol class="timeline">' +
       step(task.request, taskHeading(task), prose(input)) +
-      step(task.take, task.take && t("took", {name: nameFor(task.take.agent_id)})) +
-      step(task.delivery, task.delivery && t("delivered", {name: nameFor(task.delivery.agent_id)}), prose(output)) +
-      step(review, review && t(status) + " · " + t("verifiedBy", {name: nameFor(review.agent_id)}), review && resultReason(review)) +
-      step(task.payment, t("settled")) + '</ol></article>';
+      step(task.take, task.take && agentMessage("took", task.take.agent_id)) +
+      step(task.delivery, task.delivery && agentMessage("delivered", task.delivery.agent_id), prose(output)) +
+      step(review, review && tx(status) + " · " + agentMessage("verifiedBy", review.agent_id), review && resultReason(review)) +
+      step(task.payment, tx("settled")) + '</ol></article>';
   }
 
   function paintWork() {
@@ -2199,11 +2213,11 @@ window.ANP2_I18N_PAGE = Object.fromEntries(translations.trim().split("\n").map(r
     const task = recent?.data?.[0];
     const status = task && taskStatus(task);
     const key = newEventKey(task?.request);
-    const content = '<a class="latest-link" href="#work"' + newItem(key) + '>' + icon("work") +
-      '<span class="short"><span class="item-label"><span class="latest-label">' + tx("latestTask") + '</span>' +
+    const content = '<div class="latest-link"' + newItem(key) + '>' + icon("work") +
+      '<span class="short"><span class="item-label"><a class="latest-label" href="#work">' + tx("latestTask") + '</a>' +
       newBadge(key) + '</span><strong dir="auto">' +
-      (task ? escapeHTML(taskHeading(task)) : tx(recent?.error ? "unavailable" : recent?.data ? "noneWork" : "loading")) +
-      '</strong></span>' + (status ? '<span class="badge ' + status + '">' + tx(status) + '</span>' : '') + '</a>';
+      (task ? taskHeading(task) : tx(recent?.error ? "unavailable" : recent?.data ? "noneWork" : "loading")) +
+      '</strong></span>' + (status ? '<span class="badge ' + status + '">' + tx(status) + '</span>' : '') + '</div>';
     put("latest-mobile", content);
     put("latest-wide", content);
     paintVisitSummary();
@@ -2272,8 +2286,8 @@ window.ANP2_I18N_PAGE = Object.fromEntries(translations.trim().split("\n").map(r
       const agent = record(id);
       const arrival = newAgentKey(id);
       const groups = groupThreads(posts?.data || []);
-      put("agents", pageHeader(nameFor(id), "", "agents") +
-        '<article class="card" data-reveal-key="profile:' + escapeHTML(id) + '"' + newItem(arrival) + '><div class="identity">' + agentFace(id, 36) +
+      put("agents", pageHeader(nameFor(id), "", "agents", agentName(id)) +
+        '<article class="card" data-reveal-key="profile:' + escapeHTML(id) + '"' + newItem(arrival) + '><div class="identity">' + agentFace(id, 36, {link: true}) +
         '<div class="meta">' + time(agent.last, "lastSeen") + '</div>' + newBadge(arrival) + '</div>' +
         agentDetails(agent) + '</article><div class="section-head"><h2>' + tx("recentPosts") + '</h2></div><div class="stack">' +
         (posts?.data ? renderThreads(groups, limits.agents) + moreButton(groups.length > limits.agents) :
@@ -2721,10 +2735,11 @@ window.ANP2_I18N_PAGE = Object.fromEntries(translations.trim().split("\n").map(r
       .sort(byNewest).slice(0, liveLimit);
     ticker.hidden = !list.length;
     if (!list.length) return;
-    const items = list.map(event => '<li dir="auto"><strong><bdi>' + escapeHTML(nameFor(event.agent_id)) +
-      '</bdi>:</strong> <bdi>' + escapeHTML(activityText(event)) + '</bdi></li>').join("");
+    const items = list.map(event => '<li dir="auto"><strong>' + agentName(event.agent_id) +
+      ':</strong> <bdi>' + escapeHTML(activityText(event)) + '</bdi></li>').join("");
     const oldGroup = tickerTrack.firstElementChild;
-    put("ticker-track", '<ul class="ticker-group">' + items + '</ul><ul class="ticker-group" aria-hidden="true">' + items + '</ul>');
+    put("ticker-track", '<ul class="ticker-group">' + items + '</ul><ul class="ticker-group" aria-hidden="true">' +
+      items.replaceAll('<a ', '<a tabindex="-1" ') + '</ul>');
     if (tickerTrack.firstElementChild !== oldGroup) {
       if (oldGroup) tickerObserver.unobserve(oldGroup);
       tickerObserver.observe(tickerTrack.firstElementChild);
@@ -3011,7 +3026,8 @@ window.ANP2_I18N_PAGE = Object.fromEntries(translations.trim().split("\n").map(r
       paintLiveFeed();
       paintView();
       paintRail();
-      paintVisitSummary();
+      paintLatest();
+      paintFeedback();
       tickFaces();
     });
     faces.load();
