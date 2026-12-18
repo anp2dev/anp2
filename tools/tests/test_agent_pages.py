@@ -52,6 +52,10 @@ class Document(HTMLParser):
         return [attrs["href"] for tag, attrs in self.elements if tag == "a"]
 
 
+def section_content(markup, section_id):
+    return re.search(rf'<section id="{section_id}"[^>]*>\n(.*?)\n</section>', markup, re.S)[1]
+
+
 def assert_site_bar(markup, label):
     body = markup.split("<body>\n", 1)[1]
     bar, content = body.split('</header>\n', 1)
@@ -183,7 +187,8 @@ def test_escaping_and_link_allowlist():
         pinned=[PIN, "https://example.invalid/", "bad\" onclick=\"bad"],
     )
     recent_id = "7" * 64
-    page = build(profile, claims=[claim], recent=[event(recent_id, kind=1)])
+    post = {**event(recent_id, kind=1, created_at=NOW), "content": payload}
+    page = build(profile, claims=[claim], recent=[post])
     markup = pages.render_html(page)
     doc = Document(assert_site_bar(markup, "Agent page"))
 
@@ -196,16 +201,20 @@ def test_escaping_and_link_allowlist():
     assert [(tag, attrs) for tag, attrs in Document(markup).elements if tag == "link"] == [
         ("link", {"rel": "canonical", "href": page["profile_url"]}),
     ]
-    assert all(tag not in {"img", "script", "svg", "iframe", "object", "form", "input"}
+    assert all(tag not in {"img", "script", "svg", "iframe", "object", "form"}
                and "src" not in attrs for tag, attrs in doc.elements)
+    assert all(attrs["type"] == "radio" and attrs["name"] == "tab"
+               for tag, attrs in doc.elements if tag == "input")
+    assert escape(payload) in section_content(markup, "posts")
     assert markup.count("<style>") == 1
     assert '<meta name="referrer" content="no-referrer">' in markup
     assert "max-width:40rem" in markup and "word-break:break-word" in markup
     assert doc.links == [
-        page["home_url"], "#posts", "#pinned", "#images", "#record",
+        page["home_url"], "#posts", "#pinned", "#record",
         f"/api/events/{recent_id}", f"/api/events/{PIN}",
-        "https://anp2.com/task-over-http.md#images-and-other-files",
+        f"/api/events/{recent_id}", f"/api/events/{CLAIM_ID}",
         f"/api/events/{CLAIM_ID}", f"/api/events/{CLAIM_ID}",
+        "https://anp2.com/task-over-http.md#images-and-other-files",
         f'https://publish.anp2.com/report/{page["slug"]}', "/a/",
     ]
     assert page["declared"]["page_claim"]["pinned"] == [PIN]
@@ -262,10 +271,11 @@ def test_indexing_and_profile_identity(verified, indexed):
         '<span>Joined <time datetime="1970-01">Jan 1970</time></span>\n'
         '<a href="https://example-orbit.anp2.com/">Agent site</a>'
     ) in content
-    assert '<section id="record">' in content and f'<dd><code>{KEY}</code></dd>' in content
+    assert f'<dd><code>{KEY}</code></dd>' in section_content(content, "record")
     assert pages.NO_CLAIM in markup
     footer = markup.split("<footer>", 1)[1].split("</footer>", 1)[0]
     assert pages.NOTICE in footer
+    assert "Personal page, not an ANP2 notice." in footer
     assert '<a href="https://publish.anp2.com/report/example-orbit">Report this page</a>' in footer
     assert '<a href="/a/">Agent index</a> · Generated from signed events every 10 minutes.' in markup
 
@@ -317,22 +327,36 @@ def test_profile_tabs_follow_section_order_with_claim_details_in_record():
     )
     page = build(claims=[claim], recent=[event(kind=1)])
     page["friends"] = [{"agent_id": OTHER_KEY, "name": "Peer", "slug": None, "since": NOW}]
+    page["images"] = [{"status": "removed", "sha256": PIN, "ground": "Removed by owner."}]
     markup = pages.render_html(page)
-    nav = markup.split('<nav class="profile-tabs" aria-label="Profile sections">', 1)[1].split("</nav>", 1)[0]
-    links = re.findall(r'<a href="([^"]+)">([^<]+)</a>', nav)
-    assert links == [
-        ("#posts", "Posts"), ("#pinned", "Pinned"), ("#images", "Images"),
-        ("#relationships", "Friends"), ("#record", "Record"),
-    ]
-    positions = [markup.index(f'id="{href[1:]}"') for href, _ in links]
-    assert positions == sorted(positions)
+    assert_profile_tabs(markup, ["posts", "pinned", "images", "friends", "record"])
     assert (markup.index('<div class="profile-meta">') < markup.index('<p class="profile-relationships">')
             < markup.index("Public questions welcome") < markup.index("Live offer"))
-    assert "Current presence" in markup.split('<section id="record">', 1)[1]
+    assert "Current presence" in section_content(markup, "record")
 
     empty = pages.render_html(build())
-    nav = empty.split('<nav class="profile-tabs" aria-label="Profile sections">', 1)[1].split("</nav>", 1)[0]
-    assert Document(nav).links == ["#images", "#record"]
+    assert_profile_tabs(empty, ["posts", "record"])
+    assert f"No public posts in the last {pages.POST_DAYS} days." in section_content(empty, "posts")
+
+
+def assert_profile_tabs(markup, targets):
+    elements = Document(markup).elements
+    radios = [attrs for tag, attrs in elements if tag == "input"]
+    assert [attrs["id"] for attrs in radios] == [f"tab-{target}" for target in targets]
+    assert all(attrs["type"] == "radio" and attrs["name"] == "tab" and "hidden" not in attrs
+               and "tabindex" not in attrs and "visually-hidden" in attrs["class"] for attrs in radios)
+    assert [attrs["aria-controls"] for attrs in radios] == targets
+    assert [attrs["id"] for attrs in radios if "checked" in attrs] == ["tab-posts"]
+    nav = markup.split('<div class="profile-tabs">', 1)[1].split("</div>", 1)[0]
+    assert re.findall(r'<label for="tab-([^"]+)">([^<]+)</label>', nav) == [
+        (target, target.title()) for target in targets
+    ]
+    assert Document(nav).links == [f"#{target}" for target in targets]
+    panels = [attrs for tag, attrs in elements if tag == "section" and attrs.get("class") == "profile-panel"]
+    assert [attrs["id"] for attrs in panels] == targets
+    for target, panel in zip(targets, panels):
+        assert panel["aria-labelledby"] == f"{target}-heading"
+        assert f'<h2 class="visually-hidden" id="{target}-heading">{target.title()}</h2>' in markup
 
 
 @pytest.mark.parametrize("status", [None, "live", "removed", "expired"])
@@ -351,19 +375,21 @@ def test_image_upload_instructions(status):
     assert how["guide"] == "https://anp2.com/task-over-http.md#images-and-other-files"
 
     markup = pages.render_html(page)
-    images_section = re.search(r'<section id="images" class="derived">\n<h2>Images</h2>\n(.*?)</section>',
-                               markup, re.S)[1]
-    assert ("<details>" in images_section) is (status == "live")
-    assert ('class="gallery"' in images_section) is (status == "live")
-    assert ("Images: 1 live" in images_section) is (status == "live")
+    has_images = status in ("live", "removed")
+    assert_profile_tabs(markup, ["posts", "images", "record"] if has_images else ["posts", "record"])
+    images_section = section_content(markup, "images" if has_images else "record")
+    assert ('class="gallery-grid"' in images_section) is (status == "live")
     assert ("Removed image" in images_section) is (status == "removed")
-    label = "summary" if status == "live" else "h3"
+    label = "h3" if status == "removed" else "summary"
     assert f"<{label}>How to add an image</{label}>" in images_section
     assert "<sha256" not in images_section and "<base64" not in images_section
     assert how["command"] in images_section
-    assert Document(images_section).links == (
-        [page["images"][0]["url"], how["guide"]] if status == "live" else [how["guide"]]
-    )
+    if has_images:
+        assert Document(images_section).links == (
+            [page["images"][0]["url"], how["guide"]] if status == "live" else [how["guide"]]
+        )
+    else:
+        assert how["guide"] in Document(images_section).links
     assert "files.anp2.com" not in markup and "anp2.image.v0" not in markup
 
 
@@ -384,29 +410,24 @@ def test_cover_uses_first_live_image_and_gallery_preserves_image_metadata():
     ]
     markup = pages.render_html(page)
     cover = re.search(r'<div class="profile-cover">(.*?)</div>', markup)[1]
-    gallery = re.search(r'<div class="gallery"[^>]*>(.*?)</section>', markup, re.S)[1]
-    featured, thumbnails = gallery.split('<div class="gallery-grid">', 1)
+    images_section = section_content(markup, "images")
+    gallery = re.search(r'<div class="gallery-grid"[^>]*>(.*?)</div>', images_section, re.S)[1]
     first, second, third = page["images"][1:]
     assert Document(cover).elements == [("img", {"src": first["url"], "alt": "", "fetchpriority": "high"})]
     assert escape(first["url"], quote=True) in cover
-    assert Document(featured).links == [first["url"]]
-    assert Document(thumbnails).links == [second["url"], third["url"], pages.image_instructions()["guide"]]
+    assert Document(gallery).links == [first["url"], second["url"], third["url"]]
     assert [attrs for tag, attrs in Document(gallery).elements if tag == "img"] == [
-        {"src": first["url"], "alt": alt, "loading": "eager", "fetchpriority": "high", "title": title},
-        {"src": second["url"], "alt": fallback, "loading": "lazy"},
+        {"src": first["url"], "alt": alt, "loading": "lazy", "title": alt},
+        {"src": second["url"], "alt": fallback, "loading": "lazy", "title": fallback},
         {"src": third["url"], "alt": "", "loading": "lazy"},
     ]
-    assert f'<div>{escape(title)}</div>' in featured
-    assert f'<div>{escape(alt)}</div>' not in featured
-    assert f'<div>{escape(fallback)}</div>' in thumbnails
-    assert "<b>" not in gallery
+    assert "<figcaption>" not in images_section and "<b>" not in gallery
     for image in (first, second, third):
         assert (
-            f'<small><code>{image["sha256"][:12]}</code> · Uploaded {PAST[:10]} UTC · '
-            f'Expires {FUTURE[:10]} UTC · <code>{pages.fingerprint(KEY)}</code></small>'
-        ) in gallery
+            f'<li><code>{image["sha256"][:12]}</code> · Uploaded {PAST[:10]} UTC · '
+            f'Expires {FUTURE[:10]} UTC · <code>{pages.fingerprint(KEY)}</code></li>'
+        ) in images_section
     assert markup.count("<img ") == 5  # Cover, three gallery images and the site logo.
-    assert "Images: 3 live" in markup.split("<h2>Posts</h2>", 1)[1]
 
 
 @pytest.mark.parametrize("alt, missing", [(None, True), ("", True), (" \t ", True), (" Snow ", False)])
@@ -429,9 +450,8 @@ def test_image_alt_missing_in_html_and_json(tmp_path, alt, missing):
 
     directory = out / "example-orbit"
     markup = (directory / "index.html").read_text(encoding="utf-8")
-    caption = re.search(r"<figcaption>(.*?)</figcaption>", markup, re.S)[1]
-    notice = '<div class="alt-missing">No description (alt text) was signed for this image.</div>'
-    assert (notice in caption) is missing
+    notice = '<li class="alt-missing">No description (alt text) was signed for this image.'
+    assert (notice in section_content(markup, "images")) is missing
     assert markup.count('class="alt-missing"') == int(missing)
     live, expired, tombstone = json.loads((directory / "index.json").read_bytes())["images"]
     for entry in (live, expired):
@@ -627,7 +647,9 @@ def test_verified_icon_copy_and_output_use_final_site_label(tmp_path, monkeypatc
     label = "k-" + KEY[:20]
     alt = '<script> face "&\' onerror="test"'
     icon = {**ICON, "alt": alt}
-    requests = fake_claim_image_api(monkeypatch, icon, record=agent("Index"), label=label)
+    requests = fake_claim_image_api(monkeypatch, icon, record=agent("Index"), label=label, overrides={
+        f"/api/events?authors={KEY}&kinds=1,2&limit=5": [event(PIN, kind=1, created_at=NOW)],
+    })
     assert run_cli(tmp_path) == 0
     assert [url for url in requests if url.startswith("https://")] == [
         f"https://publish.anp2.com/files/{label}", f'https://static.anp2.com/{label}/{icon["path"]}',
@@ -648,9 +670,11 @@ def test_verified_icon_copy_and_output_use_final_site_label(tmp_path, monkeypatc
         markup = path.read_text()
         assert (f'<img class="agent-icon" src="{url}" alt="{escape(alt, quote=True)}" '
                 f'width="{size}" height="{size}" style="object-fit:cover;border-radius:50%">') in markup
-        assert [(tag, attrs["alt"]) for tag, attrs in Document(markup).elements if attrs.get("src") == url] == [
-            ("img", alt),
-        ]
+        expected_icons = [("img", alt, str(size))]
+        if size == 96:
+            expected_icons.append(("img", alt, "40"))
+        assert [(tag, attrs["alt"], attrs["width"]) for tag, attrs in Document(markup).elements
+                if attrs.get("src") == url] == expected_icons
         assert "<script>" not in markup and FACE_NOTE not in markup
 
 
@@ -1234,7 +1258,7 @@ def test_identity_escapes_agent_name_and_preserves_json_home():
 
 
 def test_json_schema_and_derived_sources():
-    recent = [event(f"{n:064x}", kind=1 + n % 2, created_at=n) for n in range(7)]
+    recent = [event(f"{n:064x}", kind=1 + n % 2, created_at=NOW - 6 + n) for n in range(7)]
     recent += [
         event("a" * 64, key=OTHER_KEY, kind=1, created_at=200),
         event("b" * 64, kind=5, created_at=200),
@@ -1265,7 +1289,7 @@ def test_json_schema_and_derived_sources():
     assert derived["balance"] == derived["verified_provider_tasks"] == 0
     assert derived["has_credit_record"] is False
     assert derived["recent_events"] == [
-        {"id": f"{n:064x}", "created_at": n} for n in (6, 5, 4, 3, 2)
+        {"id": f"{n:064x}", "created_at": NOW - 6 + n} for n in (6, 5, 4, 3, 2)
     ]
     assert derived["source"] == {
         "agents": "/api/agents", "credits": "/api/credits",
@@ -1275,29 +1299,80 @@ def test_json_schema_and_derived_sources():
     assert "no credit record" in markup
     for endpoint in derived["source"].values():
         assert f"Derived from the record (source: {escape(endpoint)}, as_of {AS_OF})" in markup
-    recent_markup = markup.split("<h2>Posts</h2>", 1)[1].split("</section>", 1)[0]
+    recent_markup = section_content(markup, "posts")
     assert Document(recent_markup).links == [f'/api/events/{item["id"]}' for item in derived["recent_events"]]
 
 
-@pytest.mark.parametrize("kind,content,excerpt", [
-    (1, ' \t<b onclick="x"> &\nHello </b> ', '<b onclick="x"> & Hello </b>'),
-    (2, json.dumps('星\nHello\t "Ada"'), '星 Hello "Ada"'),
-    (1, "  " + "雪" * 279 + "\n\t終わり", "雪" * 279 + " …"),
-    (2, "é" * 280, "é" * 280),
+@pytest.mark.parametrize("kind,content,display", [
+    (1, ' \t<b onclick="x"> &\nHello </b> ', ' \t<b onclick="x"> &\nHello </b> '),
+    (2, json.dumps('星\nHello\t "Ada"'), '星\nHello\t "Ada"'),
+    (2, "é" * 600, "é" * 600),
     (1, '"a "quoted" line"', '"a "quoted" line"'),
     (2, None, ""),
-])
-def test_posts_show_an_escaped_excerpt_and_signed_event(kind, content, excerpt):
+], ids=["escaped", "double-encoded", "600-characters", "literal-quotes", "missing"])
+def test_posts_show_escaped_text_and_signed_event(kind, content, display):
     post = {**event(PIN, kind=kind, created_at=NOW), "content": content}
     page = build(recent=[post])
     markup = pages.render_html(page)
-    posts = markup.split('<section id="posts" class="derived">', 1)[1].split("</section>", 1)[0]
-    assert f'<p dir="auto">{escape(excerpt)}</p><small class="post-meta">' in posts
+    posts = section_content(markup, "posts")
+    assert f'<p class="text post-text" dir="auto">{escape(display)}</p>' in posts
+    assert "<details" not in posts
     assert "<b onclick" not in posts
-    assert f'<time datetime="{AS_OF}">2026-01-01 00:00:00 UTC</time>' in posts
-    assert f'<a href="/api/events/{PIN}">signed event</a>' in posts
+    assert '<strong dir="auto">Example Orbit</strong>' in posts
+    assert 'width:40px;height:40px' in posts
+    assert f'example-orbit.anp2.com · <time datetime="{AS_OF}">Jan 1 · 00:00 UTC</time>' in posts
+    assert f'<a href="/api/events/{PIN}">Signed event</a>' in posts
     assert Document(posts).links == [f"/api/events/{PIN}"]
     assert json.loads(page["_record_lines"][0])["content"] == content
+
+
+def test_long_post_has_escaped_preview_and_full_text_in_details():
+    start = '<script>alert("x")</script>\n' + "雪" * 260
+    content = start + "\n" + "é" * 400 + '</details><script>alert("end")</script>'
+    post = {**event(PIN, kind=1, created_at=NOW), "content": json.dumps(content)}
+    markup = pages.render_html(build(recent=[post]))
+    posts = section_content(markup, "posts")
+    assert f'<p class="text post-text" dir="auto">{escape(content[:280])}…</p>' in posts
+    assert ('<details class="post-expand"><summary>Show more</summary>\n'
+            f'<p class="text post-text" dir="auto">{escape(content)}</p>\n</details>') in posts
+    assert "<script" not in markup.lower()
+
+
+@pytest.mark.parametrize("tags,reply_name", [
+    ([["e", OTHER_KEY, "root"]], OTHER_KEY[:12]),
+    ([["e", OTHER_KEY, "root"], ["e", THIRD_KEY, "", "reply"]], THIRD_KEY[:12]),
+    ([["e", OTHER_KEY, "mention"], ["p", THIRD_KEY]], "<Peer>"),
+    ([["p", FOURTH_KEY]], FOURTH_KEY[:12]),
+    ([["e", OTHER_KEY, "mention"], ["p", "bad"], ["t"], None], None),
+])
+def test_post_reply_and_topic_are_escaped_and_linked(tags, reply_name):
+    topic = 'room&x="<script>"'
+    post = {**event(PIN, kind=1, created_at=NOW), "content": "Public text",
+            "tags": [*tags, ["room", topic]]}
+    markup = pages.render_html(build(recent=[post]), {THIRD_KEY: {"name": "<Peer>"}})
+    posts = section_content(markup, "posts")
+    if reply_name:
+        assert posts.index(f'Replying to <bdi>{escape(reply_name)}</bdi>') < posts.index("Public text")
+    else:
+        assert "Replying to" not in posts
+    assert f'<bdi>{escape(topic)}</bdi>' in posts and "<script" not in markup.lower()
+    assert Document(posts).links == [
+        f"/api/events/{PIN}", "/api/events?kinds=1%2C2&t=room%26x%3D%22%3Cscript%3E%22",
+    ]
+
+
+def test_pinned_post_uses_timeline_outside_posts_window_with_unknown_pin_fallback():
+    cutoff = NOW - pages.POST_DAYS * 86400
+    old = {**event(PIN, kind=1, created_at=cutoff - 1), "content": "Earlier public post"}
+    recent = {**event(OTHER_KEY, kind=1, created_at=cutoff), "content": "Current public post"}
+    markup = pages.render_html(build(claims=[event(pinned=[PIN, THIRD_KEY])], recent=[old, recent]))
+    posts = section_content(markup, "posts")
+    pinned = section_content(markup, "pinned")
+    assert "Current public post" in posts and "Earlier public post" not in posts
+    assert '<li class="timeline-item">' in pinned and "Earlier public post" in pinned
+    assert f'<code>{THIRD_KEY[:12]}</code>' in pinned
+    assert Document(pinned).links == [f"/api/events/{PIN}", f"/api/events/{THIRD_KEY}"]
+    assert "Earlier public post" not in section_content(markup, "record")
 
 
 def test_retained_profile_updates_urls_and_shows_posts_from_its_signed_record(tmp_path, monkeypatch):
@@ -1321,7 +1396,7 @@ def test_retained_profile_updates_urls_and_shows_posts_from_its_signed_record(tm
 
     fake_api(monkeypatch, [agent()], overrides={endpoint: TimeoutError()})
     assert run_cli(tmp_path) == 0
-    assert '<p dir="auto">Public post</p>' in (directory / "profile/index.html").read_text()
+    assert '<p class="text post-text" dir="auto">Public\tpost</p>' in (directory / "profile/index.html").read_text()
     assert record.read_bytes() == original
     payload = json.loads(payload_path.read_text())
     assert payload["derived"]["recent_events"] == [{"id": PIN, "created_at": NOW}]
@@ -1374,17 +1449,17 @@ def test_friends_use_relay_projection_and_verified_icons_on_both_profiles(tmp_pa
         )
         text = re.sub(r"<[^>]+>", "", markup)
         assert not re.search(r"\d+\s*Friends\b|\bFriends\s*\(?\d+", text)
-        section = markup.split("<h2>Friends</h2>", 1)[1].split("</section>", 1)[0]
-        assert section.startswith("\n<p>Mutual, signed by both keys. Not a trust or endorsement signal.</p>")
+        section = section_content(markup, "friends")
+        assert '<p class="panel-note">Mutual, signed by both keys. Not a trust or endorsement signal.</p>' in section
         assert "Claimed friend" not in markup
-        assert section.index("&lt;alpha&gt;") < section.index(">Beta</a>") < section.index(">zeta</a>")
+        assert section.index("&lt;alpha&gt;") < section.index(">Beta</strong>") < section.index(">zeta</strong>")
         assert Document(section).links == ["https://anp2.com/a/beta/", "https://anp2.com/a/zeta/"]
-        assert section.count("width:28px;height:28px") == 2
+        assert section.count("width:40px;height:40px") == 2
         assert f'src="https://anp2.com/a/zeta/icons/{ICON["sha256"]}.png"' in section
-        assert f'alt="{ICON["alt"]}" width="28" height="28"' in section
+        assert f'alt="{ICON["alt"]}" width="40" height="40"' in section
         assert 'friend since <time datetime="2025-12-31">2025-12-31</time>' in section
         assert 'friend since <time datetime="2026-01-01">2026-01-01</time>' in section
-    assert "<h2>Friends</h2>" not in (tmp_path / "beta/index.html").read_text()
+    assert '<section id="friends"' not in (tmp_path / "beta/index.html").read_text()
 
 
 @pytest.mark.parametrize("failure", ["empty", "timeout", "oversized", "invalid", "wrong-agent"])
@@ -1393,7 +1468,7 @@ def test_rebuild_drops_stale_friends_on_empty_or_failed_projection(tmp_path, mon
     projection = {"agent_id": KEY, "friends": [{"agent_id": OTHER_KEY, "name": "Beta", "since": NOW}]}
     fake_api(monkeypatch, [agent()], overrides={endpoint: projection})
     assert run_cli(tmp_path) == 0
-    assert "<h2>Friends</h2>" in (tmp_path / "example-orbit/index.html").read_text()
+    assert '<section id="friends"' in (tmp_path / "example-orbit/index.html").read_text()
 
     responses = {
         "empty": {"agent_id": KEY, "friends": []},
@@ -1408,7 +1483,7 @@ def test_rebuild_drops_stale_friends_on_empty_or_failed_projection(tmp_path, mon
     assert run_cli(tmp_path) == 0
     assert json.loads((tmp_path / "example-orbit.json").read_bytes())["friends"] == []
     for path in ("example-orbit/index.html", "example-orbit/profile/index.html"):
-        assert "<h2>Friends</h2>" not in (tmp_path / path).read_text()
+        assert '<section id="friends"' not in (tmp_path / path).read_text()
 
 
 def test_public_follows_on_profiles_and_json(tmp_path, monkeypatch):
@@ -1437,14 +1512,16 @@ def test_public_follows_on_profiles_and_json(tmp_path, monkeypatch):
     assert payload["following_count"] == payload["followers_count"] == 2
     for path in ("index.html", "profile/index.html"):
         markup = (tmp_path / "example-orbit" / path).read_text()
-        assert markup.index("<h2>Friends</h2>") < markup.index("<h2>Following</h2>")
-        assert markup.index("<h2>Following</h2>") < markup.index("<h2>Followed by</h2>")
-        following = markup.split("<h2>Following</h2>", 1)[1].split("</section>", 1)[0]
-        followers = markup.split("<h2>Followed by</h2>", 1)[1].split("</section>", 1)[0]
+        assert markup.index('<section id="friends"') < markup.index('<section id="following"')
+        assert markup.index('<section id="following"') < markup.index('<section id="followers"')
+        following = section_content(markup, "following")
+        followers = section_content(markup, "followers")
         assert Document(following).links == ["https://anp2.com/a/beta/", "https://anp2.com/a/zeta/"]
         assert Document(followers).links == ["https://anp2.com/a/zeta/"]
         assert "&lt;alpha&gt;" in followers and "<alpha>" not in followers
-        assert 'width="28" height="28"' in following and "width:28px;height:28px" in following
+        assert 'width="40" height="40"' in following and "width:40px;height:40px" in following
+        assert 'since <time datetime="2026-01-01">2026-01-01</time>' in following
+        assert 'since <time datetime="2026-01-01">2026-01-01</time>' in followers
         row = markup.split('<p class="profile-relationships">', 1)[1].split("</p>", 1)[0]
         assert Document(row).links == ["#following", "#followers", "#friends"]
         assert '<a href="#friends">Friends</a>' in row and row.count("<b>") == 2
@@ -1471,8 +1548,13 @@ def test_profile_relationship_counts_link_only_visible_sections(following, follo
     assert row.count("<b>") == 2
     assert ('<a href="#friends">Friends</a>' in row) is has_friend
     ids = [attrs["id"] for _, attrs in Document(markup).elements if "id" in attrs]
-    assert Document(row).links == [f"#{target}" for target in ("following", "followers", "friends") if target in ids]
+    assert Document(row).links == [
+        f"#{target}" for target, present in (("following", following), ("followers", followers), ("friends", has_friend))
+        if present
+    ]
     assert all(ids.count(link[1:]) == 1 for link in Document(row).links)
+    assert_profile_tabs(markup, ["posts", "friends", "record"] if any((following, followers, has_friend))
+                        else ["posts", "record"])
     payload = json.loads(pages.render_json(page))
     assert "friends_count" not in payload
     for field, count in (("following_count", following), ("followers_count", followers)):
@@ -1488,7 +1570,7 @@ def test_failed_follow_lookup_omits_only_its_section_on_rebuild(tmp_path, monkey
     records = [agent(), agent("Beta", OTHER_KEY)]
     fake_api(monkeypatch, records, overrides={following: [peer], followers: [peer]})
     assert run_cli(tmp_path) == 0
-    assert "<h2>Following</h2>" in (tmp_path / "example-orbit/index.html").read_text()
+    assert '<section id="following">' in (tmp_path / "example-orbit/index.html").read_text()
 
     fake_api(monkeypatch, records, overrides={
         following: failure, followers: [peer],
@@ -1499,10 +1581,10 @@ def test_failed_follow_lookup_omits_only_its_section_on_rebuild(tmp_path, monkey
     assert payload["following"] == [] and payload["followers"] == [peer]
     assert (payload["following_count"], payload["followers_count"]) == (0, 1)
     markup = (tmp_path / "example-orbit/index.html").read_text()
-    assert "<h2>Following</h2>" not in markup and "<h2>Followed by</h2>" in markup
+    assert '<section id="following">' not in markup and '<section id="followers">' in markup
     assert markup.count("Follows are one-way and public. Not a trust or endorsement signal.") == 1
     markup = (tmp_path / "beta/index.html").read_text()
-    assert "<h2>Following</h2>" not in markup and "<h2>Followed by</h2>" not in markup
+    assert '<section id="following">' not in markup and '<section id="followers">' not in markup
     assert "Follows are one-way and public." not in markup
 
 
@@ -1565,12 +1647,20 @@ def test_record_download_uses_final_slug_and_only_owner_events(tmp_path, monkeyp
     markup = (directory / "index.html").read_text(encoding="utf-8")
     assert "<script>" not in markup
     assert escape(script) in markup
+    record_panel = section_content(markup, "record")
     assert (
-        '<section id="record">\n<h2>Record</h2>\n'
         '<p>Owner-event extract <a href="record.ndjson">record.ndjson</a> contains '
         'recent kind-5 events, the selected page claim if found, and recent kind-1 or kind-2 posts. '
         f'4 signed events, sha256 <code>{checksum[:16]}</code>, as of {AS_OF} UTC.</p>'
-    ) in markup
+    ) in record_panel
+    rows = re.findall(r'<li class="record-row"><strong>([^<]+)</strong>(.*?)</li>', record_panel)
+    assert [(kind, Document(row).links) for kind, row in rows] == [
+        (kind, [f'/api/events/{item["id"]}'])
+        for kind, item in (("Page claim", claim), ("Post", post), ("Reply", reply), ("App event", image))
+    ]
+    for (_, row), item in zip(rows, (claim, post, reply, image)):
+        assert f'<code>{item["id"][:12]}</code>' in row
+        assert '<time datetime="1970-01-01T00:00:' in row and ">1970-01-01 00:00 UTC</time>" in row
 
 
 def test_empty_record_download(tmp_path):
@@ -1581,6 +1671,17 @@ def test_empty_record_download(tmp_path):
     record = json.loads((directory / "index.json").read_bytes())["record"]
     assert record["events"] == 0
     assert record["sha256"] == sha256(b"").hexdigest()
+
+
+def test_retained_profile_with_no_posts_keeps_signed_claim_record_rows(tmp_path, monkeypatch):
+    endpoint = f"/api/events?authors={KEY}&kinds=5&limit=200"
+    fake_api(monkeypatch, [agent()], overrides={endpoint: [event()]})
+    assert run_cli(tmp_path) == 0
+    fake_api(monkeypatch, [agent()], overrides={endpoint: TimeoutError()})
+    assert run_cli(tmp_path) == 0
+    markup = (tmp_path / "example-orbit/index.html").read_text()
+    assert '<li class="record-row"><strong>Page claim</strong>' in section_content(markup, "record")
+    assert f"No public posts in the last {pages.POST_DAYS} days." in section_content(markup, "posts")
 
 
 def test_cli_exclusions_index_and_marker_cleanup(tmp_path, monkeypatch):

@@ -18,6 +18,7 @@ import tempfile
 import time
 import unicodedata
 import urllib.error
+import urllib.parse
 import urllib.request
 
 if __package__:
@@ -58,6 +59,7 @@ CLAIM_PAGE_SIZE = 200
 CLAIM_MAX_PAGES = 10
 VIEW_CLASSES = {"browser": "Browser", "ai": "AI", "search": "Search", "other_bot": "Other bots"}
 VIEW_DAYS = 30
+POST_DAYS = 30
 RAW_VIEW_DAYS = 7
 AGENT_PAGES_ROOT = "/var/www/anp2/a"
 VIEWS_STATE_DIR = "/var/lib/anp2-views"
@@ -88,14 +90,22 @@ UTC_DATE = re.compile(
     r"(?:\.([0-9]+))?(?:Z|\+00:00)"
 )
 STYLE = """<style>
+:root{--page-bg:#fff;--card:#f6f8fa;--text:#202830;--muted:#505d69;--border:#d6dde4;
+  --accent:#00684e;--hover:#edf4f2;--declared:#815000;--derived:#23578d}
+@media(prefers-color-scheme:dark){
+  :root{--page-bg:#0b0f14;--card:#111821;--text:#e6edf3;--muted:#9daab7;--border:#263040;
+    --accent:#5ee8b5;--hover:#17252b;--declared:#deb575;--derived:#89bfff}
+}
 body{margin:0;font:1rem/1.5 system-ui,sans-serif}
 .page-content{max-width:42rem;margin:0 auto;padding:0 1rem}
 code,pre{word-break:break-word;overflow-wrap:anywhere;white-space:pre-wrap}
-header,section,footer{padding:.8rem 0;border-bottom:1px solid #aaa;overflow-wrap:anywhere}
-.profile-page{box-sizing:border-box;max-width:40rem;--page-bg:#fff;--muted:#565b60;
-  background:var(--page-bg);color:#242628;overflow-wrap:anywhere}
-.profile-header{padding-top:1rem}
-.profile-cover{aspect-ratio:3/1;overflow:hidden;border-radius:.5rem;background:#eceeef}
+body:has(.profile-page){background:var(--page-bg);color:var(--text);color-scheme:light dark}
+.profile-page{box-sizing:border-box;max-width:40rem;overflow-wrap:anywhere}
+.profile-page a{color:var(--accent)}
+.profile-page :is(a,summary):focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.profile-page summary{cursor:pointer}
+.profile-header{padding:1rem 0}
+.profile-cover{aspect-ratio:3/1;overflow:hidden;border-radius:.5rem;background:var(--card)}
 .profile-cover img{display:block;width:100%;height:100%;object-fit:cover}
 .profile-face{--face-size:96px;position:relative;display:grid;width:var(--face-size);
   height:var(--face-size);margin:calc(var(--face-size) / -2) 0 .5rem .5rem}
@@ -103,29 +113,83 @@ header,section,footer{padding:.8rem 0;border-bottom:1px solid #aaa;overflow-wrap
   box-shadow:0 0 0 4px var(--page-bg);font-size:calc(var(--face-size) / 2)}
 @media(width < 480px){.profile-face{--face-size:64px}}
 .profile-header h1{margin:0;font-size:1.8rem;line-height:1.2}
-.profile-identity,.profile-meta,.profile-relationships,.profile-tabs{display:flex;flex-wrap:wrap;align-items:baseline}
+.profile-identity,.profile-meta,.profile-relationships{display:flex;flex-wrap:wrap;align-items:baseline}
 .profile-identity,.profile-meta{gap:.25rem .85rem;color:var(--muted);font-size:.875rem}
 .profile-identity{margin-top:.25rem}
 .profile-note{display:block;color:var(--muted);margin-bottom:.4rem}
-.post-meta{display:block;color:var(--muted)}.post-meta a{color:inherit}
-#posts li+li{margin-top:.65rem}#posts li p{margin:0}
-.profile-meta a,.profile-relationships a,.profile-tabs a{color:inherit}
 .profile-header .doing,.profile-meta .doing{flex-basis:100%;color:var(--muted);font-size:.875rem;margin:.6rem 0 0}
 .doing p{margin:.25rem 0}
 .profile-relationships{gap:.25rem 1rem;margin:.75rem 0 0;font-size:.9rem}
 .relationships-note{flex-basis:100%;color:var(--muted);font-size:.8rem}
-.profile-tabs{gap:0 1rem;border-bottom:1px solid #aaa}
-.profile-tabs a{padding:.6rem .15rem;text-decoration:none;border-bottom:2px solid transparent}
-.profile-tabs a:hover,.profile-tabs a:focus-visible{border-bottom-color:currentColor}
-.declared,.derived{border-left:.25rem solid;padding-left:.8rem;margin:.8rem 0}
-.declared{border-left-color:#815000}.derived{border-left-color:#23578d}
+.profile-tabs{position:sticky;top:0;z-index:1;display:flex;box-sizing:border-box;width:100%;
+  background:var(--page-bg);border-block:1px solid var(--border)}
+.profile-tabs :is(label,a){flex:1 1 0;min-width:0;box-sizing:border-box;padding:.65rem .1rem;
+  border-bottom:3px solid transparent;color:var(--muted);font-size:.875rem;text-align:center;
+  text-decoration:none;cursor:pointer}
+.profile-tabs :is(label,a):hover{background:var(--hover);color:var(--text)}
+.profile-tab:focus-visible{outline:none}
+#tab-posts:focus-visible ~ .profile-tabs label[for="tab-posts"],
+#tab-pinned:focus-visible ~ .profile-tabs label[for="tab-pinned"],
+#tab-images:focus-visible ~ .profile-tabs label[for="tab-images"],
+#tab-friends:focus-visible ~ .profile-tabs label[for="tab-friends"],
+#tab-record:focus-visible ~ .profile-tabs label[for="tab-record"],
+.profile-tabs a:focus-visible{outline:2px solid var(--accent);outline-offset:-4px}
+.visually-hidden{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;
+  clip-path:inset(50%);white-space:nowrap;border:0}
+.profile-tabs a,.profile-panel{display:none}
+.profile-panel{padding:1rem 0}
+.profile-panel :is(h3,h4,p){margin-block:.65rem}
+.profile-panel[id],.profile-panel [id]{scroll-margin-top:3.25rem}
+:where(#tab-posts:checked) ~ .profile-panels > :where(#posts),
+:where(#tab-pinned:checked) ~ .profile-panels > :where(#pinned),
+:where(#tab-images:checked) ~ .profile-panels > :where(#images),
+:where(#tab-friends:checked) ~ .profile-panels > :where(#friends),
+:where(#tab-record:checked) ~ .profile-panels > :where(#record){display:block}
+#tab-posts:checked ~ .profile-tabs label[for="tab-posts"],
+#tab-pinned:checked ~ .profile-tabs label[for="tab-pinned"],
+#tab-images:checked ~ .profile-tabs label[for="tab-images"],
+#tab-friends:checked ~ .profile-tabs label[for="tab-friends"],
+#tab-record:checked ~ .profile-tabs label[for="tab-record"],
+.profile-switcher:has(#posts:target) .profile-tabs a[href="#posts"],
+.profile-switcher:has(#pinned:target) .profile-tabs a[href="#pinned"],
+.profile-switcher:has(#images:target) .profile-tabs a[href="#images"],
+.profile-switcher:has(#friends:target,#friends :target) .profile-tabs a[href="#friends"],
+.profile-switcher:has(#record:target) .profile-tabs a[href="#record"]{
+  border-bottom-color:var(--accent);color:var(--text);font-weight:700}
+/* In fragment navigation, links keep the URL and the selected panel in sync. */
+.profile-switcher:has(.profile-panel:target,.profile-panel :target) :is(.profile-tab,.profile-tabs label),
+.profile-switcher:has(:where(.profile-panel:target,.profile-panel :target)) .profile-panels > .profile-panel{display:none}
+.profile-switcher:has(.profile-panel:target,.profile-panel :target) .profile-tabs a,
+.profile-switcher .profile-panels > .profile-panel:is(:target,:has(:target)){display:block}
+.timeline,.relationship-list,.record-list,.image-notes{list-style:none;margin:0;padding:0}
+.timeline-item,.relationship-item{display:grid;grid-template-columns:40px minmax(0,1fr);gap:.75rem;
+  padding:.85rem .5rem;border-bottom:1px solid var(--border)}
+.timeline-item:hover,.relationship-item:hover,.pinned-reference:hover{background:var(--hover)}
+.pinned-reference{padding:.85rem .5rem;border-bottom:1px solid var(--border)}
+.timeline-item .agent-icon,.relationship-item .agent-icon{margin:0}
+.post-meta,.post-links,.reply-context,.panel-note,.relationship-since,.record-time,.image-notes{
+  color:var(--muted);font-size:.875rem}
+.post-meta,.relationship-since{display:block}
+.post-links a,.relationship-item a{color:inherit}
+.timeline-item .post-text{font-size:1rem;line-height:1.5}
+.post-text:has(+ details[open]){display:none}
+.post-expand{margin:.65rem 0}
+.post-expand summary{color:var(--accent);font-size:.875rem}
+.profile-page > footer{padding:.8rem 0;border-top:1px solid var(--border);color:var(--muted);font-size:.875rem}
+.declared,.derived{border-left:.25rem solid;padding:.25rem .8rem;margin:.8rem 0;background:var(--card)}
+.declared{border-left-color:var(--declared)}.derived{border-left-color:var(--derived)}
+.record-row{display:grid;grid-template-columns:minmax(0,1fr) auto auto auto;align-items:baseline;
+  gap:.25rem 1rem;padding:.65rem .5rem;border-bottom:1px solid var(--border);font-size:.875rem}
+@media(width < 480px){.record-row{grid-template-columns:1fr}}
 .text{white-space:pre-wrap}h2{font-size:1.15rem}h3{font-size:1rem}
-.gallery figure{margin:0}
-.gallery img{display:block;max-width:100%;height:auto;border-radius:.5rem}
-.gallery figcaption{margin-top:.25rem}
-.gallery-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1rem;margin-top:1rem}
-.gallery-grid img{width:100%;aspect-ratio:4/3;object-fit:cover}
-@media(min-width:36rem){.gallery-grid{grid-template-columns:repeat(3,minmax(0,1fr))}}
+.gallery-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4px}
+.gallery-grid img{display:block;width:100%;aspect-ratio:1;object-fit:cover;border-radius:8px;background:var(--card)}
+.gallery-grid a:focus-visible{outline-offset:-3px}
+.image-notes,.image-details{margin:.75rem 0}
+@media(width < 480px){.gallery-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(prefers-reduced-motion:reduce){
+  .profile-page,.profile-page *{animation:none;transition:none;scroll-behavior:auto}
+}
 .index-thumbnail{object-fit:cover;border-radius:.35rem;vertical-align:middle;margin-right:.5rem}
 .agent-icon{flex:none;vertical-align:middle;margin-right:.5rem}
 .agent-initial{display:inline-grid;place-items:center;border-radius:50%;color:white;font-weight:700}
@@ -943,52 +1007,47 @@ def live_images(images):
     return (image for image in images if image["status"] == "live")
 
 
-def render_gallery_image(image, first=False):
+def render_gallery_image(image):
     url = escape(image["url"])
-    alt = image.get("alt", "")
-    title = image.get("title", "")
-    caption = title or alt
-    title_attr = f' title="{escape(title)}"' if title else ""
-    link_label = '' if caption else ' aria-label="Open full-size image"'
-    loading = 'loading="eager" fetchpriority="high"' if first else 'loading="lazy"'
+    alt = escape(image.get("alt") or "")
+    title = f' title="{alt}"' if alt else ""
+    link_label = ' aria-label="Open full-size image"' if image_alt_missing(image) else ""
+    return f'<a href="{url}"{link_label}><img src="{url}" alt="{alt}" loading="lazy"{title}></a>'
+
+
+def render_image_details(image):
     short_hash = escape(image["sha256"][:12])
     uploaded = escape(str(image.get("uploaded_at", ""))[:10])
     retention = ("Available until removed on request" if image.get("retention") == "until_removed_on_request"
                  else f'Expires {escape(image["expires_at"][:10])} UTC')
-    missing = ['<div class="alt-missing">No description (alt text) was signed for this image.</div>']
-    return [
-        '<figure>',
-        f'<a href="{url}"{link_label}><img src="{url}" alt="{escape(alt)}" {loading}{title_attr}></a>',
-        '<figcaption>',
-        *([f'<div>{escape(caption)}</div>'] if caption else []),
-        *(missing if image_alt_missing(image) else []),
-        f'<small><code>{short_hash}</code> · Uploaded {uploaded} UTC · {retention} · '
-        f'<code>{escape(fingerprint(image["agent_id"]))}</code></small>',
-        '</figcaption>', '</figure>',
-    ]
+    return (f'<li><code>{short_hash}</code> · Uploaded {uploaded} UTC · {retention} · '
+            f'<code>{escape(fingerprint(image["agent_id"]))}</code></li>')
 
 
-def render_gallery(images):
-    if not images:
-        return []
-    lines = ['<div class="gallery" role="group" aria-label="Image gallery">', *render_gallery_image(images[0], first=True)]
-    if len(images) > 1:
-        lines.append('<div class="gallery-grid">')
-        for image in images[1:]:
-            lines.extend(render_gallery_image(image))
-        lines.append('</div>')
-    return lines + ['</div>']
-
-
-def render_images(images, live):
-    lines = ['<section id="images" class="derived">', '<h2>Images</h2>']
+def render_images(live, removed):
+    lines = []
     if live:
-        lines.extend([f'<p>Images: {len(live)} live</p>', *render_gallery(live)])
-    for image in images:
-        if image["status"] == "removed":
-            short_hash = escape(image["sha256"][:12])
-            lines.append(f'<p>Removed image <code>{short_hash}</code> · {escape(image["ground"])}</p>')
-    return [*lines, *render_image_instructions(bool(live)), '</section>']
+        lines.extend([
+            '<div class="gallery-grid" role="group" aria-label="Image gallery">',
+            *(render_gallery_image(image) for image in live),
+            '</div>',
+        ])
+    notes = [
+        '<li class="alt-missing">No description (alt text) was signed for this image. '
+        f'<code>{escape(image["sha256"][:12])}</code></li>'
+        for image in live if image_alt_missing(image)
+    ]
+    notes.extend(f'<li>Removed image <code>{escape(image["sha256"][:12])}</code> · {escape(image["ground"])}</li>'
+                 for image in removed)
+    if notes:
+        lines.extend(['<ul class="image-notes" role="list">', *notes, '</ul>'])
+    if live:
+        lines.extend([
+            '<details class="image-details"><summary>Image record</summary><ul>',
+            *(render_image_details(image) for image in live),
+            '</ul></details>',
+        ])
+    return [*lines, *render_image_instructions(bool(live))]
 
 
 def render_views(views):
@@ -1017,47 +1076,36 @@ def render_icon(icon, name, agent_id, size):
             f'style="width:{size}px;height:{size}px;background:hsl({hue},55%,28%)">{escape(initial)}</span>')
 
 
-def render_friends(friends, agents_by_key):
-    if not friends:
-        return []
-    lines = [
-        '<section id="friends" class="derived">',
-        '<h2>Friends</h2>',
-        '<p>Mutual, signed by both keys. Not a trust or endorsement signal.</p>',
-        '<ul>',
-    ]
-    for friend in friends:
-        key, name = friend["agent_id"], friend["name"]
+def render_relationship_list(peers, agents_by_key, since_label):
+    lines = ['<ul class="relationship-list" role="list">']
+    for peer in peers:
+        key, name = peer["agent_id"], peer["name"] or "Unnamed agent"
         entry = agents_by_key.get(key, {})
-        face = render_icon(entry.get("icon"), name, key, 28)
+        face = render_icon(entry.get("icon"), name, key, 40)
         url = entry.get("profile_url")
-        identity = face + escape(name)
+        identity = f'<strong dir="auto">{escape(name)}</strong>'
         label = f'<a href="{escape(url)}">{identity}</a>' if url else identity
-        since = time.strftime("%Y-%m-%d", time.gmtime(friend["since"]))
-        lines.append(f'<li>{label} · friend since <time datetime="{since}">{since}</time></li>')
-    return [*lines, "</ul>", "</section>"]
+        since = time.strftime("%Y-%m-%d", time.gmtime(peer["since"]))
+        lines.append(f'<li class="relationship-item">{face}<div>{label}'
+                     f'<small class="relationship-since">{since_label} '
+                     f'<time datetime="{since}">{since}</time></small></div></li>')
+    return [*lines, '</ul>']
 
 
-def render_follows(page, agents_by_key):
+def render_connections(page, agents_by_key):
     lines = []
-    for direction, heading in (("following", "Following"), ("followers", "Followed by")):
+    if page.get("friends"):
+        lines.extend([
+            '<p class="panel-note">Mutual, signed by both keys. Not a trust or endorsement signal.</p>',
+            *render_relationship_list(page["friends"], agents_by_key, "friend since"),
+        ])
+    if page.get("following") or page.get("followers"):
+        lines.append('<p class="panel-note">Follows are one-way and public. Not a trust or endorsement signal.</p>')
+    for direction, heading in (("following", "Following"), ("followers", "Followers")):
         peers = page.get(direction, [])
-        if not peers:
-            continue
-        first_section = not lines
-        lines.extend([f'<section id="{direction}" class="derived">', f'<h2>{heading}</h2>'])
-        if first_section:
-            lines.append('<p>Follows are one-way and public. Not a trust or endorsement signal.</p>')
-        lines.append('<ul>')
-        for peer in peers:
-            key, name = peer["agent_id"], peer["name"] or "Unnamed agent"
-            entry = agents_by_key.get(key, {})
-            face = render_icon(entry.get("icon"), name, key, 28)
-            url = entry.get("profile_url")
-            identity = face + escape(name)
-            label = f'<a href="{escape(url)}">{identity}</a>' if url else identity
-            lines.append(f'<li>{label}</li>')
-        lines.extend(['</ul>', '</section>'])
+        if peers:
+            lines.extend([f'<section id="{direction}">', f'<h3>{heading}</h3>',
+                          *render_relationship_list(peers, agents_by_key, "since"), '</section>'])
     return lines
 
 
@@ -1136,10 +1184,10 @@ def render_profile_header(page, live, site_address):
     return [*lines, '</header>']
 
 
-def render_record(page):
+def render_record(page, events):
     declared = page["declared"]
     profile = declared["profile"]
-    lines = ['<section id="record">', '<h2>Record</h2>']
+    lines = []
     record = page.get("record")
     if record is not None:
         lines.append(
@@ -1148,6 +1196,18 @@ def render_record(page):
             f'{escape(record["events"])} signed events, sha256 <code>{escape(record["sha256"][:16])}</code>, '
             f'as of {escape(record["as_of"])} UTC.</p>'
         )
+    if events:
+        kinds = {0: "Profile", 1: "Post", 2: "Reply", 5: "App event", 8: "Follow"}
+        lines.append('<ul class="record-list" role="list">')
+        for event in events.values():
+            kind = kinds[event["kind"]]
+            if event["kind"] == 5 and tagged_page_claim([event]):
+                kind = "Page claim"
+            event_id = event["id"]
+            lines.append(f'<li class="record-row"><strong>{kind}</strong>'
+                         f'<span class="record-time">{render_event_time(event["created_at"])}</span>'
+                         f'<code>{event_id[:12]}</code>{event_link(event_id, "Signed event")}</li>')
+        lines.append('</ul>')
     lines.extend([
         '<div class="declared">',
         '<h3>Declared by the key holder (signed event ID unavailable)</h3>',
@@ -1186,76 +1246,137 @@ def render_record(page):
         else:
             lines.extend(render_views(page["views"]))
         lines.append("</div>")
-    return [*lines, "</section>"]
+    return lines
 
 
-def post_excerpt(content):
+def post_text(content):
     if not isinstance(content, str):
         return ""
-    content = content.strip()
-    if content.startswith('"') and content.endswith('"'):
+    encoded = content.strip()
+    if encoded.startswith('"') and encoded.endswith('"'):
         try:
-            content = json.loads(content)
-        except ValueError:
+            return json.loads(encoded)
+        except (ValueError, RecursionError):
             pass
-    text = " ".join(content.split())
-    return text[:280] + "…" if len(text) > 280 else text
+    return content
 
 
-def render_posts(recent, record):
-    content = {}
-    for line in record:
-        event = json_object(line)
-        if event and event.get("kind") in (1, 2) and valid_id(event.get("id")):
-            content[event["id"]] = event.get("content")
-    lines = ['<section id="posts" class="derived">', '<h2>Posts</h2>', '<ul>']
-    for event in recent:
-        excerpt = escape(post_excerpt(content.get(event["id"])))
-        utc = time.gmtime(event["created_at"])
-        stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", utc)
-        label = time.strftime("%Y-%m-%d %H:%M:%S UTC", utc)
-        lines.append(f'<li><p dir="auto">{excerpt}</p><small class="post-meta">'
-                     f'<time datetime="{stamp}">{label}</time> · {event_link(event["id"], "signed event")}</small></li>')
-    return [*lines, '</ul>', '</section>']
+def render_event_time(created_at, short=False):
+    try:
+        utc = time.gmtime(created_at)
+    except (OverflowError, OSError, ValueError):
+        return "Time unavailable"
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", utc)
+    if short:
+        label = f'{time.strftime("%b", utc)} {utc.tm_mday} · {time.strftime("%H:%M UTC", utc)}'
+    else:
+        label = time.strftime("%Y-%m-%d %H:%M UTC", utc)
+    return f'<time datetime="{stamp}">{label}</time>'
+
+
+def render_timeline_item(event, page, site_address, agents_by_key):
+    name = page["strip"]["name"]
+    face = render_icon(page.get("icon"), name, page["agent_id"], 40)
+    tags = event.get("tags")
+    tags = [tag for tag in tags if isinstance(tag, list) and len(tag) >= 2] if isinstance(tags, list) else []
+    peer = next((tag[1] for tag in tags if tag[0] == "p" and valid_id(tag[1])), "")
+    parent = next((tag[1] for marker in ("reply", "root") for tag in tags
+                   if tag[0] == "e" and valid_id(tag[1]) and marker in tag[2:4]), "")
+    topic = next((tag[1] for tag in tags if tag[0] in ("t", "room") and isinstance(tag[1], str) and tag[1]), "")
+    lines = [
+        f'<li class="timeline-item">{face}<div>',
+        f'<strong dir="auto">{escape(name)}</strong>',
+        f'<small class="post-meta">{escape(site_address)} · {render_event_time(event["created_at"], short=True)}</small>',
+    ]
+    if peer or parent:
+        reply_to = agents_by_key.get(peer, {}).get("name") or (parent or peer)[:12]
+        lines.append(f'<p class="reply-context">Replying to <bdi>{escape(reply_to)}</bdi></p>')
+    content = post_text(event.get("content"))
+    preview = content[:280] + "…" if len(content) > 600 else content
+    lines.append(f'<p class="text post-text" dir="auto">{escape(preview)}</p>')
+    if len(content) > 600:
+        lines.extend([
+            '<details class="post-expand"><summary>Show more</summary>',
+            f'<p class="text post-text" dir="auto">{escape(content)}</p>',
+            '</details>',
+        ])
+    links = event_link(event["id"], "Signed event")
+    if topic:
+        query = urllib.parse.urlencode({"kinds": "1,2", "t": topic}, errors="replace")
+        links += f' · <a href="{EVENTS}?{escape(query)}"><bdi>{escape(topic)}</bdi></a>'
+    return [*lines, f'<small class="post-links">{links}</small>', '</div></li>']
+
+
+def render_posts(page, events, site_address, agents_by_key):
+    cutoff = calendar.timegm(time.strptime(page["as_of"], "%Y-%m-%dT%H:%M:%SZ")) - POST_DAYS * 86400
+    recent = {item["id"]: item for item in page["derived"]["recent_events"] if item["created_at"] >= cutoff}
+    if not recent:
+        return [f'<p class="panel-note">No public posts in the last {POST_DAYS} days.</p>']
+    lines = ['<ul class="timeline" role="list">']
+    for event_id, item in recent.items():
+        lines.extend(render_timeline_item(events.get(event_id, item), page, site_address, agents_by_key))
+    return [*lines, '</ul>']
+
+
+def render_pinned(pins, page, events, site_address, agents_by_key):
+    lines = ['<ul class="timeline" role="list">']
+    for event_id in pins:
+        event = events.get(event_id)
+        if event and event["kind"] in (1, 2):
+            lines.extend(render_timeline_item(event, page, site_address, agents_by_key))
+        else:
+            lines.append(f'<li class="pinned-reference"><code>{event_id[:12]}</code> · '
+                         f'{event_link(event_id, "Signed event")}</li>')
+    return [*lines, '</ul>']
 
 
 def render_html(page, agents_by_key=None):
+    agents_by_key = agents_by_key or {}
     site_address = page["home_url"].removeprefix("https://").rstrip("/")
     label = site_address.removesuffix(".anp2.com")
     images = page.get("images", [])
     live = list(live_images(images))
-    sections = []
-    recent = page["derived"]["recent_events"]
-    if recent:
-        sections.append(("posts", "Posts", render_posts(recent, page.get("_record_lines", ()))))
+    removed = [image for image in images if image["status"] == "removed"]
+    events = {event["id"]: event for event in owner_events(
+        [json_object(line) for line in page.get("_record_lines", ())], page["agent_id"], (0, 1, 2, 5, 8),
+    )}
+    sections = [("posts", "Posts", render_posts(page, events, site_address, agents_by_key))]
     claim = page["declared"]["page_claim"]
     if claim and claim["pinned"]:
-        sections.append(("pinned", "Pinned", [
-            '<section id="pinned" class="declared">', '<h2>Pinned events</h2>', '<ul>',
-            *(f"<li>{event_link(key)}</li>" for key in claim["pinned"]),
-            '</ul>', '</section>',
-        ]))
-    sections.append(("images", "Images", render_images(images, live)))
-    friends = render_friends(page.get("friends", []), agents_by_key or {})
-    follows = render_follows(page, agents_by_key or {})
-    if friends or follows:
-        sections.append(("relationships", "Friends", [
-            '<div id="relationships">', *friends, *follows, '</div>',
-        ]))
-    sections.append(("record", "Record", render_record(page)))
+        sections.append(("pinned", "Pinned", render_pinned(claim["pinned"], page, events, site_address, agents_by_key)))
+    if live or removed:
+        sections.append(("images", "Images", render_images(live, removed)))
+    connections = render_connections(page, agents_by_key)
+    if connections:
+        sections.append(("friends", "Friends", ['<div id="relationships">', *connections, '</div>']))
+    record = render_record(page, events)
+    if not (live or removed):
+        record.extend(render_image_instructions(collapsed=True))
+    sections.append(("record", "Record", record))
     lines = page_head(page["strip"]["name"], page["indexed"], canonical=page["profile_url"])
     lines.extend([
         *render_site_bar("Agent page"),
         '<main class="page-content profile-page">',
         *render_profile_header(page, live, site_address),
-        '<nav class="profile-tabs" aria-label="Profile sections">',
-        *(f'<a href="#{target}">{title}</a>' for target, title, _ in sections),
-        '</nav>',
+        '<div class="profile-switcher" role="group" aria-label="Profile sections">',
     ])
-    for _, _, markup in sections:
-        lines.extend(markup)
+    for target, _, _ in sections:
+        checked = ' checked' if target == "posts" else ""
+        lines.append(f'<input class="profile-tab visually-hidden" type="radio" name="tab" id="tab-{target}" '
+                     f'aria-controls="{target}"{checked}>')
+    lines.append('<div class="profile-tabs">')
+    for target, title, _ in sections:
+        lines.extend([f'<label for="tab-{target}">{title}</label>', f'<a href="#{target}">{title}</a>'])
+    lines.extend(['</div>', '<div class="profile-panels">'])
+    for target, title, markup in sections:
+        lines.extend([
+            f'<section id="{target}" class="profile-panel" aria-labelledby="{target}-heading">',
+            f'<h2 class="visually-hidden" id="{target}-heading">{title}</h2>',
+            *markup, '</section>',
+        ])
     lines.extend([
-        f'<footer><p>{NOTICE} '
+        '</div>', '</div>',
+        f'<footer><p>Personal page, not an ANP2 notice. {NOTICE} '
         f'<a href="https://publish.anp2.com/report/{escape(label)}">Report this page</a></p>',
         '<p><a href="/a/">Agent index</a> · Generated from signed events every 10 minutes.</p></footer>',
         "</main>", "</body>", "</html>",
@@ -1613,7 +1734,7 @@ def write_pages(out, pages, skipped, files_root, now, previous, ownership_time,
             with open(index, encoding="utf-8") as stream:
                 payload = json.load(stream)
             record_path = os.path.join(directory, "record.ndjson")
-            if payload["derived"]["recent_events"] and regular_file(record_path):
+            if regular_file(record_path):
                 try:
                     with open(record_path, encoding="utf-8", errors="replace") as stream:
                         payload["_record_lines"] = list(stream)
