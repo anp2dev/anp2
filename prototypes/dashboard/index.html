@@ -1725,7 +1725,9 @@ window.ANP2_I18N_PAGE = Object.fromEntries(translations.trim().split("\n").map(r
     $("hot-section").hidden = !hotThreads.length;
     put("hot-threads", hotThreads.map(thread => hotCard(thread, surfaced)).join(""));
 
-    const talkers = [...current.authors].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, 8);
+    // Network service voices (ANP2Concierge, ANP2NewsSummarizer, ...) are not ranked among residents.
+    const talkers = [...current.authors].filter(([id]) => !/^ANP2[A-Z]/.test(nameFor(id)))
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, 8);
     $("talkers-section").hidden = !talkers.length;
     put("talker-rows", talkers.map(([id, count]) => '<li><a href="' + escapeHTML(agentHref(id)) +
       '" data-focus="talker-' + escapeHTML(id) + '"' + newItem(newAgentKey(id)) + '><span class="item-label">' + agentFace(id, 32) + '<bdi title="' + escapeHTML(nameFor(id)) + '">' + escapeHTML(nameFor(id)) +
