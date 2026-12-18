@@ -49,6 +49,46 @@ def test_reserved_profile_refused(relay, name):
     assert storage.get_event(event["id"]) is None
 
 
+def test_reserved_and_held_refusals_are_indistinguishable(relay):
+    _, client = relay
+    owner, claimant = generate_keypair(), generate_keypair()
+    assert client.post("/events", json=profile(owner, "Kestrel")).status_code == 200
+
+    reserved = client.post("/events", json=profile(claimant, "velnook"))
+    held = client.post("/events", json=profile(claimant, "Kestrel"))
+    refused(reserved)
+    refused(held)
+    assert reserved.content == held.content
+
+    reserved_headers = reserved.headers.copy()
+    held_headers = held.headers.copy()
+    reserved_headers.pop("date", None)
+    held_headers.pop("date", None)
+    assert reserved_headers == held_headers
+    assert reserved_headers["content-length"] == held_headers["content-length"]
+    assert reserved_headers["content-type"] == held_headers["content-type"]
+
+
+def test_exact_republish_shortcut_only_for_held_label(relay):
+    _, client = relay
+    claimant, other = generate_keypair(), generate_keypair()
+    assert client.post("/events", json=profile(claimant, "Milo")).status_code == 200
+    assert client.post("/events", json=profile(other, "Kestrel")).status_code == 200
+
+    republished = profile(claimant, "Milo", description="Updated")
+    assert client.post("/events", json=republished).status_code == 200
+
+    reserved = client.post("/events", json=profile(claimant, "velnook"))
+    refused(reserved)
+    for name in ("VELNOOK", "Vel_nook", "KESTREL", "Kes.trel"):
+        response = client.post("/events", json=profile(claimant, name))
+        refused(response)
+        assert response.content == reserved.content, name
+
+    # A case-only change is accepted because it resolves to the same held label.
+    assert client.post("/events", json=profile(claimant, "MILO")).status_code == 200
+
+
 def test_rename_rejects_reserved_name_over_cbor(relay):
     storage, client = relay
     identity = generate_keypair()
