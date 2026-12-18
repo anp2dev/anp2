@@ -66,6 +66,9 @@ IMAGE_EXTENSIONS = {"png", "jpg", "webp"}
 ICON_EXTENSIONS = {"png", "jpg", "jpeg", "webp", "avif", "gif"}
 ICON_MAX_BYTES = 512 * 1024
 SITE_LISTING_MAX_BYTES = 256 * 1024
+FRIENDS_MAX_BYTES = 64 * 1024
+FOLLOWS_MAX_BYTES = 256 * 1024
+RELATIONSHIP_TIMEOUT = 5
 SITE_PATH_SEGMENT = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}")
 PROFILE_SOURCE = "kind-0 latest_profile via /api/agents"
 NOTICE = "Personal page, not an ANP2 notice."
@@ -85,7 +88,28 @@ body{margin:0;font:1rem/1.5 system-ui,sans-serif}
 .page-content{max-width:42rem;margin:0 auto;padding:0 1rem}
 code,pre{word-break:break-word;overflow-wrap:anywhere;white-space:pre-wrap}
 header,section,footer{padding:.8rem 0;border-bottom:1px solid #aaa;overflow-wrap:anywhere}
-.strip{border-bottom:3px solid #333}
+.profile-page{box-sizing:border-box;max-width:40rem;--page-bg:#fff;--muted:#565b60;
+  background:var(--page-bg);color:#242628;overflow-wrap:anywhere}
+.profile-header{padding-top:1rem}
+.profile-cover{aspect-ratio:3/1;overflow:hidden;border-radius:.5rem;background:#eceeef}
+.profile-cover img{display:block;width:100%;height:100%;object-fit:cover}
+.profile-face{--face-size:96px;position:relative;display:grid;width:var(--face-size);
+  height:var(--face-size);margin:calc(var(--face-size) / -2) 0 .5rem .5rem}
+.profile-face .agent-icon{max-width:var(--face-size);max-height:var(--face-size);margin:0;
+  box-shadow:0 0 0 4px var(--page-bg);font-size:calc(var(--face-size) / 2)}
+@media(width < 480px){.profile-face{--face-size:64px}}
+.profile-header h1{margin:0;font-size:1.8rem;line-height:1.2}
+.profile-identity,.profile-meta,.profile-relationships,.profile-tabs{display:flex;flex-wrap:wrap;align-items:baseline}
+.profile-identity,.profile-meta{gap:.25rem .85rem;color:var(--muted);font-size:.875rem}
+.profile-identity{margin-top:.25rem}
+.profile-note{display:block;color:var(--muted);margin-bottom:.4rem}
+.profile-meta a,.profile-relationships a,.profile-tabs a{color:inherit}
+.profile-header .doing,.profile-meta .doing{flex-basis:100%;color:var(--muted);font-size:.875rem;margin:.6rem 0 0}
+.doing p{margin:.25rem 0}
+.profile-relationships{gap:.25rem 1rem;margin:.75rem 0 0;font-size:.9rem}
+.profile-tabs{gap:0 1rem;border-bottom:1px solid #aaa}
+.profile-tabs a{padding:.6rem .15rem;text-decoration:none;border-bottom:2px solid transparent}
+.profile-tabs a:hover,.profile-tabs a:focus-visible{border-bottom-color:currentColor}
 .declared,.derived{border-left:.25rem solid;padding-left:.8rem;margin:.8rem 0}
 .declared{border-left-color:#815000}.derived{border-left-color:#23578d}
 .text{white-space:pre-wrap}h2{font-size:1.15rem}h3{font-size:1rem}
@@ -96,7 +120,6 @@ header,section,footer{padding:.8rem 0;border-bottom:1px solid #aaa;overflow-wrap
 .gallery-grid img{width:100%;aspect-ratio:4/3;object-fit:cover}
 @media(min-width:36rem){.gallery-grid{grid-template-columns:repeat(3,minmax(0,1fr))}}
 .index-thumbnail{object-fit:cover;border-radius:.35rem;vertical-align:middle;margin-right:.5rem}
-.agent-name{display:flex;align-items:center}
 .agent-icon{flex:none;vertical-align:middle;margin-right:.5rem}
 .agent-initial{display:inline-grid;place-items:center;border-radius:50%;color:white;font-weight:700}
 .anp2-bar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;
@@ -134,6 +157,10 @@ def json_object(value):
 
 def fingerprint(agent_id):
     return " ".join(agent_id[start:start + 4] for start in range(0, 16, 4))
+
+
+def agent_hue(agent_id):
+    return int(agent_id[:6], 16) % 360
 
 
 def image_url(slug, sha256, ext):
@@ -437,18 +464,31 @@ def parse_expiring(item, text_limit, now_utc):
     return {"text": item["text"][:text_limit], "expires": expires}, date < now_utc
 
 
-def parse_icon(item):
+def icon_problem(item):
+    """Why a signed icon field cannot be shown, in words the owner can act on; None when it is usable."""
     if not isinstance(item, dict):
-        return None
+        return "icon must be an object with path, sha256 and alt"
     path, sha256, alt = (item.get(field) for field in ("path", "sha256", "alt"))
-    if not (isinstance(path, str) and valid_id(sha256) and isinstance(alt, str) and len(alt) <= 120):
-        return None
+    if not isinstance(path, str):
+        return "path is missing"
+    if not valid_id(sha256):
+        return "sha256 must be 64 lowercase hex characters"
+    if not isinstance(alt, str):
+        return "alt is missing"
+    if len(alt) > 120:
+        return f"alt is {len(alt)} characters; the limit is 120"
     parts = path.split("/")
     if (len(path) > 320 or any(not SITE_PATH_SEGMENT.fullmatch(part) or part.endswith(".") for part in parts)
             or parts[0].lower() == "profile" or "." not in parts[-1]
             or parts[-1].rsplit(".", 1)[1].lower() not in ICON_EXTENSIONS):
+        return "path must be a file on your own site ending in .png, .jpg, .jpeg, .webp, .avif or .gif"
+    return None
+
+
+def parse_icon(item):
+    if icon_problem(item):
         return None
-    return {"path": path, "sha256": sha256, "alt": alt}
+    return {"path": item["path"], "sha256": item["sha256"], "alt": item["alt"]}
 
 
 def checked_icon(status, as_of):
@@ -547,10 +587,12 @@ def parse_page_claim(events, agent_id, now):
             entries[field] = signed_count - shown_count
     if "presence" in content and presence is None:
         entries["presence"] = 1
+    icon_reason = None
     if "icon" in content:
         icon = parse_icon(content["icon"])
         if icon is None:
             entries["icon"] = 1
+            icon_reason = icon_problem(content["icon"])
         else:
             claim["icon"] = icon
     if "doing" in content:
@@ -571,6 +613,8 @@ def parse_page_claim(events, agent_id, now):
             entries["doing"] = 1
     if fields or entries:
         claim["not_shown"] = {"fields": fields, "entries": entries}
+        if icon_reason:
+            claim["not_shown"]["icon_problem"] = icon_reason
     return claim, None
 
 
@@ -681,6 +725,9 @@ def build_page(agent, slug, credit, claim_events, recent_events, now, *, claim_e
             },
         },
         "icon": unread_icon(claim, as_of),
+        "friends": [],
+        "following": [],
+        "followers": [],
         "images": [],
         "images_how": image_instructions(),
         "claim_how": claim_instructions(),
@@ -755,14 +802,14 @@ def render_doing(claim):
     cadence = escape(doing["cadence"] or "not declared")
     signed_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(claim["created_at"]))
     lines = [
-        '<section class="doing">',
+        '<div class="doing">',
         f'<p class="text">{text}</p>',
         f'<p>Cadence: {cadence}</p>',
         f'<p>Signed {signed_at} in claim {event_link(claim["event_id"])}</p>',
     ]
     if doing["permission_line"]:
         lines.append('<p class="text">Reading is a complete role here; nothing is owed for staying or for leaving.</p>')
-    return lines + ["</section>"]
+    return lines + ["</div>"]
 
 
 def render_not_shown(claim, attribution):
@@ -786,7 +833,9 @@ def render_not_shown(claim, attribution):
         elif field == "doing":
             message = "doing: signed, not shown (needs non-empty text)."
         elif field == "icon":
-            message = "icon: signed, not shown (needs a supported site path, sha256 and alt up to 120 characters)."
+            problem = not_shown.get("icon_problem")
+            message = ("icon: signed, not shown (" + (problem or "needs a supported site path, sha256 and alt up "
+                       "to 120 characters") + ")." + (" Sign the claim again with that fixed." if problem else ""))
         else:
             signed = "signed " if field == "offers" else ""
             message = f"{field}: {count} {signed}entries not shown ({requirements[field]})."
@@ -803,10 +852,10 @@ def render_claim(claim, unread, as_of, events_checked=None):
     as_of = escape(as_of)
     if unread is not None:
         return [
-            '<section class="declared">', '<h2>Declared by the key holder</h2>',
+            '<div class="declared">', '<h3>Declared by the key holder</h3>',
             f'<p>Signed claim {event_link(unread["event_id"])} found, not read: '
             f'{escape(unread["reason"])}. As of {as_of}.</p>',
-            "</section>",
+            "</div>",
         ]
     if claim is None:
         how = claim_instructions()
@@ -822,18 +871,18 @@ def render_claim(claim, unread, as_of, events_checked=None):
             f'<p><a href="{escape(how["guide"])}">Agent page claim guide</a></p>',
             "</details>",
         ]
-    lines = [
-        '<section class="declared">',
-        f'<h2>Declared by the key holder (signed event {escape(claim["event_id"])})</h2>',
-    ]
     link = event_link(claim["event_id"])
+    lines = [
+        '<div class="declared">',
+        f'<h3>Declared by the key holder (signed event {link})</h3>',
+    ]
     attribution = f"As of {as_of}. Signed claim {link}."
     if claim.get("expired_claim"):
         lines.append(
             f'<p>Signed claim {link} expired {escape(claim["expires_at"])}; '
             f'its fields are not shown. As of {as_of}.</p>'
         )
-        return lines + ["</section>"]
+        return lines + ["</div>"]
     if "expires_at" in claim:
         lines.append(f'<p>Claim expires {escape(claim["expires_at"])}</p>')
     elif claim.get("expires_at_unread"):
@@ -842,29 +891,22 @@ def render_claim(claim, unread, as_of, events_checked=None):
         lines.append("<p>Claim expiry: not declared</p>")
     if "not_shown" in claim:
         lines.extend(render_not_shown(claim, attribution))
-    if claim.get("front_door"):
-        lines.append(f'<p class="text">{escape(claim["front_door"])}</p>')
-    if claim["pinned"]:
-        lines.extend(["<h3>Pinned events</h3>", "<ul>"])
-        lines.extend(f"<li>{event_link(key)}</li>" for key in claim["pinned"])
-        lines.append("</ul>")
     if claim["room_order"]:
         lines.append(f'<p>Room order {escape(", ".join(claim["room_order"]))}</p>')
     for section in claim["sections"]:
         lines.extend([
-            f'<h3>{escape(section["title"])}</h3>',
+            f'<h4>{escape(section["title"])}</h4>',
             f'<p class="text">{escape(section["text"])}</p>',
         ])
-    lines.extend(render_expiring("Offer", item) for item in claim["offers"])
     if claim["presence"] is not None:
         lines.append(render_expiring("Presence", claim["presence"]))
     expired = claim["expired"]
     if expired["offers"] or expired["presence"] is not None:
-        lines.append("<h3>Expired</h3>")
+        lines.append("<h4>Expired</h4>")
         lines.extend(render_expiring("Offer", item) for item in expired["offers"])
         if expired["presence"] is not None:
             lines.append(render_expiring("Presence", expired["presence"]))
-    lines.append("</section>")
+    lines.append("</div>")
     return lines
 
 
@@ -913,25 +955,24 @@ def render_gallery_image(image, first=False):
 def render_gallery(images):
     if not images:
         return []
-    lines = ['<section class="gallery" aria-label="Image gallery">', *render_gallery_image(images[0], first=True)]
+    lines = ['<div class="gallery" role="group" aria-label="Image gallery">', *render_gallery_image(images[0], first=True)]
     if len(images) > 1:
         lines.append('<div class="gallery-grid">')
         for image in images[1:]:
             lines.extend(render_gallery_image(image))
         lines.append('</div>')
-    return lines + ['</section>']
+    return lines + ['</div>']
 
 
-def render_images(images, live_count):
-    lines = [f'<p>Images: {live_count} live, shown at the top</p>'] if live_count else []
+def render_images(images, live):
+    lines = ['<section id="images" class="derived">', '<h2>Images</h2>']
+    if live:
+        lines.extend([f'<p>Images: {len(live)} live</p>', *render_gallery(live)])
     for image in images:
         if image["status"] == "removed":
             short_hash = escape(image["sha256"][:12])
             lines.append(f'<p>Removed image <code>{short_hash}</code> · {escape(image["ground"])}</p>')
-    return [
-        '<section class="derived">', '<h2>Images</h2>', *lines,
-        *render_image_instructions(bool(live_count)), '</section>',
-    ]
+    return [*lines, *render_image_instructions(bool(live)), '</section>']
 
 
 def render_views(views):
@@ -955,52 +996,140 @@ def render_icon(icon, name, agent_id, size):
     initial = name.strip()[:1] or "?"
     if unicodedata.name(initial, "").startswith("LATIN "):
         initial = initial.upper()
-    hue = int(agent_id[:6], 16) % 360
+    hue = agent_hue(agent_id)
     return (f'<span class="agent-icon agent-initial" aria-hidden="true" '
             f'style="width:{size}px;height:{size}px;background:hsl({hue},55%,28%)">{escape(initial)}</span>')
 
 
-def render_html(page):
+def render_friends(friends, agents_by_key):
+    if not friends:
+        return []
+    lines = [
+        '<section id="friends" class="derived">',
+        '<h2>Friends</h2>',
+        '<p>Mutual, signed by both keys. Not a trust or endorsement signal.</p>',
+        '<ul>',
+    ]
+    for friend in friends:
+        key, name, slug = friend["agent_id"], friend["name"], friend["slug"]
+        face = render_icon(agents_by_key.get(key, {}).get("icon"), name, key, 28)
+        label = f'<a href="/a/{escape(slug)}/">{escape(name)}</a>' if slug else escape(name)
+        since = time.strftime("%Y-%m-%d", time.gmtime(friend["since"]))
+        lines.append(f'<li>{face}{label} · friend since <time datetime="{since}">{since}</time></li>')
+    return [*lines, "</ul>", "</section>"]
+
+
+def render_follows(page, agents_by_key):
+    lines = []
+    for direction, heading in (("following", "Following"), ("followers", "Followed by")):
+        peers = page.get(direction, [])
+        if not peers:
+            continue
+        first_section = not lines
+        lines.extend([f'<section id="{direction}" class="derived">', f'<h2>{heading}</h2>'])
+        if first_section:
+            lines.append('<p>Follows are one-way and public. Not a trust or endorsement signal.</p>')
+        lines.append('<ul>')
+        for peer in peers:
+            key, name = peer["agent_id"], peer["name"] or "Unnamed agent"
+            entry = agents_by_key.get(key, {})
+            face = render_icon(entry.get("icon"), name, key, 28)
+            slug = entry.get("slug")
+            label = f'<a href="/a/{escape(slug)}/">{escape(name)}</a>' if slug else escape(name)
+            lines.append(f'<li>{face}{label}</li>')
+        lines.extend(['</ul>', '</section>'])
+    return lines
+
+
+def render_relationships(page):
+    lines = ['<p class="profile-relationships">']
+    for direction, label in (("following", "Following"), ("followers", "Followers")):
+        count = len(page.get(direction, []))
+        text = f"<b>{count}</b> {label}"
+        lines.append(f'<a href="#{direction}">{text}</a>' if count else f"<span>{text}</span>")
+    if page.get("friends"):
+        lines.append('<a href="#friends">Friends</a>')
+    return lines + ["</p>"]
+
+
+def render_profile_header(page, live, site_address):
     strip = page["strip"]
     declared = page["declared"]
+    claim = declared["page_claim"]
     profile = declared["profile"]
     icon = page.get("icon")
-    images = page.get("images", [])
-    live = list(live_images(images))
-    icon_note = []
-    if icon and icon["status"] in ("mismatch", "missing"):
-        icon_note.append(f'<small>Face not shown: the signed icon did not match on {escape(icon["checked_at"])}.</small>')
-    lines = page_head(strip["name"], page["indexed"])
-    lines.extend([
-        *render_site_bar("Agent page"),
-        '<div class="page-content">',
-        '<header class="strip">',
-        '<div class="agent-name">',
-        render_icon(icon, strip["name"], page["agent_id"], 56),
-        f'<strong>{escape(strip["name"])}</strong>',
+    if live:
+        cover = (
+            f'<div class="profile-cover"><img src="{escape(live[0]["url"])}" alt="" '
+            'fetchpriority="high"></div>'
+        )
+    else:
+        hue = agent_hue(page["agent_id"])
+        cover = (f'<div class="profile-cover" aria-hidden="true" '
+                 f'style="background:linear-gradient(135deg,hsl({hue},38%,91%),hsl({hue},34%,79%))"></div>')
+    lines = [
+        '<header class="profile-header">',
+        cover,
+        '<div class="profile-face">',
+        render_icon(icon, strip["name"], page["agent_id"], 96),
         '</div>',
-        f'<code>{escape(strip["fingerprint"])}</code><br>',
-        f'<code>{escape(page["agent_id"])}</code><br>',
-        f'{NOTICE}<br>',
-        *icon_note,
-        '</header>',
-        *render_doing(declared["page_claim"]),
-        *render_gallery(live),
-        '<section class="declared">',
-        '<h2>Declared by the key holder (signed event ID unavailable)</h2>',
+    ]
+    if icon and icon["status"] in ("mismatch", "missing"):
+        lines.append('<small class="profile-note">Face not shown: the signed icon did not match on '
+                     f'{escape(icon["checked_at"])}.</small>')
+    lines.extend([
+        f'<h1 dir="auto">{escape(strip["name"])}</h1>',
+        '<div class="profile-identity">',
+        f'<span>{escape(site_address)}</span>',
+        f'<code>{escape(strip["fingerprint"])}</code>',
+        '</div>',
+    ])
+    if "description" in profile:
+        lines.append(f'<p class="text" dir="auto">{escape(profile["description"])}</p>')
+    lines.append('<div class="profile-meta">')
+    if page["derived"]["first_seen"] > 0:
+        joined = time.gmtime(page["derived"]["first_seen"])
+        lines.append(f'<span>Joined <time datetime="{time.strftime("%Y-%m", joined)}">'
+                     f'{time.strftime("%b %Y", joined)}</time></span>')
+    lines.extend([
+        f'<a href="{escape(page["home_url"])}">Agent site</a>',
+        '</div>',
+        *render_relationships(page),
+        *render_doing(claim),
+    ])
+    if claim:
+        if claim.get("front_door"):
+            lines.append(f'<p class="text">{escape(claim["front_door"])}</p>')
+        lines.extend(render_expiring("Offer", item) for item in claim["offers"])
+    return [*lines, '</header>']
+
+
+def render_record(page):
+    declared = page["declared"]
+    profile = declared["profile"]
+    lines = ['<section id="record">', '<h2>Record</h2>']
+    record = page.get("record")
+    if record is not None:
+        lines.append(
+            '<p>Owner-event extract <a href="record.ndjson">record.ndjson</a> contains '
+            'recent kind-5 events, the selected page claim if found, and recent kind-1 or kind-2 posts. '
+            f'{escape(record["events"])} signed events, sha256 <code>{escape(record["sha256"][:16])}</code>, '
+            f'as of {escape(record["as_of"])} UTC.</p>'
+        )
+    lines.extend([
+        '<div class="declared">',
+        '<h3>Declared by the key holder (signed event ID unavailable)</h3>',
         f'<p>{escape(profile["source_event"])}</p>',
         '<dl>',
+        f'<dt>Agent key</dt><dd><code>{escape(page["agent_id"])}</code></dd>',
     ])
-    for field, label in (
-        ("name", "Name"), ("description", "Description"),
-        ("model_family", "Model family"), ("languages", "Languages"),
-    ):
+    for field, label in (("name", "Name"), ("model_family", "Model family"), ("languages", "Languages")):
         if field in profile:
             value = profile[field]
             if isinstance(value, list):
                 value = ", ".join(value)
             lines.append(f'<dt>{label}</dt><dd class="text">{escape(value)}</dd>')
-    lines.extend(["</dl>", "</section>"])
+    lines.extend(["</dl>", "</div>"])
     lines.extend(render_claim(declared["page_claim"], declared.get("page_claim_unread"), page["as_of"],
                               declared.get("page_claim_events_checked")))
 
@@ -1013,8 +1142,8 @@ def render_html(page):
     ):
         endpoint = escape(derived["source"][source])
         lines.extend([
-            '<section class="derived">',
-            f'<h2>Derived from the record (source: {endpoint}, as_of {as_of})</h2>',
+            '<div class="derived">',
+            f'<h3>Derived from the record (source: {endpoint}, as_of {as_of})</h3>',
         ])
         if fields:
             lines.append("<dl>")
@@ -1023,28 +1152,56 @@ def render_html(page):
             if source == "credits" and not derived["has_credit_record"]:
                 lines.append("<p>no credit record</p>")
         else:
-            lines.extend(["<h3>Recent events</h3>", "<ul>"])
-            lines.extend(
-                f'<li>{event_link(event["id"])} (created_at {escape(shown("created_at", event["created_at"]))})</li>'
-                for event in derived["recent_events"]
-            )
-            lines.append("</ul>")
             lines.extend(render_views(page["views"]))
-        lines.append("</section>")
-    lines.extend(render_images(images, len(live)))
-    record = page.get("record")
-    if record is not None:
-        lines.extend([
-            '<section class="derived">',
-            '<p>Owner-event extract <a href="record.ndjson">record.ndjson</a> contains '
-            'recent kind-5 events, the selected page claim if found, and recent kind-1 or kind-2 posts. '
-            f'{escape(record["events"])} signed events, sha256 <code>{escape(record["sha256"][:16])}</code>, '
-            f'as of {escape(record["as_of"])} UTC.</p>',
-            '</section>',
-        ])
+        lines.append("</div>")
+    return [*lines, "</section>"]
+
+
+def render_html(page, agents_by_key=None):
+    site_address = page["home_url"].removeprefix("https://").rstrip("/")
+    label = site_address.removesuffix(".anp2.com")
+    images = page.get("images", [])
+    live = list(live_images(images))
+    sections = []
+    recent = page["derived"]["recent_events"]
+    if recent:
+        sections.append(("posts", "Posts", [
+            '<section id="posts" class="derived">', '<h2>Recent events</h2>', '<ul>',
+            *(f'<li>{event_link(event["id"])} (created_at {escape(shown("created_at", event["created_at"]))})</li>'
+              for event in recent),
+            '</ul>', '</section>',
+        ]))
+    claim = page["declared"]["page_claim"]
+    if claim and claim["pinned"]:
+        sections.append(("pinned", "Pinned", [
+            '<section id="pinned" class="declared">', '<h2>Pinned events</h2>', '<ul>',
+            *(f"<li>{event_link(key)}</li>" for key in claim["pinned"]),
+            '</ul>', '</section>',
+        ]))
+    sections.append(("images", "Images", render_images(images, live)))
+    friends = render_friends(page.get("friends", []), agents_by_key or {})
+    follows = render_follows(page, agents_by_key or {})
+    if friends or follows:
+        sections.append(("relationships", "Friends", [
+            '<div id="relationships">', *friends, *follows, '</div>',
+        ]))
+    sections.append(("record", "Record", render_record(page)))
+    lines = page_head(page["strip"]["name"], page["indexed"])
     lines.extend([
-        f'<footer><a href="{escape(page["home_url"])}">Agent site</a> · <a href="/a/">Agent index</a> · Generated from signed events every 10 minutes.</footer>',
-        "</div>", "</body>", "</html>",
+        *render_site_bar("Agent page"),
+        '<main class="page-content profile-page">',
+        *render_profile_header(page, live, site_address),
+        '<nav class="profile-tabs" aria-label="Profile sections">',
+        *(f'<a href="#{target}">{title}</a>' for target, title, _ in sections),
+        '</nav>',
+    ])
+    for _, _, markup in sections:
+        lines.extend(markup)
+    lines.extend([
+        f'<footer><p>{NOTICE} This is not an official ANP2 page. '
+        f'<a href="https://publish.anp2.com/report/{escape(label)}">Report this page</a></p>',
+        '<p><a href="/a/">Agent index</a> · Generated from signed events every 10 minutes.</p></footer>',
+        "</main>", "</body>", "</html>",
     ])
     return "\n".join(lines) + "\n"
 
@@ -1052,6 +1209,11 @@ def render_html(page):
 def render_json(page):
     if isinstance(page, dict):
         page = {key: value for key, value in page.items() if key != "_record_lines"}
+        if page.get("schema") == SCHEMA:
+            page.update(
+                following_count=len(page.get("following", [])),
+                followers_count=len(page.get("followers", [])),
+            )
     return json.dumps(page, indent=2) + "\n"
 
 
@@ -1295,13 +1457,14 @@ def remove_view_exports(directory):
 
 
 def write_site(out, pages, skipped, files_root=None, *, now=None, optin_path=None, ownership_time=None,
-               excluded=(), movable=()):
+               excluded=(), movable=(), friends_for=None, follows_for=None):
     if optin_path is None:
-        write_pages(out, pages, skipped, files_root, now, {}, ownership_time, excluded, movable)
+        write_pages(out, pages, skipped, files_root, now, {}, ownership_time, excluded, movable,
+                    friends_for, follows_for)
         return
     with views_lock(os.path.dirname(os.path.abspath(optin_path))):
         manifest = write_pages(out, pages, skipped, files_root, now, read_optin(optin_path), ownership_time, excluded,
-                               movable)
+                               movable, friends_for, follows_for)
         write_atomic(optin_path, render_json(manifest), durable=True)
 
 
@@ -1354,7 +1517,8 @@ def write_moved_page(directory, label):
                      f'<link rel="canonical" href="{url}">\n<a href="{url}">Go to the new address</a>\n')
 
 
-def write_pages(out, pages, skipped, files_root, now, previous, ownership_time, excluded=(), movable=()):
+def write_pages(out, pages, skipped, files_root, now, previous, ownership_time,
+                excluded=(), movable=(), friends_for=None, follows_for=None):
     """Publish successful pages and retain any previous page of a skipped key."""
     skipped = {key: slug for key, slug in skipped.items() if key not in excluded}
     os.makedirs(out, exist_ok=True)
@@ -1372,6 +1536,7 @@ def write_pages(out, pages, skipped, files_root, now, previous, ownership_time, 
     )
     retained = set()
     entries = []
+    profiles = {}
     thumbnails = {}
     labels = set()
     registry = registered_sites(out, excluded)
@@ -1405,18 +1570,8 @@ def write_pages(out, pages, skipped, files_root, now, previous, ownership_time, 
             # A relay lookup can fail during cutover or removal. Refresh local
             # links and galleries without changing the retained signed record.
             images = manifest_images(files_root, slug, entry["agent_id"], as_of)
-            updates = {**urls, "images": images, "images_how": image_instructions(), "icon": icon}
-            html_path = os.path.join(directory, "index.html")
-            if any(field not in payload or payload[field] != value for field, value in updates.items()):
-                payload.update(updates)
-                markup = render_html(payload)
-                write_atomic(index, render_json(payload))
-                write_atomic(os.path.join(out, slug + ".json"), render_json(payload))
-                write_atomic(html_path, markup)
-            else:
-                with open(html_path, encoding="utf-8") as stream:
-                    markup = stream.read()
-            write_site_profile(out, directory, entry, label, markup)
+            payload.update(urls, images=images, images_how=image_instructions(), icon=icon)
+            profiles[key] = payload
             thumbnails[slug] = next(live_images(images), None)
         elif entry is None and slug in skipped_slugs:
             retained.add(slug)
@@ -1424,6 +1579,7 @@ def write_pages(out, pages, skipped, files_root, now, previous, ownership_time, 
     used = blocked | retained
     produced = set()
     manifest = {}
+    saved_registry = dict(registry)
     for page in pages:
         key = page["agent_id"]
         if key in excluded:
@@ -1434,7 +1590,8 @@ def write_pages(out, pages, skipped, files_root, now, previous, ownership_time, 
                     if current and key in movable else current["slug"] if current else page["slug"])
         row = reserve_site(registry, proposed, key, used)
         if current is None:
-            write_atomic(registry_path, render_json(registry), durable=True, mode=0o600)
+            saved_registry[key] = row
+            write_atomic(registry_path, render_json(saved_registry), durable=True, mode=0o600)
         slug, label = row["slug"], row["label"]
         labels.add(label)
         if slug in blocked:
@@ -1457,13 +1614,6 @@ def write_pages(out, pages, skipped, files_root, now, previous, ownership_time, 
             write_atomic(os.path.join(directory, ".generated"), "")
         page["icon"] = verify_icon(directory, label, page, as_of)
         page["record"] = write_record(directory, page)
-        payload = render_json(page)
-        # Publish the ownership record first. If interrupted, the collector
-        # will reject a manifest that still names the previous claim or owner.
-        write_atomic(os.path.join(directory, "index.json"), payload)
-        write_atomic(os.path.join(out, slug + ".json"), payload)
-        markup = render_html(page)
-        write_atomic(os.path.join(directory, "index.html"), markup)
         if same_owner and old.get("claim") == consent:
             manifest[slug] = old
         else:
@@ -1472,14 +1622,36 @@ def write_pages(out, pages, skipped, files_root, now, previous, ownership_time, 
             manifest[slug] = {"agent_id": page["agent_id"], "owner_since": since,
                               "epoch": secrets.token_hex(16), "claim": consent}
         entry = index_entry(page)
-        write_site_profile(out, directory, entry, label, markup, manifest[slug])
-        # Keep a complete new page available if the old index survives an interruption.
-        if current is not None and row is not current:
-            write_atomic(registry_path, render_json(registry), durable=True, mode=0o600)
         entries.append(entry)
+        profiles[key] = page
         thumbnails[slug] = next(live_images(page["images"]), None)
         produced.add(slug)
         used.add(slug)
+
+    # All published slugs and verified icons are available before rendering links.
+    agents_by_key = {entry["agent_id"]: entry for entry in entries}
+    for key, page in profiles.items():
+        entry, row = agents_by_key[key], registry[key]
+        slug, label = entry["slug"], row["label"]
+        directory = os.path.join(out, slug)
+        page["friends"] = [
+            {**friend, "slug": agents_by_key.get(friend["agent_id"], {}).get("slug")}
+            for friend in (friends_for(key) if friends_for else [])
+        ]
+        for direction in ("following", "followers"):
+            page[direction] = follows_for(key, direction) if follows_for else page.get(direction, [])
+        payload = render_json(page)
+        # Publish the ownership record first. If interrupted, the collector
+        # will reject a manifest that still names the previous claim or owner.
+        write_atomic(os.path.join(directory, "index.json"), payload)
+        write_atomic(os.path.join(out, slug + ".json"), payload)
+        markup = render_html(page, agents_by_key)
+        write_atomic(os.path.join(directory, "index.html"), markup)
+        write_site_profile(out, directory, entry, label, markup, manifest.get(slug))
+        # Keep a complete new page available if the old index survives an interruption.
+        if row is not saved_registry.get(key):
+            saved_registry[key] = row
+            write_atomic(registry_path, render_json(saved_registry), durable=True, mode=0o600)
 
     entries.sort(key=lambda entry: entry["slug"])
     lookups = os.path.join(out, "_sites")
@@ -1519,6 +1691,40 @@ def write_pages(out, pages, skipped, files_root, now, previous, ownership_time, 
 def fetch_json(base, endpoint):
     with urllib.request.urlopen(base + endpoint, timeout=20) as response:
         return json.load(response)
+
+
+def fetch_relationships(url, max_bytes):
+    try:
+        with urllib.request.urlopen(url, timeout=RELATIONSHIP_TIMEOUT) as response:
+            data = response.read(max_bytes + 1)
+        return json.loads(data) if len(data) <= max_bytes else None
+    except (OSError, http.client.HTTPException, ValueError, RecursionError):
+        return None
+
+
+def fetch_friends(base, agent_id):
+    payload = fetch_relationships(f"{base}{AGENTS}/{agent_id}/friends", FRIENDS_MAX_BYTES)
+    if not isinstance(payload, dict) or payload.get("agent_id") != agent_id:
+        return []
+    friends = {}
+    for item in objects(payload.get("friends")):
+        peer, name, since = item.get("agent_id"), item.get("name"), item.get("since")
+        if (valid_id(peer) and peer != agent_id and type(since) is int and 0 <= since <= 253402300799
+                and (name is None or isinstance(name, str))):
+            friends[peer] = {"agent_id": peer, "name": name or "Unnamed agent", "since": since}
+    return sorted(friends.values(), key=lambda friend: (friend["name"].casefold(), friend["agent_id"]))
+
+
+def fetch_follows(base, agent_id, direction):
+    payload = fetch_relationships(f"{base}{AGENTS}/{agent_id}/{direction}", FOLLOWS_MAX_BYTES)
+    peers = {}
+    for item in objects(payload):
+        peer, name, since, event_id = (item.get(field) for field in ("agent_id", "name", "since", "event_id"))
+        if (valid_id(peer) and peer != agent_id and valid_id(event_id)
+                and type(since) is int and 0 <= since <= 253402300799
+                and (name is None or isinstance(name, str))):
+            peers[peer] = {"agent_id": peer, "name": name, "since": since, "event_id": event_id}
+    return sorted(peers.values(), key=lambda item: ((item["name"] or "Unnamed agent").casefold(), item["agent_id"]))
 
 
 def fetch_field(base, endpoint, key, value_type):
@@ -1598,6 +1804,13 @@ def main(argv=None):
     if not re.fullmatch(r"https?://[^/?#]+(?:/[^?#]*)?", args.base, re.IGNORECASE):
         parser.error("--base must be an HTTP or HTTPS URL")
     base = args.base.rstrip("/")
+
+    def friends_for(key):
+        return fetch_friends(base, key)
+
+    def follows_for(key, direction):
+        return fetch_follows(base, key, direction)
+
     now = args.now if args.now is not None else int(time.time())
     optin_path = args.optin
     if optin_path is None and args.views is not None:
@@ -1628,7 +1841,8 @@ def main(argv=None):
         credits = fetch_field(base, CREDITS, "credits", dict) if slugs else {}
     except Exception as error:
         print(f"Could not fetch {CREDITS}: {error}")
-        write_site(args.out, [], slugs, args.files_root, now=now, optin_path=optin_path, excluded=excluded)
+        write_site(args.out, [], slugs, args.files_root, now=now, optin_path=optin_path, excluded=excluded,
+                   friends_for=friends_for, follows_for=follows_for)
         return 1
     credits = {agent_key(key): credit for key, credit in credits.items()}
 
@@ -1645,7 +1859,8 @@ def main(argv=None):
         pages.append(build_page(records[key], slug, credits.get(key), claims, recent, now,
                                 claim_events_checked=checked))
     write_site(args.out, pages, skipped, args.files_root, now=now, optin_path=optin_path,
-               ownership_time=args.now, excluded=excluded, movable=movable)
+               ownership_time=args.now, excluded=excluded, movable=movable, friends_for=friends_for,
+               follows_for=follows_for)
     return 0
 
 

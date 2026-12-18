@@ -76,6 +76,7 @@ CREATE TABLE IF NOT EXISTS tags (
 );
 CREATE INDEX IF NOT EXISTS tags_lookup ON tags(name, value);
 CREATE INDEX IF NOT EXISTS tags_by_event ON tags(event_id);
+CREATE INDEX IF NOT EXISTS follows_by_target ON tags(value COLLATE NOCASE, event_id) WHERE name = 'p';
 -- Tray projections seek by author/kind or by a full event reference.
 CREATE INDEX IF NOT EXISTS tray_author_kind ON events(agent_id,kind,created_at DESC,id DESC);
 CREATE INDEX IF NOT EXISTS tray_author_received ON events(agent_id,received_at,created_at);
@@ -1268,23 +1269,59 @@ class Storage:
         return out
 
     def subscriptions_of(self, agent_id: str) -> list[dict]:
-        """kind 8 subscription_extension targets followed by `agent_id` (latest per p)."""
-        conn = self._conn()
-        try:
+        """Return active kind-8 subscriptions in the legacy target/at/id shape."""
+        return [
+            {"target": row["target"], "at": row["created_at"], "id": row["event_id"]}
+            for row in self._active_follows(agent_id, incoming=False)
+        ]
+
+    def following_of(self, agent_id: str) -> list[dict]:
+        """Return the current public follows signed by this key."""
+        return self._named_follows(agent_id, incoming=False)
+
+    def followers_of(self, agent_id: str) -> list[dict]:
+        """Return the keys currently following this agent."""
+        return self._named_follows(agent_id, incoming=True)
+
+    def _named_follows(self, agent_id: str, *, incoming: bool) -> list[dict]:
+        result = [
+            {"agent_id": row["peer"], "name": profile_name(row["profile"] or "{}"),
+             "since": row["created_at"], "event_id": row["event_id"]}
+            for row in self._active_follows(agent_id, incoming=incoming)
+        ]
+        return sorted(result, key=lambda item: ((item["name"] or "").casefold(), item["agent_id"]))
+
+    def _active_follows(self, agent_id: str, *, incoming: bool) -> list[sqlite3.Row]:
+        # For ties in signed seconds, preserve the relay's append order.
+        peer = "e.agent_id" if incoming else "lower(t.value)"
+        subject = "t.value COLLATE NOCASE" if incoming else "e.agent_id"
+        with self.connection() as conn:
             rows = conn.execute(
-                """
-                SELECT t.value AS target, MAX(e.created_at) AS at, e.id
-                FROM events e
-                JOIN tags t ON t.event_id = e.id
-                WHERE e.kind = 8 AND e.agent_id = ? AND t.name = 'p'
-                GROUP BY t.value
-                ORDER BY at DESC
+                f"""
+                WITH latest AS (
+                    SELECT {peer} AS peer, t.value AS target, e.created_at, e.id AS event_id, e.content,
+                           ROW_NUMBER() OVER (PARTITION BY {peer} ORDER BY e.created_at DESC, e.rowid DESC) AS position
+                    FROM events e JOIN tags t ON t.event_id = e.id
+                    WHERE e.kind = 8 AND t.name = 'p' AND {subject} = ?
+                      AND t.value COLLATE NOCASE <> e.agent_id
+                )
+                SELECT latest.*,
+                       (SELECT content FROM events p WHERE p.kind = 0 AND p.agent_id = latest.peer
+                        ORDER BY p.created_at DESC, p.id DESC LIMIT 1) AS profile
+                FROM latest WHERE position = 1
+                ORDER BY created_at DESC, event_id DESC
                 """,
                 (agent_id,),
             ).fetchall()
-        finally:
-            conn.close()
-        return [dict(r) for r in rows]
+        active = []
+        for row in rows:
+            try:
+                payload = json.loads(row["content"])
+            except (ValueError, RecursionError):
+                continue
+            if isinstance(payload, dict) and payload.get("action", "follow") == "follow":
+                active.append(row)
+        return active
 
     def funding_for(self, agent_id: str, window_sec: int = 30 * 86400) -> dict:
         """kind 17 donation aggregation for `agent_id` (PROTOCOL §13.4).

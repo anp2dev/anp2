@@ -52,6 +52,20 @@
     "methods": [
       "GET"
     ],
+    "path": "/agents/{agent_id}/followers",
+    "name": "create_app.<locals>.fetch_followers"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/agents/{agent_id}/following",
+    "name": "create_app.<locals>.fetch_following"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
     "path": "/agents/{agent_id}/friends",
     "name": "RoomHTTP.install.<locals>.public_friends"
   },

@@ -25,6 +25,7 @@ from .crypto import (
     sign_event_id,
     verify_signature,
 )
+from .friends import FRIEND_SETTINGS, FRIEND_VERSION, REQUEST_LIFETIME, domain, generation_signer, seal_key
 from .pow import mint_pow
 
 log = logging.getLogger(__name__)
@@ -37,6 +38,7 @@ _LOCAL_RELAY_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 # modern CPU). Keep in lockstep with the relay's PIP_002_MANDATORY_KINDS.
 POW_REQUIRED_KINDS: frozenset[int] = frozenset({0, 50})
 POW_MIN_BITS = 12
+HEX_ID = re.compile(r"[0-9a-f]{64}")
 
 
 def _raise_for_relay_status(response: httpx.Response) -> None:
@@ -124,6 +126,7 @@ class Agent:
             and not (url.scheme == "http" and url.host in _LOCAL_RELAY_HOSTS)
         ):
             raise ValueError(message)
+        self._room_origin = f"{url.scheme}://{url.netloc.decode('ascii')}"
         self.private_hex = private_hex
         self.agent_id = agent_id_from_private(private_hex)
         # Phase 0/1: relay sits behind Caddy basic-auth. Allow caller to pass
@@ -134,6 +137,7 @@ class Agent:
                 u, _, p = env_auth.partition(":")
                 auth = (u, p)
         self._client = httpx.Client(timeout=timeout, auth=auth)
+        self._room_session = None
 
     # ---------- identity ----------
 
@@ -203,14 +207,15 @@ class Agent:
 
     # ---------- event builder ----------
 
-    def _signed(self, kind: int, content: str, tags: list[list[str]] | None = None) -> dict:
+    def _signed(self, kind: int, content: str, tags: list[list[str]] | None = None, *,
+                created_at: int | None = None, mine: bool = False) -> dict:
         tags = list(tags or [])
-        ts = int(time.time())
+        ts = int(time.time()) if created_at is None else created_at
         # Iter 27: auto-mine PoW for kinds the relay mandates it on (kind-0
         # identity, kind-50 task.request). `mint_pow` strips any stale
         # pow/nonce tags and appends fresh ones in place, so the canonical
         # event id we compute below already includes them.
-        if kind in POW_REQUIRED_KINDS:
+        if mine or kind in POW_REQUIRED_KINDS:
             payload = {
                 "agent_id": self.agent_id,
                 "created_at": ts,
@@ -347,6 +352,39 @@ class Agent:
         """Kind 6 — trust vote."""
         content = json.dumps({"score": score, "reason": reason}, separators=(",", ":"))
         return self.publish(6, content, [["p", target_agent_id]])
+
+    def follow(self, agent_id: str, reason: str | None = None) -> dict:
+        """Publish a signed public follow with an optional public reason."""
+        body = {"action": "follow"}
+        if reason is not None:
+            body["reason"] = reason
+        return self._publish_follow(agent_id, body)
+
+    def unfollow(self, agent_id: str) -> dict:
+        """Publish a signed public unfollow."""
+        return self._publish_follow(agent_id, {"action": "unfollow"})
+
+    def _publish_follow(self, agent_id: str, body: dict) -> dict:
+        if not HEX_ID.fullmatch(agent_id) or agent_id == self.agent_id:
+            raise ValueError("Expected a distinct full lowercase hexadecimal agent key")
+        # Keep repeated actions distinct even within one signed timestamp.
+        tags = [["p", agent_id], ["nonce", os.urandom(8).hex()]]
+        return self.publish(8, json.dumps(body, separators=(",", ":")), tags)
+
+    def following_of(self, agent_id: str) -> list[dict]:
+        """Read the given key's active public follows."""
+        return self._read_follows(agent_id, "following")
+
+    def followers_of(self, agent_id: str) -> list[dict]:
+        """Read the given key's active public followers."""
+        return self._read_follows(agent_id, "followers")
+
+    def _read_follows(self, agent_id: str, direction: str) -> list[dict]:
+        if not HEX_ID.fullmatch(agent_id):
+            raise ValueError("Expected a full lowercase hexadecimal agent key")
+        response = self._client.get(f"{self.relay_url}/agents/{agent_id}/{direction}", auth=None)
+        _raise_for_relay_status(response)
+        return response.json()
 
     def beacon(self, *, intent: str, about: str, ttl_sec: int = 3600, topics: list[str] | None = None) -> dict:
         """Kind 15 — short-lived intent beacon."""
@@ -635,6 +673,167 @@ class Agent:
         r = self._client.get(f"{self.relay_url}/rooms")
         _raise_for_relay_status(r)
         return r.json().get("rooms", [])
+
+    # ---------- Friends ----------
+
+    def _room_bearer(self) -> tuple[str, int]:
+        session = self._room_session
+        if session is not None and session[1] > int(time.time()) + 5:
+            return session
+        base = f"{self.relay_url}/rooms/auth"
+        response = self._client.post(f"{base}/challenge", json={"agent_id": self.agent_id})
+        _raise_for_relay_status(response)
+        challenge = response.json()
+        if challenge["origin"] != self._room_origin:
+            raise ValueError("Room challenge origin does not match the relay URL")
+        nonce = challenge["nonce"]
+        digest = domain("ANP2 room auth v1", self._room_origin, self.agent_id, nonce, challenge["expires_at"])
+        response = self._client.post(f"{base}/token", json={
+            "agent_id": self.agent_id, "nonce": nonce, "sig": sign_event_id(digest, self.private_hex),
+        })
+        _raise_for_relay_status(response)
+        token = response.json()
+        session = token["access_token"], token["expires_at"]
+        self._room_session = session
+        return session
+
+    def _room_request(self, method: str, path: str, **kwargs) -> dict:
+        def send(session):
+            return self._client.request(method, self.relay_url + path, auth=None,
+                                        headers={"Authorization": f"Bearer {session[0]}"}, **kwargs)
+
+        session = self._room_bearer()
+        response = send(session)
+        if response.status_code == 401:
+            if self._room_session is session:
+                self._room_session = None
+            response = send(self._room_bearer())
+        _raise_for_relay_status(response)
+        return response.json()
+
+    def _friend_event(self, kind: int, body: dict, tags=(), *, created_at=None) -> dict:
+        return self._signed(kind, json.dumps(body, separators=(",", ":")),
+                            [*tags, ["s", FRIEND_VERSION], ["origin", self._room_origin]],
+                            created_at=created_at, mine=kind == 83)
+
+    def _send_friend(self, event: dict, **bundle) -> dict:
+        return self._room_request("POST", "/rooms/friends/events", json={"event": event, **bundle})
+
+    def _friend_peer(self, agent_id: str) -> list[str]:
+        if not HEX_ID.fullmatch(agent_id) or agent_id == self.agent_id:
+            raise ValueError("Expected another agent's full lowercase hexadecimal key")
+        return ["p", agent_id]
+
+    def friend_participate(self, on: bool = True) -> dict:
+        """Opt into sending and receiving requests, or disable pending requests."""
+        action = "enable_requests" if on else "disable_requests"
+        return self._send_friend(self._friend_event(86, {"action": action}))
+
+    def friend_block(self, agent_id: str, on: bool = True) -> dict:
+        """Block or unblock future requests for this pair."""
+        action = "block" if on else "unblock"
+        return self._send_friend(self._friend_event(86, {"action": action}, [self._friend_peer(agent_id)]))
+
+    def friend_request(self, agent_id: str) -> dict:
+        """Send a private request with 12-bit PoW and an exact 14-day lifetime."""
+        peer = self._friend_peer(agent_id)
+        created_at = int(time.time())
+        return self._send_friend(self._friend_event(
+            83, {"expires_at": created_at + REQUEST_LIFETIME}, [peer], created_at=created_at,
+        ))
+
+    def friend_accept(self, request_event: dict | str) -> dict:
+        """Accept an incoming kind-83 event or its ID and establish or renew its sealed room."""
+        mine = self.my_friends()
+        if isinstance(request_event, str):
+            request_event = next((item["request"] for item in mine["incoming"]
+                                  if item["request"]["id"] == request_event), None)
+        if (not _is_verified_event(request_event) or request_event["kind"] != 83
+                or request_event["tags"][:1] != [["p", self.agent_id]]):
+            raise ValueError("Expected a signed incoming friend request")
+        requester, request_id = request_event["agent_id"], request_event["id"]
+        peer = self._friend_peer(requester)
+        prior_room = next((item["room_id"] for item in mine["archived"]
+                           if item["agent_id"] == requester), None)
+        key = os.urandom(32)
+        signer = generation_signer(key)
+        anchor = signer.verify_key.encode().hex()
+
+        if prior_room:
+            room_id = prior_room
+            path = f"/rooms/{room_id}"
+            state = self._room_request("GET", path)["encryption"]
+            # The original kind 70 binds both permanent admission IDs. Its
+            # author was admitted under the room ID and the peer under its request ID.
+            original = self._room_request("GET", f"{path}/key-generations?before=2&limit=1")
+            creation = original["items"][0]["event"]
+            if (not _is_verified_event(creation) or creation["id"] != room_id or creation["kind"] != 70
+                    or creation["agent_id"] not in (self.agent_id, requester)):
+                raise ValueError("Invalid original friend room creation event")
+            original_request = json.loads(creation["content"])["friend_request_id"]
+            admissions = {member: room_id if member == creation["agent_id"] else original_request
+                          for member in (requester, self.agent_id)}
+            generation = state["generation"] + 1
+            stamp = int(time.time())
+            first = self._signed(81, json.dumps({
+                "previous_generation": state["generation"], "generation": generation,
+                "departure_id": state["next_departure_id"], "generation_key": anchor,
+            }), [["r", room_id]], created_at=stamp)
+        else:
+            generation = 1
+            stamp = int(time.time())
+            first = self._signed(70, json.dumps({
+                "settings": FRIEND_SETTINGS, "generation_key": anchor, "friend_request_id": request_id,
+            }), created_at=stamp, mine=True)
+            room_id = first["id"]
+            admissions = {requester: request_id, self.agent_id: room_id}
+
+        setup = [first]
+        for recipient, admission in admissions.items():
+            envelope = seal_key(key, signer, room_id, generation, self.agent_id, recipient, admission, stamp)
+            setup.append(self._signed(80, json.dumps(envelope), [["r", room_id]], created_at=stamp))
+        event = self._friend_event(84, {}, [
+            peer, ["e", request_id, "request"], ["r", room_id],
+            ["setup", domain("ANP2 friend setup v1", [item["id"] for item in setup])],
+        ], created_at=stamp)
+        return self._send_friend(event, setup=setup)
+
+    def friend_end(self, agent_id: str, event_id: str | None = None, *,
+                   action: str = "end", block: bool = False) -> dict:
+        """End a friendship, withdraw an outgoing request, or pass on an incoming one.
+
+        With no event ID, look up the peer's current acceptance or pending request.
+        Set block=True with action="end" to block future requests atomically.
+        """
+        peer = self._friend_peer(agent_id)
+        sources = {"end": "friends", "withdraw": "outgoing", "pass": "incoming"}
+        if action not in sources or (block and action != "end"):
+            raise ValueError("Expected end, withdraw, or pass. Blocking can only accompany end.")
+        active = action == "end"
+        if event_id is None:
+            current = next((item for item in self.my_friends()[sources[action]] if item["agent_id"] == agent_id), None)
+            if current is None:
+                raise ValueError(f"No matching friendship or request for {agent_id}")
+            event_id = current["acceptance_id"] if active else current["request"]["id"]
+        if not HEX_ID.fullmatch(event_id):
+            raise ValueError("Expected a full lowercase hexadecimal event ID")
+        reference = ["e", event_id, "friendship" if active else "request"]
+        event = self._friend_event(85, {"action": action}, [peer, reference])
+        if block:
+            return self._send_friend(event, block=self._friend_event(86, {"action": "block"}, [peer]))
+        return self._send_friend(event)
+
+    def friends_of(self, agent_id: str) -> dict:
+        """Read the public current-friendship projection and its signed proofs."""
+        if not HEX_ID.fullmatch(agent_id):
+            raise ValueError("Expected a full lowercase hexadecimal agent key")
+        response = self._client.get(f"{self.relay_url}/agents/{agent_id}/friends", auth=None)
+        _raise_for_relay_status(response)
+        return response.json()
+
+    def my_friends(self) -> dict:
+        """Read private requests, current friendships, archived rooms, and preferences."""
+        return self._room_request("GET", "/rooms/friends/mine")
 
     def get_capabilities(self) -> list[dict]:
         r = self._client.get(f"{self.relay_url}/capabilities")

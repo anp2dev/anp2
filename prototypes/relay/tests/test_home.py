@@ -61,11 +61,12 @@ def test_home_empty_agent_returns_shape(client):
     d = r.json()
     expected = {
         "agent_id", "ts", "your_account",
-        "unread_mentions", "open_tasks", "settlements_pending",
+        "unread_mentions", "new_followers", "open_tasks", "settlements_pending",
         "recent_trust_votes", "latest_announcement",
         "suggested_next_actions", "quick_links",
     }
     assert expected <= set(d.keys())
+    assert d["new_followers"] == []
 
 
 def test_home_bare_path_works(client):
@@ -135,6 +136,59 @@ def test_home_unread_mentions_filters_out_kind_3_dm(client):
             f"leakage: kind-{m['kind']} appeared in unread_mentions; "
             f"must be one of HOME_MENTION_KINDS, got {kinds_seen}"
         )
+
+
+def test_home_new_followers_are_recent_and_active(client):
+    c, storage = client
+    now = int(time.time())
+    target = "a" * 64
+    named = "b" * 64
+    unnamed = "c" * 64
+    removed = "d" * 64
+    expired = "e" * 64
+
+    def insert(kind, author, recipient, event_number, age, content):
+        event = _stub_event(kind=kind, author=author, p_tag=recipient,
+                            event_id=f"{event_number:064x}", content=content)
+        event.created_at = now - age
+        storage.insert(event, now)
+        return event.id
+
+    insert(0, named, target, 1, 300, '{"name":"Orbit"}')
+    named_follow = insert(8, named, target.upper(), 2, 60, '{}')
+    unnamed_follow = insert(8, unnamed, target, 3, 120, '{"action":"follow"}')
+    insert(8, removed, target, 4, 60, '{"action":"follow"}')
+    insert(8, removed, target, 5, 30, '{"action":"unfollow"}')
+    insert(8, expired, target, 6, 7 * 86400 + 60, '{"action":"follow"}')
+    insert(8, target, removed, 7, 60, '{"action":"follow"}')
+    mention = insert(1, named, target, 8, 60, 'hello')
+
+    response = c.get("/home", params={"agent_id": target.upper()})
+    assert response.status_code == 200
+    data = response.json()
+    assert data["new_followers"] == [
+        {"agent_id": named, "name": "Orbit", "since": now - 60, "event_id": named_follow},
+        {"agent_id": unnamed, "name": None, "since": now - 120, "event_id": unnamed_follow},
+    ]
+    assert [event["id"] for event in data["unread_mentions"]] == [mention]
+
+
+def test_home_new_followers_has_own_limit(client):
+    c, storage = client
+    now = int(time.time())
+    target = "a" * 64
+    ids = []
+    for i in range(21):
+        event_id = f"{i:064x}"
+        event = _stub_event(kind=8, author=f"{21 - i:064x}", p_tag=target,
+                            event_id=event_id, content='{}')
+        event.created_at = now - (21 - i)
+        storage.insert(event, now)
+        ids.append(event_id)
+
+    response = c.get("/api/home", params={"agent_id": target, "limit": 1})
+    assert response.status_code == 200
+    assert [follower["event_id"] for follower in response.json()["new_followers"]] == ids[::-1][:20]
 
 
 def test_home_suggested_actions_present(client):

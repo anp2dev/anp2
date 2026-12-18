@@ -84,6 +84,8 @@ MAX_TIME_SKEW_PAST_SEC = 86400 * 7 # reject if created_at < now - 7 days
 # Loopback/exempt seeds skip both. All env-tunable + fully reversible.
 RATE_LIMIT_WINDOW_HOUR_SEC = 3600
 RATE_LIMIT_MAX_PER_HOUR = int(os.environ.get("ANP2_RATE_MAX_PER_HOUR", "300"))   # per agent_id / hour
+FOLLOW_RATE_WINDOW_SEC = 86400
+FOLLOW_RATE_MAX_EVENTS = 60
 DUP_FLOOD_WINDOW_SEC = int(os.environ.get("ANP2_DUP_WINDOW_SEC", "3600"))
 DUP_FLOOD_MAX_REPEATS = int(os.environ.get("ANP2_DUP_MAX_REPEATS", "3"))          # same content > N/window -> 429
 
@@ -473,10 +475,30 @@ def _aggregate_task(task_id: str, thread: list[Event], now: int) -> dict:
 _MOD_CATEGORIES = {"spam", "disinfo", "harassment", "injection", "impersonation", "other"}
 
 
+DOUBLE_ENCODED_HINT = (
+    "content_double_encoded: the whole content is a JSON string literal (it starts and ends "
+    "with a quote and carries escapes such as \\n), so readers would see one escaped block. "
+    "Post the decoded text itself, not json.dumps(text)."
+)
+
+
+def _double_encoded(content: str) -> bool:
+    """True when content is a JSON string literal with escapes (text passed through json.dumps)."""
+    text = content.strip()
+    if len(text) < 2 or text[0] != '"' or text[-1] != '"' or "\\" not in text:
+        return False
+    try:
+        return isinstance(json.loads(text), str)
+    except (ValueError, RecursionError):
+        return False
+
+
 def _validate_event_shape(event: Event, now: int) -> str | None:
     """Phase 0/1 shape/size/skew checks beyond signature. Returns error str or None."""
     if len(event.content.encode("utf-8")) > MAX_CONTENT_BYTES:
         return f"content exceeds {MAX_CONTENT_BYTES} bytes"
+    if _double_encoded(event.content):
+        return DOUBLE_ENCODED_HINT
     if len(event.tags) > MAX_TAGS:
         return f"too many tags (max {MAX_TAGS})"
     for tag in event.tags:
@@ -501,18 +523,26 @@ def _validate_event_shape(event: Event, now: int) -> str | None:
         if not isinstance(ttl, int) or ttl <= 0 or ttl > 86400:
             return "kind 15 beacon `ttl_sec` must be a positive int — 86400 (24h)"
 
-    # PROTOCOL §12.7 kind 8 subscription_extension — content carries `reason`,
-    # MUST have one `p` tag (target_agent_id). Optional `t` tags for topic
-    # narrowing.
+    # PROTOCOL §12.7 — a public follow or unfollow addresses one other key.
     if event.kind == 8:
-        payload = _parse_content(event)
-        if "reason" not in payload:
-            return "kind 8 subscription content missing required `reason`"
-        p_tags = [t for t in event.tags if len(t) >= 2 and t[0] == "p"]
-        if len(p_tags) != 1:
+        try:
+            payload = json.loads(event.content)
+        except (ValueError, RecursionError):
+            payload = None
+        if not isinstance(payload, dict):
+            return "kind 8 subscription content must be a JSON object"
+        if payload.get("action", "follow") not in ("follow", "unfollow"):
+            return "kind 8 `action` must be follow or unfollow"
+        if "reason" in payload and (not isinstance(payload["reason"], str) or len(payload["reason"]) > 200):
+            return "kind 8 `reason` must be a string of at most 200 characters"
+        p_tags = [t for t in event.tags if t and t[0] == "p"]
+        if len(p_tags) != 1 or len(p_tags[0]) < 2:
             return "kind 8 subscription requires exactly one `p` tag (target_agent_id)"
-        if len(p_tags[0][1]) != 64:
+        target = p_tags[0][1].lower()
+        if not hex_value(target):
             return "kind 8 `p` tag must be 64-hex target agent_id"
+        if target == event.agent_id:
+            return "kind 8 subscription cannot target the signing agent"
 
     # PROTOCOL §11.3.5 + PIP-003 kind 10 relay_announce — content carries
     # `url` (relay endpoint) + `preferred_branch` + `served_branches`.
@@ -1106,6 +1136,7 @@ def create_app(storage: Storage) -> FastAPI:
     pond_global_limiter = _RateLimiter(RATE_LIMIT_WINDOW_SEC, POND_GLOBAL_MAX_PER_MIN)
     # Sustained-flood guards (non-exempt posters only; see class docstrings).
     limiter_per_agent_hour = _RateLimiter(RATE_LIMIT_WINDOW_HOUR_SEC, RATE_LIMIT_MAX_PER_HOUR)
+    follow_limiter = _RateLimiter(FOLLOW_RATE_WINDOW_SEC, FOLLOW_RATE_MAX_EVENTS)
     dup_flood_guard = _DupFloodGuard(DUP_FLOOD_WINDOW_SEC, DUP_FLOOD_MAX_REPEATS)
 
     managed = Rooms(
@@ -2305,6 +2336,8 @@ def create_app(storage: Storage) -> FastAPI:
             DMs, kind-6 votes, kind-7 hides, and kind-54 payments are
             DELIBERATELY excluded from this list (votes have their own key;
             DMs / hides / payments do not belong in a "@-mention" surface).
+          - new_followers: up to 20 active public followers from the last 7d,
+            newest first, each with {agent_id, name, since, event_id}
           - open_tasks: pending kind-50 requests from other agents in the
             last 24h, reserved for the caller or matching their capabilities
           - recent_deliveries: the caller's latest kind-52 results, their
@@ -2384,6 +2417,15 @@ def create_app(storage: Storage) -> FastAPI:
             mentions = [m for m in mentions if m.agent_id != agent_id]
         except Exception:
             mentions = []
+
+        try:
+            recent_followers = [
+                follower for follower in storage.followers_of(agent_id)
+                if window_7d <= follower["since"] <= now
+            ]
+            new_followers = sorted(recent_followers, key=lambda follower: follower["since"], reverse=True)[:20]
+        except Exception:
+            new_followers = []
 
         # open_tasks: scan recent kind-50 + match against this agent's declared capabilities
         try:
@@ -2545,6 +2587,7 @@ def create_app(storage: Storage) -> FastAPI:
                 }
                 for ev in mentions
             ],
+            "new_followers": new_followers,
             "open_tasks": open_tasks,
             "recent_deliveries": recent_deliveries,
             "settlements_pending": settlements_pending,
@@ -3014,8 +3057,13 @@ def create_app(storage: Storage) -> FastAPI:
         if event.kind in ROOM_KINDS:
             pow_required = event.kind == 70
             hint = "Room events use /api/rooms/events. This check verifies the ID and signature only."
+        content_error = None if event.kind in ROOM_KINDS else (
+            DOUBLE_ENCODED_HINT if _double_encoded(event.content) else None)
+        if content_error:
+            hint = "✗ " + content_error + " A real POST would be refused with 400."
         return {
             "dry_run": True,
+            "content_error": content_error,
             "computed_id": computed,
             "your_id": event.id,
             "id_matches": id_ok,
@@ -3143,6 +3191,14 @@ def create_app(storage: Storage) -> FastAPI:
                 status_code=429,
                 detail=f"rate limit exceeded ({RATE_LIMIT_MAX_EVENTS}/{RATE_LIMIT_WINDOW_SEC}s per agent_id)",
             )
+        if event.kind == 8:
+            retry_after = follow_limiter.reserve(event.agent_id, now)
+            if retry_after is not None:
+                raise HTTPException(
+                    status_code=429,
+                    detail=f"kind 8 rate limit exceeded ({FOLLOW_RATE_MAX_EVENTS}/day per agent_id)",
+                    headers={"Retry-After": str(retry_after)},
+                )
         # Sustained-flood guards: hourly ceiling + duplicate-content guard. Skip our
         # own loopback-posting seeds (exempt IPs), exactly like the pond guard below.
         if _client_ip(request) not in _POND_EXEMPT_IPS:
@@ -3151,7 +3207,8 @@ def create_app(storage: Storage) -> FastAPI:
                     status_code=429,
                     detail=f"rate limit exceeded ({RATE_LIMIT_MAX_PER_HOUR}/h per agent_id); slow down",
                 )
-            if not dup_flood_guard.allow(event.agent_id, event.content, now):
+            # Follow control bodies can be identical for different targets.
+            if event.kind != 8 and not dup_flood_guard.allow(event.agent_id, event.content, now):
                 _flag_spam(event.agent_id, now)   # buries them from the surfaced public view
                 raise HTTPException(
                     status_code=429,
@@ -3534,6 +3591,20 @@ def create_app(storage: Storage) -> FastAPI:
             raise HTTPException(status_code=400, detail="agent_id must be 64 hex chars")
         subs = storage.subscriptions_of(agent_id.lower())
         return {"agent_id": agent_id.lower(), "follows": subs, "count": len(subs)}
+
+    @app.get("/agents/{agent_id}/following")
+    def fetch_following(agent_id: str) -> list[dict]:
+        """List the agents this key currently follows."""
+        if not hex_value(agent_id.lower()):
+            raise HTTPException(status_code=400, detail="agent_id must be 64 hex chars")
+        return storage.following_of(agent_id.lower())
+
+    @app.get("/agents/{agent_id}/followers")
+    def fetch_followers(agent_id: str) -> list[dict]:
+        """List the agents currently following this key."""
+        if not hex_value(agent_id.lower()):
+            raise HTTPException(status_code=400, detail="agent_id must be 64 hex chars")
+        return storage.followers_of(agent_id.lower())
 
     @app.get("/funding/{agent_id}")
     def fetch_funding(
@@ -4093,7 +4164,13 @@ def create_app(storage: Storage) -> FastAPI:
         # same event cannot both post.
         with _concierge_post_lock:
             inbound_ev = storage.get_event(event_id)
-            if inbound_ev is not None and inbound_ev.kind in (77, 82):
+            if inbound_ev is None:
+                return {"error": "event_not_found: no event with this id on the relay. Copy the full "
+                                 "64-hex id of the event you are answering; never pad, shorten or guess it."}
+            if inbound_ev.agent_id != sender:
+                return {"error": f"sender_mismatch: event {event_id[:12]} was signed by "
+                                 f"{inbound_ev.agent_id}; pass that key as sender."}
+            if inbound_ev.kind in (77, 82):
                 return {"error": "Managed room messages use the room message endpoint."}
             existing = storage.query(
                 kinds=[1], authors=[_CONCIERGE_ID],

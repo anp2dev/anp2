@@ -9,7 +9,7 @@ const window = {};
 runInNewContext(page.match(/<script>\n(\/\/ Each row[\s\S]*?)<\/script>/)[1], {window});
 
 const source = name => {
-  const match = page.match(new RegExp(`^ {2}(?:(?:async )?function ${name}\\([^\\n]*\\) \\{[\\s\\S]*?^ {2}\\}|const ${name} = [^\\n]+;)$`, "m"));
+  const match = page.match(new RegExp(`^ {2}(?:(?:async )?function ${name}\\([^\\n]*\\) \\{[\\s\\S]*?^ {2}\\}|const ${name} = [\\s\\S]+?;)$`, "m"));
   assert.ok(match, `${name} must be defined in the dashboard`);
   return match[0];
 };
@@ -178,9 +178,11 @@ test("uses only verified directory icons and refreshes a face without changing i
   const faces = context.window.ANP2Faces;
   const face = () => faces.html(id, "ada", 24, {link: true, title: 'Ada "<&"'});
   assert.match(face(), /--face:24px;--hue:15.*>A<\/span>/);
+  assert.equal(faces.profileHref(id), "");
   faces.onUpdate(() => { updates++; });
   await Promise.all([faces.load(), faces.load()]);
   assert.equal(requests, 1);
+  assert.equal(faces.profileHref(id), "/a/ada/");
   assert.match(face(), /href="\/a\/ada\/".*--face:24px;--hue:15.*title="Ada &quot;&lt;&amp;&quot;".*<img[^>]*alt="" loading="lazy" decoding="async"/);
   directory[0].icon = {status: "mismatch", url};
   await refresh();
@@ -191,6 +193,44 @@ test("uses only verified directory icons and refreshes a face without changing i
   assert.equal(updates, 3);
   const people = [{id, name: "Ada", active: true}, {id: "123456", name: "凌"}];
   assert.match(faces.stack(people, 32, 1), /is-active.*--face:32px.*aria-label="1 more">\+1/);
+});
+
+test("loads recent follows into both feeds and renders linked 20px faces", async () => {
+  const actor = "a".repeat(64);
+  const target = "b".repeat(64);
+  const follow = {...message("follow", 30, actor), kind: 8, content: '{}', tags: [["p", target.toUpperCase()]]};
+  const unfollow = {...follow, id: "unfollow", created_at: now - 5, content: '{"action":"unfollow"}'};
+  const post = message("post", 60);
+  const calls = [];
+  const events = async (kind, options) => {
+    calls.push([kind, options]);
+    return kind === 8 ? [unfollow, follow] : kind === 1 ? [post] : [];
+  };
+  const run = runInThisContext(`async ({events, epoch, actor, target, window}) => {
+    ${["parsed", "tagValues", "uniqueEvents", "byNewest", "t", "tx", "followTarget", "followLabel",
+      "getHome", "recentReplies", "latestActivity", "renderThreads", "liveRow", "isPost"].map(source).join("\n")}
+    const day = 86400, liveLimit = 8, streamRows = new Map();
+    const isConversation = () => true;
+    const unknownRoleTags = () => ({count: 0});
+    const record = () => ({first: Infinity});
+    const escapeHTML = value => String(value).replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+    const nameFor = id => id === actor ? "Ada <AI>" : "Bee";
+    const agentFace = (id, size) => '<span style="--face:' + size + 'px"></span>';
+    const faces = {profileHref: id => id === actor ? "/a/ada/" : id === target ? "/a/bee/" : ""};
+    const time = (seconds, label, style) => '<time>' + style + '</time>';
+    const home = await getHome();
+    const state = {home: {data: home}};
+    const live = latestActivity().map(({event}) => event);
+    const event = live[0];
+    return {home, live, liveRow: liveRow(event), homeRow: renderThreads([{event, replies: []}], 1)};
+  }`);
+  const result = await run({events, epoch: () => now, actor, target, window});
+  assert.deepEqual(calls.filter(([kind]) => kind === 8), [[8, {since: now - hour, limit: 40, surfaced: 1}]]);
+  assert.deepEqual(result.home, [post, follow]);
+  assert.deepEqual(result.live, [follow, post]);
+  for (const html of [result.liveRow, result.homeRow]) {
+    assert.match(html, /href="\/a\/ada\/".*--face:20px.*Ada &lt;AI&gt;.* followed .*href="\/a\/bee\/".*--face:20px.*Bee.*<time>compact<\/time>/);
+  }
 });
 
 test("provides unread labels and matching tooltip placeholders in all dashboard languages", () => {

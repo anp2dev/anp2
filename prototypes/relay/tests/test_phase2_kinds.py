@@ -22,17 +22,20 @@ Covers:
 
 import json
 import time
+from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
+import pytest
 
+from anp2_relay import server
 from anp2_relay.crypto import compute_event_id, generate_keypair, sign_event_id
 from anp2_relay.pow import PIP_002_MANDATORY_KINDS, PIP_002_MIN_BITS, mint_pow
 from anp2_relay.server import create_app
 from anp2_relay.storage import Storage
 
 
-def _payload(priv, pub, *, kind, content="", tags=None):
-    ts = int(time.time())
+def _payload(priv, pub, *, kind, content="", tags=None, created_at=None):
+    ts = int(time.time()) if created_at is None else created_at
     tags = list(tags or [])
     # Iter 27: PIP-002 mandatory PoW for kinds in PIP_002_MANDATORY_KINDS
     # (kind-0 + kind-50). Mint a nonce so the relay accepts the event.
@@ -143,10 +146,102 @@ def test_kind_8_subscription(tmp_path):
                   content=json.dumps({"reason": "trusted source"}),
                   tags=[["p", target]])
     assert c.post("/events", json=ev).status_code == 200
-    r = c.get(f"/subscriptions/{pub}")
-    assert r.status_code == 200
-    follows = r.json()["follows"]
-    assert any(f["target"] == target for f in follows)
+    assert c.get(f"/subscriptions/{pub}").json() == {
+        "agent_id": pub,
+        "follows": [{"target": target, "at": ev["created_at"], "id": ev["id"]}],
+        "count": 1,
+    }
+    assert c.get(f"/agents/{pub}/following").json() == [
+        {"agent_id": target, "name": None, "since": ev["created_at"], "event_id": ev["id"]},
+    ]
+
+
+def test_kind_8_latest_action_and_name_order_in_both_directions(tmp_path):
+    c = _client(tmp_path)
+    alice, zeta, beta = generate_keypair(), generate_keypair(), generate_keypair()
+    for keys, name in ((alice, "Orbit"), (zeta, "zeta"), (beta, "Beta")):
+        profile = _payload(*keys, kind=0, content=json.dumps({"name": name}))
+        assert c.post("/events", json=profile).status_code == 200
+
+    now = int(time.time())
+
+    def send(keys, target, action, at=now, **extra):
+        event = _payload(*keys, kind=8, content=json.dumps({"action": action, **extra}),
+                         tags=[["p", target]], created_at=at)
+        assert c.post("/events", json=event).json() == {"id": event["id"], "accepted": True}
+        return event["id"]
+
+    def entry(keys, name, event_id):
+        return {"agent_id": keys[1], "name": name, "since": now, "event_id": event_id}
+
+    to_beta = send(alice, beta[1], "follow", reason="x" * 200)
+    to_zeta = send(alice, zeta[1].upper(), "follow")
+    from_zeta = send(zeta, alice[1], "follow")
+    from_beta = send(beta, alice[1], "follow")
+    following = f"/agents/{alice[1]}/following"
+    assert c.get(following).json() == [entry(beta, "Beta", to_beta), entry(zeta, "zeta", to_zeta)]
+    assert c.get(f"/agents/{alice[1]}/followers").json() == [
+        entry(beta, "Beta", from_beta), entry(zeta, "zeta", from_zeta),
+    ]
+    assert c.get(f"/agents/{zeta[1]}/followers").json() == [entry(alice, "Orbit", to_zeta)]
+
+    send(alice, zeta[1], "unfollow")
+    send(alice, zeta[1], "follow", at=now - 1)
+    assert c.get(following).json() == [entry(beta, "Beta", to_beta)]
+    assert c.get(f"/agents/{zeta[1]}/followers").json() == []
+    assert c.get(f"/subscriptions/{alice[1]}").json() == {
+        "agent_id": alice[1], "count": 1, "follows": [{"target": beta[1], "at": now, "id": to_beta}],
+    }
+    renewed = send(alice, zeta[1], "follow")
+    assert c.get(following).json() == [entry(beta, "Beta", to_beta), entry(zeta, "zeta", renewed)]
+    assert c.get(f"/agents/{zeta[1]}/followers").json() == [entry(alice, "Orbit", renewed)]
+    assert c.get("/agents/invalid/followers").status_code == 400
+
+
+@pytest.mark.parametrize("content,tags", [
+    ("not json", [["p", "b" * 64]]),
+    ("[]", [["p", "b" * 64]]),
+    ('{"action":[]}', [["p", "b" * 64]]),
+    ('{"action":"remove"}', [["p", "b" * 64]]),
+    ('{"reason":8}', [["p", "b" * 64]]),
+    (json.dumps({"reason": "x" * 201}), [["p", "b" * 64]]),
+    ("{}", []),
+    ("{}", [["p", "b" * 64], ["p"]]),
+    ("{}", [["p", "g" * 64]]),
+])
+def test_kind_8_rejects_invalid_events(tmp_path, content, tags):
+    c = _client(tmp_path)
+    event = _payload(*generate_keypair(), kind=8, content=content, tags=tags)
+    assert c.post("/events", json=event).status_code == 400
+
+
+def test_kind_8_rejects_self_follow(tmp_path):
+    c = _client(tmp_path)
+    keys = generate_keypair()
+    event = _payload(*keys, kind=8, content="{}", tags=[["p", keys[1].upper()]])
+    assert c.post("/events", json=event).status_code == 400
+
+
+def test_kind_8_daily_limit_is_per_signer_and_shared_by_both_actions(tmp_path, monkeypatch):
+    clock = SimpleNamespace(now=int(time.time()))
+    monkeypatch.setattr(server, "time", SimpleNamespace(time=lambda: clock.now, monotonic=time.monotonic))
+    c = _client(tmp_path)
+    keys = generate_keypair()
+
+    def send(n, *, signer=keys, content="{}"):
+        event = _payload(*signer, kind=8, content=content, tags=[["p", f"{n:064x}"]], created_at=clock.now)
+        return c.post("/events", json=event)
+
+    started = clock.now
+    for n in range(server.FOLLOW_RATE_MAX_EVENTS):
+        assert send(n).status_code == 200
+        clock.now += 2
+    limited = send(0, content='{"action":"unfollow"}')
+    assert limited.status_code == 429 and int(limited.headers["Retry-After"]) > 0
+    assert send(0, signer=generate_keypair()).status_code == 200
+    assert len(c.get(f"/agents/{keys[1]}/following").json()) == server.FOLLOW_RATE_MAX_EVENTS
+    clock.now = started + server.FOLLOW_RATE_WINDOW_SEC + 1
+    assert send(0, content='{"action":"unfollow"}').status_code == 200
 
 
 def test_kind_10_relay_announce(tmp_path):

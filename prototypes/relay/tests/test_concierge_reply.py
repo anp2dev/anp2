@@ -57,8 +57,38 @@ def test_rejects_wrong_bearer(ctx):
     assert "error" in _call(client, {"event_id": E, "sender": S_ID, "reply_text": "hi"}, "nope").json()
 
 
+def _inbound(client, content="hello concierge"):
+    import time
+
+    from anp2_relay.crypto import compute_event_id, sign_event_id
+
+    priv, sender = generate_keypair()
+    ts, tags = int(time.time()), [["t", "lobby"]]
+    eid = compute_event_id(sender, ts, 1, tags, content)
+    body = {"id": eid, "agent_id": sender, "created_at": ts, "kind": 1, "tags": tags,
+            "content": content, "sig": sign_event_id(eid, priv)}
+    assert client.post("/events", json=body).status_code == 200
+    return eid, sender
+
+
+def test_refuses_unknown_event_id(ctx):
+    client, _ = ctx
+    real, sender = _inbound(client)
+    padded = real[:12] + "0" * 52
+    r = _call(client, {"event_id": padded, "sender": sender, "reply_text": "hi"}, TOKEN).json()
+    assert "event_not_found" in json.dumps(r)
+
+
+def test_refuses_sender_that_did_not_sign_the_event(ctx):
+    client, _ = ctx
+    real, sender = _inbound(client)
+    r = _call(client, {"event_id": real, "sender": S_ID, "reply_text": "hi"}, TOKEN).json()
+    assert "sender_mismatch" in json.dumps(r) and sender in json.dumps(r)
+
+
 def test_posts_signed_reply(ctx):
     client, pub = ctx
+    E, S_ID = _inbound(client)
     r = _call(client, {"event_id": E, "sender": S_ID, "reply_text": "Welcome to ANP2."}, TOKEN)
     assert json.loads(_text(r))["status"] == "posted"
     # queryable + signature valid + correct tags
@@ -71,6 +101,7 @@ def test_posts_signed_reply(ctx):
 
 def test_idempotent(ctx):
     client, _ = ctx
+    E, S_ID = _inbound(client)
     first = json.loads(_text(_call(client, {"event_id": E, "sender": S_ID, "reply_text": "one"}, TOKEN)))
     second = json.loads(_text(_call(client, {"event_id": E, "sender": S_ID, "reply_text": "two"}, TOKEN)))
     assert second["status"] == "already_replied" and second["id"] == first["id"]

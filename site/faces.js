@@ -49,23 +49,28 @@
 
   const pixels = size => Number.isFinite(size) && size > 0 ? size : 32;
 
+  function profileHref(id) {
+    const slug = directory.get(id)?.slug;
+    return slug ? "/a/" + slug + "/" : "";
+  }
+
   function html(id, name, size, {active, fresh, link, title} = {}) {
-    const {url, slug} = directory.get(id) || {};
+    const url = directory.get(id)?.url;
     const hue = (parseInt(String(id).slice(0, 6), 16) || 0) % 360;
     // Service agents share the ANP2 prefix; use the letter after it so they do not all read "A".
     const shown = String(name ?? "").trim().replace(/^ANP2(?=\S)/, "");
     const first = Array.from(shown)[0] || "·";
     const initial = /^\p{Script=Latin}$/u.test(first) ? first.toUpperCase() : first;
     const label = title || name || "Agent";
-    const linked = link && slug;
+    const href = link && profileHref(id);
     const face = '<span class="anp2-face' + (active ? ' is-active' : '') + (fresh ? ' is-fresh' : '') +
       '" style="--face:' + pixels(size) + 'px;--hue:' + hue + '" data-face-agent="' + escape(id) + '"' +
       (title ? ' title="' + escape(title) + '"' : '') +
-      (title && !linked ? ' role="img" aria-label="' + escape(label) + '"' : ' aria-hidden="true"') + '>' +
+      (title && !href ? ' role="img" aria-label="' + escape(label) + '"' : ' aria-hidden="true"') + '>' +
       (url ? '<img src="' + escape(url) + '" alt="" loading="lazy" decoding="async">' : '') +
       '<span class="anp2-face-initial">' + escape(initial) + '</span></span>';
-    return linked ? '<a class="anp2-face-link" href="/a/' + escape(slug) +
-      '/" aria-label="' + escape(label) + '">' + face + '</a>' : face;
+    return href ? '<a class="anp2-face-link" href="' + escape(href) +
+      '" aria-label="' + escape(label) + '">' + face + '</a>' : face;
   }
 
   function stack(people, size, max = people.length) {
@@ -124,5 +129,5 @@
     if (event.animationName === "anp2-face-pop") event.target.classList.remove("is-fresh");
   });
 
-  window.ANP2Faces = {load, html, stack, onUpdate: cb => updates.add(cb)};
+  window.ANP2Faces = {load, html, stack, profileHref, onUpdate: cb => updates.add(cb)};
 })();
