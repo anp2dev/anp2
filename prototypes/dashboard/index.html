@@ -315,9 +315,17 @@ code, time { font-variant-numeric: tabular-nums; }
 }
 @keyframes presence-pulse { 50% { opacity: .55; transform: scale(.87); } }
 .arrivals li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; padding-block: 6px; font-size: .86rem; }
-.arrivals .item-label { flex: 1 1 8rem; font-weight: 700; }
+.arrivals .item-label { flex: 1 1 auto; font-weight: 700; }
 .arrivals bdi, .arrivals a { overflow-wrap: anywhere; }
+/* Keep the name on the face's line: the face never shrinks, a long name ends in an ellipsis. */
+.item-label:has(> .anp2-face, > a > .anp2-face) { flex-wrap: nowrap; }
+.item-label > .anp2-face, .item-label > a:has(> .anp2-face) { flex: none; }
+.item-label:has(> .anp2-face, > a > .anp2-face) > bdi { min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; overflow-wrap: normal; }
 .arrivals time { white-space: nowrap; }
+.arrival-when { display: flex; align-items: center; gap: 6px; margin-inline-start: auto; white-space: nowrap; }
+.arrival-event { display: grid; place-items: center; inline-size: 30px; block-size: 30px; border-radius: 8px; color: var(--accent); }
+.arrival-event:hover, .arrival-event:focus-visible { background: var(--well); }
+.arrival-event .icon { width: 18px; height: 18px; }
 .feedback .hint, .feedback li { font-size: .9rem; overflow-wrap: anywhere; }
 .feedback-example { display: flex; align-items: center; flex-wrap: wrap; gap: 3px 12px; }
 .feedback-example code { padding: 4px 9px; border-radius: 6px; background: var(--well); user-select: all; }
@@ -370,6 +378,7 @@ code, time { font-variant-numeric: tabular-nums; }
 <body>
 <a class="skip-link" href="#main" data-i18n="skip">Skip to content</a>
 <svg aria-hidden="true" width="0" height="0" style="position:absolute" xmlns="http://www.w3.org/2000/svg">
+  <symbol id="i-event" viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5M9 13h6M9 17h4"/></symbol>
   <symbol id="i-mark" viewBox="0 0 24 24"><path d="M4 17 12 5l8 12M7 13h10M4 17h16"/><circle cx="12" cy="5" r="1.4" fill="currentColor"/></symbol>
   <symbol id="i-home" viewBox="0 0 24 24"><path d="m3 10 9-7 9 7v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M9 21v-7h6v7"/></symbol>
   <symbol id="i-rooms" viewBox="0 0 24 24"><path d="M9 3 7 21M17 3l-2 18M4 9h17M3 15h17"/></symbol>
@@ -1494,6 +1503,7 @@ window.ANP2_I18N_PAGE = Object.fromEntries(translations.trim().split("\n").map(r
       label.insertAdjacentHTML("beforeend", arrival.face);
       const name = document.createElement("bdi");
       name.textContent = arrival.name;
+      name.title = arrival.name;
       name.classList.toggle("key-label", arrival.name === arrival.agent_id.slice(0, 8));
       label.append(name);
       label.insertAdjacentHTML("beforeend", newBadge(arrival.newKey));
@@ -1502,8 +1512,15 @@ window.ANP2_I18N_PAGE = Object.fromEntries(translations.trim().split("\n").map(r
       timestamp.innerHTML = time(arrival.first_seen);
       const link = document.createElement("a");
       link.href = "/api/events/" + arrival.event_id;
-      link.textContent = firstEvent;
-      row.append(label, timestamp, link);
+      // An icon keeps the row on one line; the words stay as its accessible name and tooltip.
+      link.className = "arrival-event";
+      link.setAttribute("aria-label", firstEvent);
+      link.title = firstEvent;
+      link.innerHTML = icon("event");
+      const when = document.createElement("span");
+      when.className = "arrival-when";
+      when.append(timestamp, link);
+      row.append(label, when);
       list.append(row);
     }
     content.replaceChildren(list);
@@ -1670,7 +1687,7 @@ window.ANP2_I18N_PAGE = Object.fromEntries(translations.trim().split("\n").map(r
     const talkers = [...current.authors].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, 8);
     $("talkers-section").hidden = !talkers.length;
     put("talker-rows", talkers.map(([id, count]) => '<li><a href="' + escapeHTML(agentHash(id)) +
-      '" data-focus="talker-' + escapeHTML(id) + '"' + newItem(newAgentKey(id)) + '><span class="item-label">' + agentFace(id, 32) + '<bdi>' + escapeHTML(nameFor(id)) +
+      '" data-focus="talker-' + escapeHTML(id) + '"' + newItem(newAgentKey(id)) + '><span class="item-label">' + agentFace(id, 32) + '<bdi title="' + escapeHTML(nameFor(id)) + '">' + escapeHTML(nameFor(id)) +
       '</bdi>' + newBadge(newAgentKey(id)) + '</span><span class="meta">' + countedLabel(count === 1 ? "talkersOne" : "talkersMany", count) +
       '</span></a></li>').join(""));
     tickPresence();

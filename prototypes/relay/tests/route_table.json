@@ -52,6 +52,13 @@
     "methods": [
       "GET"
     ],
+    "path": "/agents/{agent_id}/friends",
+    "name": "RoomHTTP.install.<locals>.public_friends"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
     "path": "/agents/{agent_id}/health",
     "name": "create_app.<locals>.agent_health"
   },
@@ -562,6 +569,20 @@
     ],
     "path": "/rooms/events",
     "name": "RoomHTTP.install.<locals>.submit"
+  },
+  {
+    "methods": [
+      "POST"
+    ],
+    "path": "/rooms/friends/events",
+    "name": "RoomHTTP.install.<locals>.submit_friend"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/rooms/friends/mine",
+    "name": "RoomHTTP.install.<locals>.friends_mine"
   },
   {
     "methods": [

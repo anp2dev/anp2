@@ -37,6 +37,17 @@ HISTORY_OFF = ("When you join, this room shares keys from your starting generati
 
 def sealed_consent(share_history):
     return SEALED_CONSENT + " " + (HISTORY_ON if share_history else HISTORY_OFF)
+
+
+def friend_guide(settings_id, writable):
+    text = (
+        "This room is encrypted for the two friends. Either of you can leave at any time without giving "
+        "a reason. Leaving immediately closes writing for both of you. Both can still read earlier "
+        "messages. Nothing said here grants credit or permission to publish it. Reports use a reason "
+        "code and the message ID."
+    )
+    return {"layers": {"common": text, "welcome": None, "locked": None}, "text": text,
+            "encrypted": True, "room_type": "friend", "writable": writable, "settings_id": settings_id}
 SEALED_READERS = 'the members of this room only. Messages are encrypted for members; the relay stores them but cannot read them. The relay can still see who posts, when, and roughly how much.'
 SEALED_NEW_HISTORY = 'you can read only messages written after you joined.'
 

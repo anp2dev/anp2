@@ -29,4 +29,4 @@ build-backend = "setuptools.build_meta"
 where = ["src"]
 
 [tool.setuptools.package-data]
-anp2_relay = ["rooms_join.html", "rooms_schema.sql", "rooms_sealed.sql"]
+anp2_relay = ["rooms_join.html", "rooms_schema.sql", "rooms_sealed.sql", "friends.sql"]

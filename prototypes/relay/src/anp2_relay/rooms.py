@@ -11,8 +11,11 @@ import time
 
 from .crypto import verify_signature
 from .events import Event
+from .friends import Friends
+from .friends_protocol import REPORT_REASONS
+from .friends_schema import check_reservation
 from .rooms_guide import room_guide, sealed_consent
-from .rooms_sealed import SealedWrites, migrate, preflight, verify_evidence
+from .rooms_sealed import SealedWrites, migrate, verify_evidence
 from .rooms_protocol import (
     GUIDE, NOTICE, RoomError, check, create_pow, digest, domain, dump, encryption_requested, hex_value, new_secret,
 )
@@ -51,6 +54,7 @@ class Rooms:
         self.enabled = False
         self.installed = False
         self.encrypted_enabled = False
+        self.friends = Friends(self)
         self.notify = lambda: None
         self.wake_worker = lambda: None
 
@@ -70,6 +74,7 @@ class Rooms:
 
     def set_enabled(self, enabled):
         with self.transaction(available=False) as conn:
+            check_reservation(conn)
             installed = one(conn, "SELECT 1 FROM sqlite_master WHERE name = 'room_schema'") is not None
             if enabled and not installed:
                 # execute() keeps the migration and preflight in a single transaction.
@@ -83,7 +88,6 @@ class Rooms:
                 installed = True
             if installed:
                 migrate(conn)
-                preflight(conn)
             else:
                 check(not one(conn, "SELECT 1 FROM events WHERE kind BETWEEN 80 AND 82 LIMIT 1"),
                       "rooms_unavailable")
@@ -170,7 +174,7 @@ class Rooms:
     @staticmethod
     def projection(conn, state, settings, count):
         room = state["id"]
-        if not settings["listed"]:
+        if not settings["listed"] or one(conn, "SELECT 1 FROM friend_room WHERE room_id=?", (room,)):
             conn.execute("DELETE FROM room_public_header WHERE room_id=?", (room,))
             conn.execute("DELETE FROM room_public_item WHERE room_id=?", (room,))
             return
@@ -182,7 +186,8 @@ class Rooms:
 
     @staticmethod
     def project_message(conn, row):
-        if not one(conn, "SELECT 1 FROM room_public_header WHERE room_id=?", (row["room_id"],)):
+        if not one(conn, """SELECT 1 FROM room_public_header h WHERE room_id=?
+                   AND NOT EXISTS (SELECT 1 FROM friend_room f WHERE f.room_id=h.room_id)""", (row["room_id"],)):
             return
         location = row["room_id"], row["sequence"]
         if row["held"] and row["published_at"] is None:
@@ -208,6 +213,7 @@ class Rooms:
 
     def release(self, conn, message, now, emitted):
         check(self.enabled, "rooms_unavailable")
+        check(not one(conn, "SELECT 1 FROM friend_room WHERE room_id=?", (message["room_id"],)), "room_forbidden")
         check(message["generation"] is None)
         check(not message["held"], "room_release_held")
         if message["published_at"] is not None:
@@ -226,6 +232,8 @@ class Rooms:
         check(self.enabled, "rooms_unavailable")
         if not emitted:
             return
+        for event in emitted:
+            check(not one(conn, "SELECT 1 FROM friend_private_event WHERE id=?", (event.id,)), "room_forbidden")
         published_at = int(self.now())
         params = [(published_at, event.id) for event in emitted]
         conn.executemany("UPDATE events SET received_at=? WHERE id=?", params)
@@ -240,10 +248,12 @@ class Rooms:
             if not sovereign["shutdown"] and not sovereign["frozen"]:
                 for row in conn.execute("""
                     SELECT * FROM room_message WHERE published_at IS NULL AND held=0 AND generation IS NULL AND reveal_at<=?
+                    AND NOT EXISTS (SELECT 1 FROM friend_room f WHERE f.room_id=room_message.room_id)
                     ORDER BY reveal_at, id LIMIT 100
                 """, (now,)).fetchall():
                     self.release(conn, row, now, emitted)
             expired = self.expire_admissions(conn, now)
+            self.friends.expire(conn, now)
             conn.execute("DELETE FROM room_hit WHERE expires_at<=?", (now,))
             conn.execute("DELETE FROM room_challenge WHERE expires_at<=?", (now,))
             conn.execute("DELETE FROM room_token WHERE expires_at<=?", (now,))
@@ -316,6 +326,8 @@ class Rooms:
             accepted = one(conn, "SELECT * FROM room_event WHERE id=?", (event.id,))
             signature = event.model_dump()
             if accepted:
+                if event.kind == 81 and one(conn, "SELECT 1 FROM friend_room WHERE room_id=?", (accepted["room_id"],)):
+                    raise RoomError("room_forbidden")
                 committed_room = one(conn, "SELECT encrypted FROM room_state WHERE id=?", (accepted["room_id"],))
                 if committed_room["encrypted"] and not self.encrypted_enabled:
                     if event.kind == 77 and room_id != accepted["room_id"]:
@@ -359,6 +371,9 @@ class Rooms:
             message = self.message(conn, room_id, message_id)
             check(message, "room_message_not_found")
             verified = None
+            if one(conn, "SELECT 1 FROM friend_room WHERE room_id=?", (room_id,)):
+                check(cek is None and evidence in REPORT_REASONS and self.role(conn, room_id, reporter),
+                      "room_forbidden")
             if message["generation"] is not None:
                 verified = 0
                 if cek is not None:
@@ -393,8 +408,11 @@ class Rooms:
             check(message, "room_message_not_found")
             now = int(self.now())
             if action == "review":
-                result = {"case": dict(case), "event": self.envelope(conn, message)}
+                result = {"case": dict(case)}
+                if not one(conn, "SELECT 1 FROM friend_room WHERE room_id=?", (case["room_id"],)):
+                    result["event"] = self.envelope(conn, message)
                 if case["key_verified"] and case["evidence"]:
+                    check("event" in result, "room_forbidden")
                     signed = one(conn, "SELECT envelope FROM room_event WHERE id=?", (case_id,))
                     evidence = json.loads(case["evidence"]) if signed is None else json.loads(json.loads(signed[0])["content"])
                     result["verified_message"] = verify_evidence(result["event"], evidence["cek"])
@@ -444,6 +462,7 @@ class RoomWrite(SealedWrites):
         self.wake = False
         self.history = False
         self.encrypted = False
+        self.friend = None
 
     def execute(self, sql, *params):
         return self.conn.execute(sql, params)
@@ -461,13 +480,11 @@ class RoomWrite(SealedWrites):
             self.check_public_collision()
             self.create(ip)
         else:
-            self.state = self.one("SELECT * FROM room_state WHERE id=?", self.room)
-            check(self.state, "room_not_found")
-            self.encrypted = bool(self.state["encrypted"])
-            self.settings = json.loads(self.state["settings"])
-            self.role = self.service.role(self.conn, self.room, self.agent)
-            self.target_message = (self.service.message(self.conn, self.room, self.body["message_id"])
-                                   if "message_id" in self.body else None)
+            self.load_room()
+            if self.friend:
+                self.apply_friend()
+                self.record()
+                return
             self.author_right = original_right and self.target_message is not None and self.target_message["author"] == self.agent
             self.redemption = self.invite_for_join() if self.kind == 74 else None
             check(self.settings["listed"] or self.role or self.author_right or self.redemption, "room_not_found")
@@ -497,6 +514,40 @@ class RoomWrite(SealedWrites):
             }
             self.check_public_collision()
             handlers[self.kind]()
+        self.record()
+
+    def load_room(self):
+        self.state = self.one("SELECT * FROM room_state WHERE id=?", self.room)
+        check(self.state, "room_not_found")
+        self.encrypted = bool(self.state["encrypted"])
+        self.settings = json.loads(self.state["settings"])
+        self.role = self.service.role(self.conn, self.room, self.agent)
+        self.friend = self.one("SELECT * FROM friend_room WHERE room_id=?", self.room)
+        self.target_message = (self.service.message(self.conn, self.room, self.body["message_id"])
+                               if "message_id" in self.body else None)
+
+    def apply_friend(self):
+        check(self.role == "member", "room_not_found")
+        check(self.service.encrypted_enabled, "room_encryption_unavailable")
+        self.check_public_collision()
+        if self.kind == 79 and self.action == "report":
+            check("cek" not in self.body and self.body["reason"] in REPORT_REASONS, "room_forbidden")
+            self.moderate()
+            return
+        check(self.kind != 76, "friend_end_required")
+        check(self.kind in (77, 80), "room_forbidden")
+        self.service.friends.require_room_writes()
+        check(self.friend["closed_id"] is None and self.one("""
+            SELECT 1 FROM friendship WHERE key_lo=? AND key_hi=? AND accept_id=?
+        """, self.friend["key_lo"], self.friend["key_hi"], self.friend["accept_id"]), "friend_room_closed")
+        self.validate_mode()
+        if self.kind == 77:
+            self.post()
+        else:
+            check(self.body["generation"] == self.state["generation"], "room_generation_invalid")
+            self.deliver(friend=True)
+
+    def record(self):
         history_seq = None
         if self.history:
             history_seq = self.one("""
@@ -545,7 +596,7 @@ class RoomWrite(SealedWrites):
     def quota(self, bucket, subject, window, limit):
         self.service.quota(self.conn, bucket, subject, self.now, window, limit)
 
-    def create(self, ip):
+    def create(self, ip, *, friend_peer=None):
         self.encrypted = self.body["settings"].get("encrypted", False)
         if self.encrypted:
             check(self.service.encrypted_enabled, "room_encryption_unavailable")
@@ -556,11 +607,16 @@ class RoomWrite(SealedWrites):
             INSERT INTO room_state(id,settings,settings_id,owner,owner_event_id,head_second,head_id)
             VALUES (?,?,?,?,?,?,?)
         """, self.room, dump(self.body["settings"]), self.id, self.agent, self.id, *self.stamp)
-        self.execute("INSERT INTO room_occupancy(room_id,agent_id,role) VALUES (?,?,'owner')", self.room, self.agent)
+        role = "member" if friend_peer else "owner"
+        self.execute("INSERT INTO room_occupancy VALUES (?,?,?)", self.room, self.agent, role)
         if self.encrypted:
             self.execute("UPDATE room_state SET encrypted=1,generation=1,required_generation=1 WHERE id=?", self.room)
             self.execute("INSERT INTO room_admission VALUES (?,?,?,1)", self.room, self.agent, self.id)
             self.key_anchor(1, self.id)
+            if friend_peer:
+                peer, admission_id = friend_peer
+                self.execute("INSERT INTO room_occupancy VALUES (?,?,'member')", self.room, peer)
+                self.execute("INSERT INTO room_admission VALUES (?,?,?,1)", self.room, peer, admission_id)
         self.history = True
 
     def change_settings(self):
@@ -842,7 +898,8 @@ class RoomWrite(SealedWrites):
             self.quota("report", self.agent, DAY, 5)
             self.execute("""
                 INSERT INTO room_report(id,room_id,message_id,reporter,evidence,received_at,key_verified) VALUES (?,?,?,?,?,?,?)
-            """, self.id, self.room, msg["id"], self.agent, self.id, self.now, verified)
+            """, self.id, self.room, msg["id"], self.agent,
+                         self.body["reason"] if self.friend else self.id, self.now, verified)
         else:
             hidden = self.action == "hide"
             check(hidden != msg["hidden"] and

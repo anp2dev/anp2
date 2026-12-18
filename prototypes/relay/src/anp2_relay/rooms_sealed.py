@@ -9,13 +9,14 @@ from nacl.exceptions import CryptoError
 
 from .crypto import verify_signature
 from .events import Event
+from . import friends_schema
 from .rooms_protocol import RoomError, check
 from .sealed_crypto import MAX_GENERATION, open_body, proof_digest, shared, valid_recipient
 
 
 def migrate(conn):
     versions = [row[0] for row in conn.execute("SELECT version FROM room_schema ORDER BY version")]
-    check(versions in ([1], [1, 2], [1, 2, 3]), "rooms_unavailable")
+    check(versions in ([1], [1, 2], [1, 2, 3], [1, 2, 3, 4]), "rooms_unavailable")
     if versions == [1]:
         statement = ""
         for line in Path(__file__).with_suffix(".sql").read_text().splitlines(keepends=True):
@@ -30,6 +31,10 @@ def migrate(conn):
                         ON room_message(cek_commitment) WHERE generation IS NOT NULL""")
         conn.execute("CREATE UNIQUE INDEX room_generation_anchor_global ON room_generation(anchor)")
         conn.execute("INSERT INTO room_schema VALUES (3)")
+    friends_schema.migrate(conn, 4 in versions)
+    preflight(conn)
+    if 4 not in versions:
+        conn.execute("INSERT INTO room_schema VALUES (4)")
 
 
 def preflight(conn):
@@ -53,11 +58,13 @@ def preflight(conn):
              AND q.generation>s.generation AND q.generation<=s.required_generation)
              <>s.required_generation-s.generation
            OR EXISTS (SELECT 1 FROM room_rotation q LEFT JOIN room_event e ON e.id=q.departure_id
+             LEFT JOIN friend_room f ON f.room_id=q.room_id AND f.closed_id=q.departure_id
              WHERE q.room_id=s.id AND (q.generation<=s.generation OR q.generation>s.required_generation
-             OR e.room_id IS NOT s.id OR e.kind NOT IN (72,76))))""",
+             OR (f.room_id IS NULL AND (e.room_id IS NOT s.id OR e.kind NOT IN (72,76))))))""",
     )
     for sql in checks:
         check(not conn.execute(sql + " LIMIT 1").fetchone(), "rooms_unavailable")
+    friends_schema.preflight(conn)
 
 
 def verify_evidence(event, cek):
@@ -65,6 +72,17 @@ def verify_evidence(event, cek):
         return open_body(json.loads(event["content"]), bytes.fromhex(cek))
     except (ValueError, CryptoError, KeyError, TypeError):
         raise RoomError("room_bad_message_key") from None
+
+
+def queue_rotation(conn, state, departure_id):
+    if state["exhausted"]:
+        return
+    room, required = state["id"], state["required_generation"]
+    if required == MAX_GENERATION:
+        conn.execute("UPDATE room_state SET exhausted=1 WHERE id=?", (room,))
+    else:
+        conn.execute("INSERT INTO room_rotation VALUES (?,?,?)", (room, required + 1, departure_id))
+        conn.execute("UPDATE room_state SET required_generation=? WHERE id=?", (required + 1, room))
 
 
 class SealedWrites:
@@ -81,14 +99,7 @@ class SealedWrites:
                      self.room, admission_id, self.agent, generation)
 
     def queue_rotation(self):
-        if self.state["exhausted"]:
-            return
-        required = self.state["required_generation"]
-        if required == MAX_GENERATION:
-            self.execute("UPDATE room_state SET exhausted=1 WHERE id=?", self.room)
-        else:
-            self.execute("INSERT INTO room_rotation VALUES (?,?,?)", self.room, required + 1, self.id)
-            self.execute("UPDATE room_state SET required_generation=? WHERE id=?", required + 1, self.room)
+        queue_rotation(self.conn, self.state, self.id)
 
     def key_barrier(self):
         check(not self.state["exhausted"], "room_rotation_exhausted")
@@ -108,9 +119,9 @@ class SealedWrites:
         self.execute("DELETE FROM room_rotation WHERE room_id=? AND generation=?", self.room, generation)
         self.execute("UPDATE room_state SET generation=? WHERE id=?", generation, self.room)
 
-    def deliver(self):
+    def deliver(self, *, friend=False):
         body = self.body
-        leader = self.role in ("owner", "admin")
+        leader = friend or self.role in ("owner", "admin")
         check(leader or self.settings["members_can_invite"], "room_forbidden")
         self.key_barrier()
         generation = body["generation"]
@@ -161,6 +172,7 @@ class SealedWrites:
         self.quota("sealed-post", self.agent + self.room, 60, 30)
 
     def disclose(self):
+        check(not self.friend, "room_forbidden")
         msg = self.target_message
         check(msg["published_at"] is None, "room_conflict")
         check(not msg["held"], "room_release_held")

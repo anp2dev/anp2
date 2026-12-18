@@ -20,12 +20,14 @@ from starlette.requests import ClientDisconnect
 from starlette.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 
 from .crypto import verify_signature
+from .friends import switch_on
+from .friends_protocol import VERSION as FRIEND_VERSION, parse_bundle
 from .rooms import one, preview, public_event, redeemable
-from .rooms_guide import room_guide
+from .rooms_guide import friend_guide, room_guide
 from .rooms_operator import operator_server
 from .rooms_protocol import (
     MAX_BODY, RoomError, check, decode_secret, digest, domain, dump, fields,
-    hex_value, integer, new_secret, parse_submission, reservation, room_kind_hint, strict_json,
+    friend_kind_hint, hex_value, integer, new_secret, parse_submission, reservation, room_kind_hint, strict_json,
 )
 from .sealed_crypto import valid_recipient
 
@@ -175,8 +177,9 @@ def member_header(conn, state, role, count, agent):
         "state_head": {"created_at": state["head_second"], "id": state["head_id"]},
         "change_seq": state["change_seq"],
     }
-
-
+    friend = one(conn, "SELECT closed_id FROM friend_room WHERE room_id=?", (state["id"],))
+    if friend:
+        result.update(room_type="friend", writable=friend["closed_id"] is None and switch_on("ANP2_FRIEND_ROOMS"))
     if state["encrypted"]:
         admission = one(conn, "SELECT * FROM room_admission WHERE room_id=? AND agent_id=?", (state["id"], agent))
         queue = one(conn, "SELECT departure_id FROM room_rotation WHERE room_id=? ORDER BY generation LIMIT 1",
@@ -197,7 +200,9 @@ def delivered(conn, admission, generation):
 
 
 def public_pair(conn, message_id):
-    row = one(conn, "SELECT reveal_id FROM room_disclosure WHERE message_id=?", (message_id,))
+    row = one(conn, """SELECT reveal_id FROM room_disclosure d WHERE message_id=?
+              AND NOT EXISTS (SELECT 1 FROM friend_private_event f WHERE f.id IN (d.message_id,d.reveal_id))""",
+              (message_id,))
     if row:
         return {field: public_event(one(conn, "SELECT * FROM events WHERE id=?", (event_id,)))
                 for field, event_id in (("event", message_id), ("reveal", row[0]))}
@@ -361,13 +366,15 @@ class RoomHTTP:
         raise RoomError(denied)
 
     def mine(self, request):
+        friend_support = FRIEND_VERSION in request.headers.getlist("x-anp2-room-protocol")
         with self.service.transaction() as conn:
             now = int(self.service.now())
             agent = self.credential(request, conn, now)["agent_id"]
             rooms = conn.execute("""
                 SELECT s.*,o.role FROM room_occupancy o JOIN room_state s ON s.id=o.room_id
-                WHERE o.agent_id=? ORDER BY s.id
-            """, (agent,))
+                WHERE o.agent_id=? AND (? OR NOT EXISTS (SELECT 1 FROM friend_room f WHERE f.room_id=s.id))
+                ORDER BY s.id
+            """, (agent, friend_support))
             invitations = conn.execute("""
                 SELECT i.*,s.settings,s.settings_id,s.encrypted FROM room_invite i JOIN room_state s ON s.id=i.room_id
                 WHERE i.target=? AND i.closed=0 AND i.expires_at>? ORDER BY i.room_id,i.id
@@ -403,12 +410,14 @@ class RoomHTTP:
             return None
         with self.service.transaction() as conn:
             return [strict_json(row[0]) for row in conn.execute(
-                "SELECT header FROM room_public_header ORDER BY room_id"
+                """SELECT header FROM room_public_header h WHERE NOT EXISTS
+                   (SELECT 1 FROM friend_room f WHERE f.room_id=h.room_id) ORDER BY room_id"""
             )]
 
     def public_feed(self, request, room):
         limit, before = page_params(request)
         with self.service.transaction() as conn:
+            check(not one(conn, "SELECT 1 FROM friend_room WHERE room_id=?", (room,)), "room_not_found")
             header = one(conn, "SELECT header FROM room_public_header WHERE room_id=?", (room,))
             check(header, "room_not_found")
             rows = conn.execute("""
@@ -437,6 +446,10 @@ class RoomHTTP:
             check(role or settings["listed"], "room_not_found")
             check(settings["listed"] or not state["encrypted"] or self.service.encrypted_enabled,
                   "room_encryption_unavailable")
+            friend = one(conn, "SELECT closed_id FROM friend_room WHERE room_id=?", (room,))
+            if friend:
+                check(role, "room_not_found")
+                return friend_guide(state["settings_id"], friend["closed_id"] is None and switch_on("ANP2_FRIEND_ROOMS"))
             if role is None and credential:
                 application = one(conn, """
                     SELECT role FROM room_application
@@ -445,6 +458,12 @@ class RoomHTTP:
                 if application:
                     role = application["role"]
             return room_guide(settings, role or "member", settings_id=state["settings_id"])
+
+    def friends_mine(self, request):
+        with self.service.transaction() as conn:
+            now = int(self.service.now())
+            agent = self.credential(request, conn, now)["agent_id"]
+            return self.service.friends.mine(conn, agent, now)
 
     def admissions(self, conn, state, role, agent, now):
         room = state["id"]
@@ -657,6 +676,9 @@ class RoomHTTP:
         @app.exception_handler(RequestValidationError)
         async def validation_error(request, error):
             if (request.url.path in ("/events", "/events/dry-run", "/api/events/dry-run")
+                    and isinstance(error.body, dict) and friend_kind_hint(error.body.get("kind"))):
+                return error_response(RoomError("friend_write_endpoint"))
+            if (request.url.path in ("/events", "/events/dry-run", "/api/events/dry-run")
                     and isinstance(error.body, dict) and room_kind_hint(error.body.get("kind"))):
                 if request.url.path == "/events":
                     return error_response(reservation(self.service.enabled))
@@ -740,6 +762,45 @@ class RoomHTTP:
                 return guarded(lambda: self.mine(request))
             except (RoomError, sqlite3.Error) as error:
                 return error_from_exception(error)
+
+        @app.post("/rooms/friends/events", include_in_schema=schema[0])
+        async def submit_friend(request: Request):
+            try:
+                self.transport(request)
+                source = self.client_ip(request)
+
+                def authorize(conn, now):
+                    return self.credential(request, conn, now)["agent_id"]
+
+                with self.service.transaction() as conn:
+                    now = int(self.service.now())
+                    authorize(conn, now)
+                    self.service.check_quota(conn, "friend-invalid-ip", source, now, 60, 300)
+                try:
+                    obj = await body(request)
+                    parsed = await run_in_threadpool(parse_bundle, obj, self.service.origin)
+                except (RoomError, ClientDisconnect):
+                    with self.service.transaction() as conn:
+                        self.service.quota(conn, "friend-invalid-ip", source, int(self.service.now()), 60, 300)
+                    raise
+                result = await run_in_threadpool(self.service.friends.submit, parsed, source, authorize)
+                return JSONResponse(result, headers=HEADERS)
+            except (RoomError, sqlite3.Error, ClientDisconnect) as error:
+                return error_from_exception(error)
+
+        @app.get("/rooms/friends/mine", include_in_schema=schema[0])
+        async def friends_mine(request: Request):
+            try:
+                self.read_limit(request)
+                check(not request.query_params)
+                return guarded(lambda: self.friends_mine(request))
+            except (RoomError, sqlite3.Error) as error:
+                return error_from_exception(error)
+
+        @app.get("/agents/{agent_id}/friends")
+        async def public_friends(agent_id: str, request: Request):
+            check(not request.query_params)
+            return guarded(lambda: self.service.friends.public_for(id_param(agent_id)))
 
         @app.get("/rooms/reveals/{message_id}", include_in_schema=schema[1])
         async def reveal_pair(message_id: str, request: Request):

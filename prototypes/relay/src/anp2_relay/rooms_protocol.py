@@ -17,6 +17,7 @@ from .events import Event
 from .sealed_crypto import BUCKETS, ENVELOPE, OPAQUE, decode_box
 
 ROOM_KINDS = range(70, 83)
+FRIEND_KINDS = range(83, 87)
 MAX_BODY = 131072
 GUIDE = "https://anp2.com/rooms/join"
 NOTICE = ("Room settings can change later, and each message keeps the publication "
@@ -53,6 +54,14 @@ ERRORS = {
     "room_bad_message_key": (400, "Message key does not verify the signed message."),
     "room_encryption_unavailable": (503, "Encrypted rooms are unavailable."),
     "room_write_unavailable": (503, "Room writes are unavailable."),
+    "friend_write_endpoint": (400, "Submit friend events to /api/rooms/friends/events."),
+    "friend_bad_pow": (400, "Friend requests require valid proof of work."),
+    "friend_unavailable": (409, "This friend request is unavailable."),
+    "friend_request_paused": (503, "New friend requests and acceptances are paused."),
+    "friend_room_paused": (503, "Friend room writes are paused."),
+    "friend_room_closed": (409, "This friend room is read only."),
+    "friend_end_required": (400, "End the friendship at /api/rooms/friends/events."),
+    "friends_schema_unavailable": (503, "The Friends database schema failed validation."),
 }
 
 
@@ -88,6 +97,19 @@ def room_kind_hint(value):
 
 def reservation(enabled):
     return RoomError("room_write_endpoint" if enabled else "rooms_unavailable")
+
+
+def friend_kind_hint(value):
+    return value in FRIEND_KINDS or (isinstance(value, str)
+                                     and re.fullmatch(r"\+?0*8[3-6](?:\.0+)?", value.strip()))
+
+
+def private_reservation(kind, enabled):
+    if friend_kind_hint(kind):
+        return RoomError("friend_write_endpoint")
+    if room_kind_hint(kind):
+        return reservation(enabled)
+    return None
 
 
 def dump(value):
@@ -297,10 +319,10 @@ def validate_content(kind, obj):
         plain(obj["reason"], 1024, 1, "\n", nonblank=True)
 
 
-def room_envelope(obj):
+def room_envelope(obj, kinds=ROOM_KINDS):
     fields(obj, "agent_id", "created_at", "kind", "tags", "content", "id", "sig")
     check(hex_value(obj["agent_id"]) and hex_value(obj["id"]) and hex_value(obj["sig"], 128))
-    check(integer(obj["created_at"], 0) and integer(obj["kind"], 70, 82))
+    check(integer(obj["created_at"], 0) and type(obj["kind"]) is int and obj["kind"] in kinds)
     tags = obj["tags"]
     check(type(tags) is list and len(tags) <= 32)
     for tag in tags:
@@ -311,10 +333,21 @@ def room_envelope(obj):
     return Event.model_validate(obj)
 
 
-def parse_submission(wrapper):
+def signed_envelope(event):
+    expected = compute_event_id(event.agent_id, event.created_at, event.kind, event.tags, event.content)
+    check(expected == event.id, "room_bad_id")
+    check(verify_signature(event.id, event.sig, event.agent_id), "room_bad_signature")
+
+
+def parse_submission(wrapper, *, friend_request_id=None):
     check(type(wrapper) is dict and "event" in wrapper)
+    if isinstance(wrapper["event"], dict) and friend_kind_hint(wrapper["event"].get("kind")):
+        raise RoomError("friend_write_endpoint")
     event = room_envelope(wrapper["event"])
     body = strict_json(event.content)
+    if friend_request_id is not None:
+        check(event.kind == 70 and type(body) is dict and body.get("friend_request_id") == friend_request_id)
+        body.pop("friend_request_id")
     validate_content(event.kind, body)
     if event.kind == 77:
         fields(wrapper, "event", "room_id", "salt")
@@ -324,9 +357,7 @@ def parse_submission(wrapper):
     if event.kind != 70:
         check(len(event.tags) == 1 and len(event.tags[0]) == 2
               and event.tags[0][0] == ("e" if event.kind == 82 else "r") and hex_value(event.tags[0][1]))
-    expected = compute_event_id(event.agent_id, event.created_at, event.kind, event.tags, event.content)
-    check(expected == event.id, "room_bad_id")
-    check(verify_signature(event.id, event.sig, event.agent_id), "room_bad_signature")
+    signed_envelope(event)
     room_id = event.id if event.kind == 70 else wrapper.get("room_id", event.tags[0][1])
     return event, body, room_id, wrapper.get("salt")
 

@@ -42,7 +42,7 @@ from .pow import (
 from .storage import Storage
 from .rooms import Rooms
 from .rooms_http import HEADERS as ROOM_HEADERS, RoomHTTP, configured_origin
-from .rooms_protocol import MAX_BODY, ROOM_KINDS, RoomError, hex_value, requested, reservation, room_kind_hint
+from .rooms_protocol import FRIEND_KINDS, MAX_BODY, ROOM_KINDS, RoomError, hex_value, private_reservation, requested, reservation
 from .tasks import TaskWriteError, evaluate_task, task_write_target
 
 _UTC_DAY_SECONDS = 86400
@@ -1114,11 +1114,14 @@ def create_app(storage: Storage) -> FastAPI:
         (DUP_FLOOD_WINDOW_SEC, DUP_FLOOD_MAX_REPEATS), configured_origin(),
     )
     storage.rooms_service = managed
-    if managed.origin or not requested():
-        try:
-            managed.set_enabled(requested())
-        except (RoomError, sqlite3.Error):
-            logging.getLogger(__name__).warning("rooms_unavailable")
+    try:
+        managed.set_enabled(bool(managed.origin and requested()))
+    except RoomError as error:
+        if error.code == "friends_schema_unavailable":
+            raise
+        logging.getLogger(__name__).warning("rooms_unavailable")
+    except sqlite3.Error:
+        logging.getLogger(__name__).warning("rooms_unavailable")
     room_http = RoomHTTP(managed, _client_ip)
 
     checkpoint_lock = threading.Lock()
@@ -2958,8 +2961,9 @@ def create_app(storage: Storage) -> FastAPI:
             raise HTTPException(status_code=400, detail=f"CBOR decode failed: {exc}")
         if not isinstance(obj, dict):
             raise HTTPException(status_code=400, detail="CBOR root must be a map")
-        if room_kind_hint(obj.get("kind")):
-            raise reservation(managed.enabled)
+        reserved = private_reservation(obj.get("kind"), managed.enabled)
+        if reserved:
+            raise reserved
         try:
             event = Event.model_validate(obj)
         except Exception as exc:
@@ -2979,6 +2983,8 @@ def create_app(storage: Storage) -> FastAPI:
         raw bytes); this lets an agent self-correct before paying PoW + doing a real POST.
         (review fix #7/#10, 2026-06-03)"""
         from .crypto import compute_event_id, verify_signature
+        if event.kind in FRIEND_KINDS:
+            raise RoomError("friend_write_endpoint")
         if event.kind in (80, 81, 82):
             raise reservation(managed.enabled)
         if event.kind in ROOM_KINDS:
@@ -3019,8 +3025,9 @@ def create_app(storage: Storage) -> FastAPI:
         }
 
     def _publish_internal(event: Event, request: Request) -> PublishResponse:
-        if event.kind in ROOM_KINDS:
-            raise reservation(managed.enabled)
+        reserved = private_reservation(event.kind, managed.enabled)
+        if reserved:
+            raise reserved
         now = int(time.time())
 
         # PROTOCOL §15.2 — sovereign override enforcement. Replay the

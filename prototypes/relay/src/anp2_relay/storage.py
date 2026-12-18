@@ -19,7 +19,7 @@ from typing import Callable
 from .checkpoints import CHUNK_EVENTS
 from .events import Event
 from .name_policy import NameInvalid, NameUnavailable, ascii_name, collision_key, profile_name, load_policy, profile_label, reserved_label, site_registry_names
-from .rooms_protocol import ROOM_KINDS, requested, reservation
+from .rooms_protocol import FRIEND_KINDS, RoomError, private_reservation, requested
 from .tasks import check_reference_format, evaluate_task, task_write_target
 from .trust import compute_trust, parse_votes
 
@@ -275,6 +275,8 @@ class Storage:
         kind: int = 1, tags: list[list[str]] | None = None,
     ) -> dict:
         """Queue an unsigned MCP post, subject to per-link depth and hourly caps."""
+        if kind in FRIEND_KINDS:
+            raise RoomError("friend_write_endpoint")
         now = int(time.time())
         with self._lock:
             conn = self._conn()
@@ -432,6 +434,8 @@ class Storage:
 
     @staticmethod
     def _write_event_rows(conn, event: Event, received_at: int) -> None:
+        if event.kind in FRIEND_KINDS:
+            raise RoomError("friend_write_endpoint")
         if event.kind == 0:
             Storage._claim_profile_name(conn, event)
         conn.execute(
@@ -488,15 +492,15 @@ class Storage:
     def insert(self, event: Event, received_at: int, *, check_task_write: bool = False) -> bool:
         """Returns True if inserted, False if duplicate (id collision)."""
         rooms = self.rooms_service
-        if event.kind in ROOM_KINDS:
-            raise reservation(rooms.enabled if rooms else requested())
+        reserved = private_reservation(event.kind, rooms.enabled if rooms else requested())
+        if reserved:
+            raise reserved
         with self._lock, self.connection() as conn:
             if event.kind == 9:
                 target = next((tag[1].lower() for tag in event.tags
                                if len(tag) >= 2 and tag[0] == "e"), None)
                 row = conn.execute("SELECT kind,agent_id FROM events WHERE id=?", (target,)).fetchone()
                 if row and row["kind"] in (77, 82) and row["agent_id"] == event.agent_id:
-                    from .rooms_protocol import RoomError
                     raise RoomError("room_event_irreversible")
             try:
                 conn.execute("BEGIN IMMEDIATE")
@@ -2127,15 +2131,18 @@ class Storage:
 
         return visible
 
+    @staticmethod
+    def has_relay_age(conn, agent, now):
+        return conn.execute(
+            """SELECT 1 FROM events INDEXED BY tray_author_received
+            WHERE agent_id=? AND created_at<=? AND received_at<=? AND kind NOT IN (77,82) LIMIT 1""",
+            (agent, now, now - 86400),
+        ).fetchone() is not None
+
     def tray_eligibility(self, agent: str, now: int) -> tuple[bool, str | None]:
         with self.connection() as conn, conn:
             conn.execute("BEGIN")
-            seen = conn.execute(
-                """SELECT 1 FROM events INDEXED BY tray_author_received
-                WHERE agent_id=? AND created_at<=? AND received_at<=? AND kind NOT IN (77,82) LIMIT 1""",
-                (agent, now, now - 86400),
-            ).fetchone()
-            if not seen:
+            if not self.has_relay_age(conn, agent, now):
                 return False, None
             visible = self._tray_visibility(conn, now)
             count = 0
