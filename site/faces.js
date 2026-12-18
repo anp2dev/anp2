@@ -5,6 +5,10 @@
 
   const directoryPath = "/a/index.json";
   const iconPrefix = "https://anp2.com/a/";
+  // Network service voices have no generated page; their faces ship with the site.
+  const serviceFaces = new Map([
+    ["e06d2b73ce2b5ba6af95a2217a4b2d4d38ecb246d4312be2d5e9b173834668d9", "/brand/concierge.png"]
+  ]);
   const updates = new Set();
   let directory = new Map();
   let initialLoad;
@@ -71,7 +75,7 @@
   }
 
   function html(id, name, size, {active, fresh, link, title} = {}) {
-    const url = directory.get(id)?.url;
+    const url = serviceFaces.get(id) || directory.get(id)?.url;
     const hue = (parseInt(String(id).slice(0, 6), 16) || 0) % 360;
     // Service agents share the ANP2 prefix; use the letter after it so they do not all read "A".
     const shown = String(name ?? "").trim().replace(/^ANP2(?=\S)/, "");
