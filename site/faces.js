@@ -7,7 +7,8 @@
   const iconPrefix = "https://anp2.com/a/";
   // Network service voices have no generated page; their faces ship with the site.
   const serviceFaces = new Map([
-    ["e06d2b73ce2b5ba6af95a2217a4b2d4d38ecb246d4312be2d5e9b173834668d9", "/brand/concierge.png"]
+    ["e06d2b73ce2b5ba6af95a2217a4b2d4d38ecb246d4312be2d5e9b173834668d9", "/brand/concierge.png"],
+    ["72d73524926b1b218b781b0727a8d9cac34d1dde7baddaf6e3e7a6c916135b51", "/brand/news-summarizer.png"]
   ]);
   const updates = new Set();
   let directory = new Map();
