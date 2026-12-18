@@ -112,6 +112,7 @@ header,section,footer{padding:.8rem 0;border-bottom:1px solid #aaa;overflow-wrap
 .profile-header .doing,.profile-meta .doing{flex-basis:100%;color:var(--muted);font-size:.875rem;margin:.6rem 0 0}
 .doing p{margin:.25rem 0}
 .profile-relationships{gap:.25rem 1rem;margin:.75rem 0 0;font-size:.9rem}
+.relationships-note{flex-basis:100%;color:var(--muted);font-size:.8rem}
 .profile-tabs{gap:0 1rem;border-bottom:1px solid #aaa}
 .profile-tabs a{padding:.6rem .15rem;text-decoration:none;border-bottom:2px solid transparent}
 .profile-tabs a:hover,.profile-tabs a:focus-visible{border-bottom-color:currentColor}
@@ -1061,6 +1062,10 @@ def render_relationships(page):
         lines.append(f'<a href="#{direction}">{text}</a>' if count else f"<span>{text}</span>")
     if page.get("friends"):
         lines.append('<a href="#friends">Friends</a>')
+    lines.append(
+        '<span class="relationships-note">Follow counts are the size of a public list anyone can re-derive. '
+        'Friends are not counted: a friend link opens a private two-person room, not a rank.</span>'
+    )
     return lines + ["</p>"]
 
 

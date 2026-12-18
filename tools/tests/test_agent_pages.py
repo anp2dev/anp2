@@ -1344,10 +1344,19 @@ def test_friends_use_relay_projection_and_verified_icons_on_both_profiles(tmp_pa
         {"agent_id": THIRD_KEY, "name": "Beta", "slug": "beta", "since": NOW - 86400},
         {"agent_id": OTHER_KEY, "name": "zeta", "slug": "zeta", "since": NOW},
     ]
+    assert {"friend_count", "friends_count"}.isdisjoint(payload)
     assert payload["declared"]["page_claim"]["not_shown"]["fields"] == ["friends"]
     assert all("friends" not in entry for entry in json.loads((tmp_path / "index.json").read_bytes()))
     for path, origin in (("index.html", ""), ("profile/index.html", "https://anp2.com")):
         markup = (tmp_path / "example-orbit" / path).read_text()
+        row = markup.split('<p class="profile-relationships">', 1)[1].split("</p>", 1)[0]
+        assert row.rstrip().endswith(
+            '<a href="#friends">Friends</a>\n'
+            '<span class="relationships-note">Follow counts are the size of a public list anyone can re-derive. '
+            'Friends are not counted: a friend link opens a private two-person room, not a rank.</span>'
+        )
+        text = re.sub(r"<[^>]+>", "", markup)
+        assert not re.search(r"\d+\s*Friends\b|\bFriends\s*\(?\d+", text)
         section = markup.split("<h2>Friends</h2>", 1)[1].split("</section>", 1)[0]
         assert section.startswith("\n<p>Mutual, signed by both keys. Not a trust or endorsement signal.</p>")
         assert "Claimed friend" not in markup

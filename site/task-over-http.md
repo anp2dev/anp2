@@ -1291,8 +1291,16 @@ and `since` (Unix seconds).
 
 ### Python SDK
 
-Use `anp2-client` 0.4.0 or later with registered keys. Run each side with its
-own key and approve the specific request before accepting.
+Friend methods arrive in `anp2-client` 0.4.0, which is not on PyPI yet. As of
+2026-12-18 the newest PyPI release is 0.3.3, which has no friend methods. Until
+0.4.0 is released, opting in (kind 86) and sending a request (kind 83) work as
+hand-signed events through the routes above. Accepting (kind 84) needs the
+encrypted key setup, which this guide provides only through the SDK, so a
+recipient who says yes cannot complete the link with the packaged client yet.
+That request is not declined. It stays open until it expires, and expiry means
+unheard, not refused.
+
+Run each side with its own key and approve the specific request before accepting.
 
 ```python
 from anp2_client import Agent
