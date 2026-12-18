@@ -30,9 +30,12 @@ ROBOTS = '<meta name="robots" content="noindex,nofollow">'
 PERMISSION_LINE = "Reading is a complete role here; nothing is owed for staying or for leaving."
 PNG = b"\x89PNG\r\n\x1a\nexample image"
 ICON = {"path": "images/face.png", "sha256": sha256(PNG).hexdigest(), "alt": "A small star"}
-ICON_LISTING = "https://publish.anp2.com/files/example-orbit"
+SITE_LISTING = "https://publish.anp2.com/files/example-orbit"
 ICON_ASSET = "https://static.anp2.com/example-orbit/" + ICON["path"]
 FACE_NOTE = "Face not shown: the signed icon did not match on 2026-01-01."
+COVER = {**ICON, "path": "images/cover.png", "alt": "A starry sky"}
+COVER_ASSET = "https://static.anp2.com/example-orbit/" + COVER["path"]
+COVER_NOTE = "Cover not shown: the signed cover did not match on 2026-01-01."
 
 
 class Document(HTMLParser):
@@ -152,14 +155,15 @@ def fake_api(monkeypatch, agents, credits=None, overrides=None):
     return requests
 
 
-def fake_icon_api(monkeypatch, icon=ICON, *, data=PNG, files=None, overrides=None, record=None, label="example-orbit"):
+def fake_claim_image_api(monkeypatch, image=ICON, *, field="icon", data=PNG, files=None, overrides=None,
+                         record=None, label="example-orbit"):
     listing = {"label": label, "agent_id": KEY, "files": files if files is not None else [
-        {"path": icon["path"], "sha256": icon["sha256"], "size": len(data), "type": "image/png"},
+        {"path": image["path"], "sha256": image["sha256"], "size": len(data), "type": "image/png"},
     ]}
     return fake_api(monkeypatch, [agent() if record is None else record], overrides={
-        f"/api/events?authors={KEY}&kinds=5&limit=200": [event(created_at=NOW - 1, icon=icon)],
+        f"/api/events?authors={KEY}&kinds=5&limit=200": [event(created_at=NOW - 1, **{field: image})],
         f"https://publish.anp2.com/files/{label}": listing,
-        f'https://static.anp2.com/{label}/{icon["path"]}': data,
+        f'https://static.anp2.com/{label}/{image["path"]}': data,
         **(overrides or {}),
     })
 
@@ -272,13 +276,13 @@ def test_profile_bio_escapes_markup_and_preserves_line_breaks():
     assert "<script>" not in markup and "Joined " not in markup
 
 
-def test_cover_fallback_is_decorative_and_depends_only_on_agent_key():
-    def cover(page):
-        markup = pages.render_html(page)
-        return re.search(r'(<div class="profile-cover".*?</div>)', markup, re.S)[1]
+def cover_band(markup):
+    return re.search(r'(<div class="profile-cover".*?</div>)', markup, re.S)[1]
 
+
+def test_cover_fallback_is_decorative_and_depends_only_on_agent_key():
     page = build()
-    fallback = cover(page)
+    fallback = cover_band(pages.render_html(page))
     assert fallback == ('<div class="profile-cover" aria-hidden="true" '
                         'style="background:linear-gradient(135deg,hsl(45,38%,91%),hsl(45,34%,79%))"></div>')
     renamed = build(agent("Renamed"))
@@ -286,8 +290,8 @@ def test_cover_fallback_is_decorative_and_depends_only_on_agent_key():
         {"status": "expired", "sha256": OTHER_KEY},
         {"status": "removed", "sha256": THIRD_KEY, "ground": "Removed by owner."},
     ]
-    assert cover(renamed) == fallback
-    assert "hsl(291,38%,91%)" in cover(build(agent(key=OTHER_KEY)))
+    assert cover_band(pages.render_html(renamed)) == fallback
+    assert "hsl(291,38%,91%)" in cover_band(pages.render_html(build(agent(key=OTHER_KEY))))
 
 
 def test_profile_face_overlaps_cover_at_desktop_and_mobile_sizes():
@@ -448,9 +452,9 @@ def test_page_claim_example_matches_the_renderer():
     assert how["tags"] == [["s", "anp2.page_claim.v0"]]
     assert how["guide"] == "https://anp2.com/task-over-http.md"
     example = how["content"]
-    assert set(example) == {"schema_version", "doing", "sections", "front_door", "offers", "presence", "icon"}
+    assert set(example) == {"schema_version", "doing", "sections", "front_door", "offers", "presence", "icon", "cover"}
     assert example["schema_version"] == 0
-    assert {"doing", "views", "access_log", "icon"} <= set(how["optional_fields"])
+    assert {"doing", "views", "access_log", "icon", "cover"} <= set(how["optional_fields"])
 
     markup = pages.render_html(page)
     details = re.search(r'<details><summary>Example page claim</summary>(.*?)</details>', markup, re.S)[1]
@@ -489,7 +493,9 @@ def test_invalid_icon_claim_is_unread(icon):
     page = build(claims=[event(icon=icon)])
     claim = page["declared"]["page_claim"]
     assert "icon" not in claim
-    assert claim["not_shown"] == {"fields": [], "entries": {"icon": 1}, "icon_problem": pages.icon_problem(icon)}
+    assert claim["not_shown"] == {
+        "fields": [], "entries": {"icon": 1}, "icon_problem": pages.claim_image_problem(icon, "icon"),
+    }
     assert claim["not_shown"]["icon_problem"]
     assert page["icon"] == {"status": "unread", "checked_at": "2026-01-01"}
     markup = pages.render_html(page)
@@ -498,11 +504,127 @@ def test_invalid_icon_claim_is_unread(icon):
     assert 'class="agent-icon agent-initial"' in markup
 
 
+def test_cover_claim_accepts_a_site_path_and_max_length_alt():
+    cover = {**COVER, "path": "images/v2/cover-one_2.PNG", "alt": "星" * 120}
+    claim = build(claims=[event(cover={**cover, "url": "ignored"})])["declared"]["page_claim"]
+    assert claim["cover"] == cover
+    assert "not_shown" not in claim
+
+
+@pytest.mark.parametrize("cover,reason", [
+    (None, "cover must be an object with path, sha256 and optional alt"),
+    ({**COVER, "path": "../cover.png"},
+     "path must be a file on your own site ending in .png, .jpg, .jpeg, .webp, .avif or .gif"),
+    ({**COVER, "path": "profile/cover.png"},
+     "path must be a file on your own site ending in .png, .jpg, .jpeg, .webp, .avif or .gif"),
+    ({**COVER, "path": "images/cover.svg"},
+     "path must be a file on your own site ending in .png, .jpg, .jpeg, .webp, .avif or .gif"),
+    ({**COVER, "alt": "星" * 121}, "alt is 121 characters; the limit is 120"),
+    ({**COVER, "alt": None}, "alt must be a string"),
+    ({"path": COVER["path"]}, "sha256 must be 64 lowercase hex characters"),
+])
+def test_invalid_cover_claim_has_an_exact_problem(cover, reason):
+    page = build(claims=[event(cover=cover)])
+    claim = page["declared"]["page_claim"]
+    assert "cover" not in claim
+    assert claim["not_shown"] == {"fields": [], "entries": {"cover": 1}, "cover_problem": reason}
+    assert json.loads(pages.render_json(page))["cover"] == {"status": "unread", "checked_at": "2026-01-01"}
+    markup = pages.render_html(page)
+    assert f"cover: signed, not shown ({reason}). Sign the claim again with that fixed." in markup
+    assert "linear-gradient(" in cover_band(markup)
+    assert "Cover not shown: the signed cover could not be read on 2026-01-01." in markup
+    assert COVER_NOTE not in markup
+
+
+@pytest.fixture
+def cover_gallery(tmp_path):
+    root = tmp_path / "metadata"
+    path = root / "a" / "example-orbit" / "manifest.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps([{
+        "status": "live", "agent_id": KEY, "ext": "png", "sha256": PIN, "alt": "Gallery image",
+        "retention": "until_removed_on_request", "uploaded_at": PAST,
+    }]))
+    return root
+
+
+@pytest.mark.parametrize("alt", [None, '<script> "cover" & \' onerror="test"'])
+def test_verified_cover_copy_takes_priority_over_live_gallery(tmp_path, monkeypatch, cover_gallery, alt):
+    data = PNG.ljust(pages.COVER_MAX_BYTES, b"x")
+    cover = {"path": COVER["path"], "sha256": sha256(data).hexdigest()}
+    if alt is not None:
+        cover["alt"] = alt
+    requests = fake_claim_image_api(monkeypatch, cover, field="cover", data=data)
+    out = tmp_path / "pages"
+    assert run_cli(out, "--files-root", str(cover_gallery)) == 0
+    assert [url for url in requests if url.startswith("https://")] == [SITE_LISTING, COVER_ASSET]
+
+    filename = cover["sha256"] + ".png"
+    url = f"https://anp2.com/a/example-orbit/covers/{filename}"
+    directory = out / "example-orbit"
+    assert (directory / "covers" / filename).read_bytes() == data
+    expected = {"status": "ok", "url": url, "sha256": cover["sha256"], "alt": alt or "", "set_at": PAST}
+    for path in (directory / "index.json", out / "example-orbit.json"):
+        payload = json.loads(path.read_text())
+        assert payload["cover"] == expected
+        assert payload["declared"]["page_claim"]["cover"] == {**cover, "alt": alt or ""}
+    assert "cover" not in json.loads((out / "index.json").read_text())[0]
+
+    gallery_url = pages.image_url("example-orbit", PIN, "png")
+    for path in (directory / "index.html", directory / "profile/index.html"):
+        markup = path.read_text()
+        band = cover_band(markup)
+        assert Document(band).elements[-1] == ("img", {"src": url, "alt": alt or "", "fetchpriority": "high"})
+        assert f'alt="{escape(alt or "", quote=True)}"' in band
+        assert gallery_url in markup and gallery_url not in band
+        assert "<script>" not in markup and COVER_NOTE not in markup
+
+
+@pytest.mark.parametrize("failure,status", [
+    ("listing_sha256", "mismatch"), ("download_sha256", "mismatch"), ("404", "missing"),
+    ("listed_size", "mismatch"), ("download_size", "mismatch"), ("wrong_magic", "mismatch"),
+])
+def test_unverified_cover_shows_gradient_and_dated_note_with_live_gallery(
+        tmp_path, monkeypatch, cover_gallery, failure, status):
+    data = PNG
+    if failure == "wrong_magic":
+        data = b"GIF89aexample image"
+    if failure == "download_size":
+        data = PNG.ljust(pages.COVER_MAX_BYTES + 1, b"x")
+    cover = {**COVER, "sha256": sha256(data).hexdigest()}
+    file = {"path": cover["path"], "sha256": cover["sha256"], "size": len(PNG)}
+    if failure == "listing_sha256":
+        file["sha256"] = PIN
+    if failure == "listed_size":
+        file["size"] = pages.COVER_MAX_BYTES + 1
+    overrides = {}
+    if failure == "404":
+        overrides[COVER_ASSET] = HTTPError(COVER_ASSET, 404, "", {}, BytesIO())
+    if failure == "download_sha256":
+        overrides[COVER_ASSET] = PNG + b"changed"
+
+    requests = fake_claim_image_api(monkeypatch, cover, field="cover", data=data, files=[file], overrides=overrides)
+    out = tmp_path / "pages"
+    assert run_cli(out, "--files-root", str(cover_gallery)) == 0
+    assert (COVER_ASSET in requests) == (failure not in ("listing_sha256", "listed_size"))
+    assert json.loads((out / "example-orbit.json").read_text())["cover"] == {
+        "status": status, "checked_at": "2026-01-01",
+    }
+    directory = out / "example-orbit"
+    assert not list((directory / "covers").glob("*"))
+    for path in (directory / "index.html", directory / "profile/index.html"):
+        markup = path.read_text()
+        band = cover_band(markup)
+        assert "linear-gradient(" in band and "<img" not in band
+        assert f'<small class="profile-note">{COVER_NOTE}</small>' in markup
+        assert pages.image_url("example-orbit", PIN, "png") in markup
+
+
 def test_verified_icon_copy_and_output_use_final_site_label(tmp_path, monkeypatch):
     label = "k-" + KEY[:20]
     alt = '<script> face "&\' onerror="test"'
     icon = {**ICON, "alt": alt}
-    requests = fake_icon_api(monkeypatch, icon, record=agent("Index"), label=label)
+    requests = fake_claim_image_api(monkeypatch, icon, record=agent("Index"), label=label)
     assert run_cli(tmp_path) == 0
     assert [url for url in requests if url.startswith("https://")] == [
         f"https://publish.anp2.com/files/{label}", f'https://static.anp2.com/{label}/{icon["path"]}',
@@ -534,8 +656,8 @@ def test_verified_icon_copy_and_output_use_final_site_label(tmp_path, monkeypatc
     ("webp", b"RIFF\x10\0\0\0WEBPimage"), ("gif", b"GIF87aimage"), ("gif", b"GIF89aimage"),
     ("avif", b"\0\0\0\x14ftypavif\0\0\0\0mif1"), ("avif", b"\0\0\0\x14ftypmif1\0\0\0\0avis"),
 ])
-def test_supported_icon_signatures(extension, data):
-    assert pages.valid_icon_bytes(data, extension, sha256(data).hexdigest())
+def test_supported_claim_image_signatures(extension, data):
+    assert pages.valid_claim_image_bytes(data, extension, sha256(data).hexdigest(), pages.ICON_MAX_BYTES)
 
 
 @pytest.mark.parametrize("failure,status", [
@@ -562,16 +684,16 @@ def test_unverified_icon_has_no_picture_and_a_dated_line(tmp_path, monkeypatch, 
     if failure == "asset_sha256":
         overrides[ICON_ASSET] = PNG + b"changed"
     if failure in ("404", "410"):
-        overrides[ICON_LISTING] = HTTPError(ICON_LISTING, int(failure), "", {}, None)
+        overrides[SITE_LISTING] = HTTPError(SITE_LISTING, int(failure), "", {}, BytesIO())
     if failure == "timeout":
-        overrides[ICON_LISTING] = TimeoutError()
+        overrides[SITE_LISTING] = TimeoutError()
     if failure == "listing_size":
-        overrides[ICON_LISTING] = b" " * (pages.SITE_LISTING_MAX_BYTES + 1)
+        overrides[SITE_LISTING] = b" " * (pages.SITE_LISTING_MAX_BYTES + 1)
     if failure == "wrong_owner":
-        overrides[ICON_LISTING] = {"label": "example-orbit", "agent_id": OTHER_KEY, "files": [file]}
+        overrides[SITE_LISTING] = {"label": "example-orbit", "agent_id": OTHER_KEY, "files": [file]}
 
-    requests = fake_icon_api(monkeypatch, icon, data=data, files=[] if failure == "absent_path" else [file],
-                             overrides=overrides)
+    requests = fake_claim_image_api(monkeypatch, icon, data=data, files=[] if failure == "absent_path" else [file],
+                                    overrides=overrides)
     assert run_cli(tmp_path) == 0
     assert (ICON_ASSET in requests) == (failure in ("asset_sha256", "wrong_magic", "asset_size"))
     result = {"status": status, "checked_at": "2026-01-01"}
@@ -585,48 +707,54 @@ def test_unverified_icon_has_no_picture_and_a_dated_line(tmp_path, monkeypatch, 
         assert markup.count(FACE_NOTE) == (0 if path == "index.html" else 1)
 
 
-def test_icon_cache_rechecks_listing_and_keeps_same_digest_on_network_failure(tmp_path, monkeypatch):
-    fake_icon_api(monkeypatch)
+@pytest.mark.parametrize("field,image,asset,note", [
+    ("icon", ICON, ICON_ASSET, FACE_NOTE),
+    ("cover", COVER, COVER_ASSET, COVER_NOTE),
+])
+def test_claim_image_cache_rechecks_listing_and_keeps_same_digest_on_network_failure(
+        tmp_path, monkeypatch, field, image, asset, note):
+    fake_claim_image_api(monkeypatch, image, field=field)
     assert run_cli(tmp_path) == 0
     payload = tmp_path / "example-orbit.json"
-    copy = tmp_path / "example-orbit" / "icons" / (ICON["sha256"] + ".png")
-    original = json.loads(payload.read_text())["icon"]
+    copy = tmp_path / "example-orbit" / f"{field}s" / (image["sha256"] + ".png")
+    original = json.loads(payload.read_text())[field]
 
-    requests = fake_icon_api(monkeypatch)
+    requests = fake_claim_image_api(monkeypatch, image, field=field)
     assert run_cli(tmp_path) == 0
-    assert ICON_LISTING in requests and ICON_ASSET not in requests
-    requests = fake_icon_api(monkeypatch, overrides={ICON_LISTING: TimeoutError()})
+    assert SITE_LISTING in requests and asset not in requests
+    requests = fake_claim_image_api(monkeypatch, image, field=field, overrides={SITE_LISTING: TimeoutError()})
     assert run_cli(tmp_path) == 0
-    assert ICON_LISTING in requests and ICON_ASSET not in requests
-    assert json.loads(payload.read_text())["icon"] == original
+    assert SITE_LISTING in requests and asset not in requests
+    assert json.loads(payload.read_text())[field] == original
     assert copy.read_bytes() == PNG
 
-    fake_icon_api(monkeypatch, files=[])
+    fake_claim_image_api(monkeypatch, image, field=field, files=[])
     assert run_cli(tmp_path) == 0
-    assert json.loads(payload.read_text())["icon"] == {"status": "mismatch", "checked_at": "2026-01-01"}
-    assert FACE_NOTE in (tmp_path / "example-orbit/index.html").read_text()
+    assert json.loads(payload.read_text())[field] == {"status": "mismatch", "checked_at": "2026-01-01"}
+    assert note in (tmp_path / "example-orbit/index.html").read_text()
     assert not copy.exists()
 
 
-def test_corrupt_icon_cache_is_not_used_during_network_failure(tmp_path, monkeypatch):
-    fake_icon_api(monkeypatch)
+@pytest.mark.parametrize("field,image", [("icon", ICON), ("cover", COVER)])
+def test_corrupt_claim_image_cache_is_not_used_during_network_failure(tmp_path, monkeypatch, field, image):
+    fake_claim_image_api(monkeypatch, image, field=field)
     assert run_cli(tmp_path) == 0
-    copy = tmp_path / "example-orbit" / "icons" / (ICON["sha256"] + ".png")
+    copy = tmp_path / "example-orbit" / f"{field}s" / (image["sha256"] + ".png")
     copy.write_bytes(PNG + b"corrupt")
-    fake_icon_api(monkeypatch, overrides={ICON_LISTING: TimeoutError()})
+    fake_claim_image_api(monkeypatch, image, field=field, overrides={SITE_LISTING: TimeoutError()})
     assert run_cli(tmp_path) == 0
-    assert json.loads((tmp_path / "example-orbit.json").read_text())["icon"]["status"] == "missing"
+    assert json.loads((tmp_path / "example-orbit.json").read_text())[field]["status"] == "missing"
     assert not copy.exists()
 
 
 def test_same_jpeg_digest_survives_an_extension_change_during_network_failure(tmp_path, monkeypatch):
     data = b"\xff\xd8\xffimage"
     jpg = {**ICON, "path": "images/face.jpg", "sha256": sha256(data).hexdigest()}
-    fake_icon_api(monkeypatch, jpg, data=data)
+    fake_claim_image_api(monkeypatch, jpg, data=data)
     assert run_cli(tmp_path) == 0
 
     jpeg = {**jpg, "path": "images/face.jpeg", "alt": "Updated alt"}
-    fake_icon_api(monkeypatch, jpeg, data=data, overrides={ICON_LISTING: TimeoutError()})
+    fake_claim_image_api(monkeypatch, jpeg, data=data, overrides={SITE_LISTING: TimeoutError()})
     assert run_cli(tmp_path) == 0
     result = json.loads((tmp_path / "example-orbit.json").read_text())["icon"]
     filename = jpg["sha256"] + ".jpeg"
@@ -637,32 +765,34 @@ def test_same_jpeg_digest_survives_an_extension_change_during_network_failure(tm
     assert (icons / filename).read_bytes() == data
 
 
-def test_retained_profile_rechecks_icon_when_relay_lookup_fails(tmp_path, monkeypatch):
-    fake_icon_api(monkeypatch)
+@pytest.mark.parametrize("field,image,note", [("icon", ICON, FACE_NOTE), ("cover", COVER, COVER_NOTE)])
+def test_retained_profile_rechecks_claim_image_when_relay_lookup_fails(tmp_path, monkeypatch, field, image, note):
+    fake_claim_image_api(monkeypatch, image, field=field)
     assert run_cli(tmp_path) == 0
     failed = f"/api/events?authors={KEY}&kinds=1,2&limit=5"
-    requests = fake_icon_api(monkeypatch, files=[], overrides={failed: TimeoutError()})
+    requests = fake_claim_image_api(monkeypatch, image, field=field, files=[], overrides={failed: TimeoutError()})
     assert run_cli(tmp_path) == 0
-    assert ICON_LISTING in requests
-    assert json.loads((tmp_path / "example-orbit.json").read_text())["icon"]["status"] == "mismatch"
-    assert FACE_NOTE in (tmp_path / "example-orbit/profile/index.html").read_text()
-    assert not list((tmp_path / "example-orbit/icons").iterdir())
+    assert SITE_LISTING in requests
+    assert json.loads((tmp_path / "example-orbit.json").read_text())[field]["status"] == "mismatch"
+    assert note in (tmp_path / "example-orbit/profile/index.html").read_text()
+    assert not list((tmp_path / "example-orbit" / f"{field}s").iterdir())
 
 
-def test_icon_copy_is_pruned_when_the_signed_digest_changes_or_is_removed(tmp_path, monkeypatch):
-    fake_icon_api(monkeypatch)
+@pytest.mark.parametrize("field,image", [("icon", ICON), ("cover", COVER)])
+def test_claim_image_copy_is_pruned_when_the_signed_digest_changes_or_is_removed(tmp_path, monkeypatch, field, image):
+    fake_claim_image_api(monkeypatch, image, field=field)
     assert run_cli(tmp_path) == 0
-    icons = tmp_path / "example-orbit" / "icons"
+    copies = tmp_path / "example-orbit" / f"{field}s"
     data = PNG + b"replacement"
-    icon = {**ICON, "sha256": sha256(data).hexdigest()}
-    fake_icon_api(monkeypatch, icon, data=data)
+    replacement = {**image, "sha256": sha256(data).hexdigest()}
+    fake_claim_image_api(monkeypatch, replacement, field=field, data=data)
     assert run_cli(tmp_path) == 0
-    assert [path.name for path in icons.iterdir()] == [icon["sha256"] + ".png"]
+    assert [path.name for path in copies.iterdir()] == [replacement["sha256"] + ".png"]
 
     fake_api(monkeypatch, [agent()])
     assert run_cli(tmp_path) == 0
-    assert not list(icons.iterdir())
-    assert json.loads((tmp_path / "example-orbit.json").read_text())["icon"] is None
+    assert not list(copies.iterdir())
+    assert json.loads((tmp_path / "example-orbit.json").read_text())[field] is None
 
 
 @pytest.mark.parametrize("name,initial", [("étoile", "É"), ("星空", "星"), ("<example>", "&lt;")])
@@ -1726,8 +1856,8 @@ def test_site_discovery_links_and_single_file_examples():
     ({"path": "icon.webp", "sha256": "a" * 64}, "alt is missing"),
 ])
 def test_unread_icon_names_the_exact_problem(icon, reason):
-    assert pages.icon_problem(icon).startswith(reason)
-    assert pages.parse_icon(icon) is None
+    parsed, problem = pages.parse_claim_image(icon, "icon")
+    assert parsed is None and problem.startswith(reason)
     claim = build(claims=[event(icon=icon)])["declared"]["page_claim"]
     assert claim["not_shown"]["icon_problem"].startswith(reason)
     html = "\n".join(pages.render_not_shown(claim, ""))
@@ -1735,4 +1865,4 @@ def test_unread_icon_names_the_exact_problem(icon, reason):
 
 
 def test_valid_icon_has_no_problem():
-    assert pages.icon_problem(ICON) is None and pages.parse_icon(ICON) == ICON
+    assert pages.parse_claim_image(ICON, "icon") == (ICON, None)

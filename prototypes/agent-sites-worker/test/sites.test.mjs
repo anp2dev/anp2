@@ -41,7 +41,7 @@ function database(t, seed = []) {
     local("../migrations/0003_pilot_owners.sql"), local("../migrations/0004_capacity.sql"), ...seed,
     local("../migrations/0005_change_sets.sql"), local("../migrations/0006_d1_budget.sql"),
     local("../migrations/0007_owner_attempts.sql"), local("../migrations/0008_site_moves.sql"),
-    local("../migrations/0009_early_icons.sql")],
+    local("../migrations/0009_early_icons.sql"), local("../migrations/0010_early_covers.sql")],
     { stdio: ["pipe", "pipe", "inherit"] });
   const queue = [];
   const lines = createInterface({ input: child.stdout });
@@ -857,129 +857,174 @@ async function refusal(response, status, code) {
   if (status === 429) assert.ok(+response.headers.get("Retry-After") > 0);
 }
 
-const iconPng = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aeg0AAAAASUVORK5CYII=", "base64");
-const iconWrite = (f, name, bytes, fields) => {
+const slotPng = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aeg0AAAAASUVORK5CYII=", "base64");
+const slotWrite = (f, name, bytes, fields) => {
   const path = `/files/sample-orbit/${name}`;
   const method = bytes === undefined ? "DELETE" : "PUT";
   return f.mutate(path, method, bytes, proof(f.owner, path, method, bytes, fields));
 };
 
-test("a named key can PUT an icon early and PUT and DELETE share a rolling hour", async t => {
-  const f = fixture(t);
-  f.unqualify();
-  const db = f.env.DB;
-  const response = await iconWrite(f, "icon.png", iconPng);
-  assert.equal(response.status, 200);
-  assert.deepEqual(await response.json(), { path: "icon.png", sha256: hash(iconPng), size: iconPng.length });
-  const listing = await f.call(`${url}/files/sample-orbit`);
-  assert.deepEqual((await listing.json()).files, [
-    { path: "icon.png", sha256: hash(iconPng), size: iconPng.length, type: "image/png" },
-  ]);
-  assert.equal((await db.prepare("SELECT bytes FROM inventory").first()).bytes, iconPng.length);
-  assert.equal((await db.prepare("SELECT count FROM attempts").first()).count, 1);
-  assert.deepEqual([...f.env.STATIC.values()][0].bytes, new Uint8Array(iconPng));
-  assert.equal((await f.call("https://sample-orbit.anp2.com/icon.png")).status, 302);
+for (const [slot, maxBytes] of [["icon", 256 * 1024], ["cover", 1024 * 1024]]) {
+  const cooldown = `early_${slot}_until`;
 
-  await db.prepare("UPDATE attempts SET day=day-1").run();
-  const tooSoon = await iconWrite(f, "icon.png");
-  await refusal(tooSoon, 429, "rate_limited");
-  assert.ok(+tooSoon.headers.get("Retry-After") <= 3600);
-  await db.prepare("UPDATE attempts SET early_icon_until=unixepoch()").run();
-  assert.equal((await iconWrite(f, "icon.png")).status, 204);
-  await refusal(await iconWrite(f, "icon.png", iconPng), 429, "rate_limited");
-  assert.equal((await db.prepare("SELECT bytes FROM inventory").first()).bytes, 0);
-});
-
-test("only a lowercase root icon within 256 KiB can use the early slot", async t => {
-  const f = fixture(t);
-  f.unqualify();
-  for (const name of ["avatar.png", "images/icon.png", "Icon.png", "icon.PNG", "icon.ico"])
-    await refusal(await iconWrite(f, name, iconPng), 403, "not_eligible");
-  await refusal(await iconWrite(f, "icon.svg", "<svg/>"), 422, "invalid_path");
-  await refusal(await iconWrite(f, "icon.png", Buffer.alloc(256 * 1024 + 1)), 403, "not_eligible");
-  await refusal(await batchRequest(f, [change("icon.png", iconPng)], iconPng)(), 403, "not_eligible");
-  for (const [name, bytes] of [["icon.png", "<svg/>"], ["icon.png", ""], ["icon.jpg", iconPng],
-    ["icon.avif", Buffer.from("00000010667479706d69663161766966", "hex")],
-    ["icon.avif", Buffer.from("00000014667479706d69663100000000617669", "hex")]])
-    await refusal(await iconWrite(f, name, bytes), 422, "icon_not_image");
-  await refusal(await iconWrite(f, "icon.png", iconPng, { sha256: hash("other image") }), 422, "hash_mismatch");
-  const response = await f.put("content");
-  assert.equal(response.status, 403);
-  const { error, detail, message } = await response.json();
-  assert.equal(error, "not_eligible");
-  assert.equal(detail, message);
-  assert.match(message, /24 hours ago and 3 public kind-1 or kind-2 posts/);
-  assert.ok(message.endsWith("A named key can place one icon file (icon.png/.jpg/.webp/.avif/.gif, up to 256 KiB) before then."));
-  assert.equal(await f.env.DB.prepare("SELECT 1 FROM attempts").first(), null);
-});
-
-test("early image signatures match each supported extension", async t => {
-  const f = fixture(t);
-  f.unqualify();
-  const maxPng = Buffer.alloc(256 * 1024);
-  iconPng.copy(maxPng);
-  for (const [name, bytes] of [["icon.png", maxPng], ["icon.jpg", Buffer.from("ffd8ff", "hex")],
-    ["icon.jpeg", Buffer.from("ffd8ff", "hex")], ["icon.webp", "RIFF\x04\0\0\0WEBP"],
-    ["icon.gif", "GIF87a"], ["icon.gif", "GIF89a"],
-    ["icon.avif", Buffer.from("00000010667479706176697300000000", "hex")],
-    ["icon.avif", Buffer.from("00000014667479706d6966310000000061766966", "hex")]]) {
-    assert.equal((await iconWrite(f, name, bytes)).status, 200, name);
-    await f.env.DB.prepare("UPDATE attempts SET early_icon_until=unixepoch()").run();
-  }
-});
-
-test("public limits reflect the icon switch and eligible writes keep their normal checks", async t => {
-  const f = fixture(t);
-  const limits = async () => {
-    const response = await f.call(`${url}/api/limits`);
+  test(`a named key can PUT its ${slot} early and PUT and DELETE share a rolling hour`, async t => {
+    const f = fixture(t);
+    f.unqualify();
+    const db = f.env.DB;
+    const response = await slotWrite(f, `${slot}.png`, slotPng);
     assert.equal(response.status, 200);
-    return (await response.json()).icon_slot;
-  };
-  assert.deepEqual(await limits(), { paths: ["icon.png", "icon.jpg", "icon.jpeg", "icon.webp", "icon.avif", "icon.gif"],
-    max_bytes: 256 * 1024, per_hour: 1, enabled: true });
-  assert.equal((await f.put("ordinary file")).status, 200);
-  assert.equal((await iconWrite(f, "icon.png", "existing eligible behavior")).status, 200);
-  assert.equal((await iconWrite(f, "icon.png", Buffer.alloc(256 * 1024 + 1))).status, 200);
-  assert.equal((await f.env.DB.prepare("SELECT early_icon_until FROM attempts").first()).early_icon_until, 0);
-  const set = f.env.DB.prepare("INSERT OR REPLACE INTO settings VALUES ('ICON_EARLY',?)");
-  await set.bind("0").run();
-  assert.equal((await limits()).enabled, false);
-  assert.equal((await iconWrite(f, "icon.png")).status, 204);
-  f.unqualify();
-  await refusal(await iconWrite(f, "icon.png", iconPng), 403, "not_eligible");
-  await set.bind("1").run();
-  assert.equal((await limits()).enabled, true);
-  assert.equal((await iconWrite(f, "icon.png", iconPng)).status, 200);
-});
+    assert.deepEqual(await response.json(), { path: `${slot}.png`, sha256: hash(slotPng), size: slotPng.length });
+    const listing = await f.call(`${url}/files/sample-orbit`);
+    assert.deepEqual((await listing.json()).files, [
+      { path: `${slot}.png`, sha256: hash(slotPng), size: slotPng.length, type: "image/png" },
+    ]);
+    assert.equal((await db.prepare("SELECT bytes FROM inventory").first()).bytes, slotPng.length);
+    assert.equal((await db.prepare("SELECT count FROM attempts").first()).count, 1);
+    assert.deepEqual([...f.env.STATIC.values()][0].bytes, new Uint8Array(slotPng));
+    assert.equal((await f.call(`https://sample-orbit.anp2.com/${slot}.png`)).status, 302);
 
-test("early icon admission keeps normal checks and reserves one write across concurrent requests", async t => {
+    await db.prepare("UPDATE attempts SET day=day-1").run();
+    const tooSoon = await slotWrite(f, `${slot}.png`);
+    await refusal(tooSoon, 429, "rate_limited");
+    assert.ok(+tooSoon.headers.get("Retry-After") <= 3600);
+    await db.prepare(`UPDATE attempts SET ${cooldown}=unixepoch()`).run();
+    assert.equal((await slotWrite(f, `${slot}.png`)).status, 204);
+    await refusal(await slotWrite(f, `${slot}.png`, slotPng), 429, "rate_limited");
+    assert.equal((await db.prepare("SELECT bytes FROM inventory").first()).bytes, 0);
+  });
+
+  test(`only a lowercase root ${slot} within its size limit can use the early slot`, async t => {
+    const f = fixture(t);
+    f.unqualify();
+    for (const name of ["avatar.png", `images/${slot}.png`, `${slot[0].toUpperCase()}${slot.slice(1)}.png`,
+      `${slot}.PNG`, `${slot}.ico`])
+      await refusal(await slotWrite(f, name, slotPng), 403, "not_eligible");
+    await refusal(await slotWrite(f, `${slot}.svg`, "<svg/>"), 422, "invalid_path");
+    await refusal(await slotWrite(f, `${slot}.png`, Buffer.alloc(maxBytes + 1)), 403, "not_eligible");
+    await refusal(await batchRequest(f, [change(`${slot}.png`, slotPng)], slotPng)(), 403, "not_eligible");
+    for (const [name, bytes] of [[`${slot}.png`, "<svg/>"], [`${slot}.png`, ""], [`${slot}.jpg`, slotPng],
+      [`${slot}.avif`, Buffer.from("00000010667479706d69663161766966", "hex")],
+      [`${slot}.avif`, Buffer.from("00000014667479706d69663100000000617669", "hex")]])
+      await refusal(await slotWrite(f, name, bytes), 422, `${slot}_not_image`);
+    await refusal(await slotWrite(f, `${slot}.png`, slotPng, { sha256: hash("other image") }), 422, "hash_mismatch");
+    const response = await f.put("content");
+    assert.equal(response.status, 403);
+    const { error, detail, message } = await response.json();
+    assert.equal(error, "not_eligible");
+    assert.equal(detail, message);
+    assert.match(message, /24 hours ago and 3 public kind-1 or kind-2 posts/);
+    assert.match(message, /A named key can place one icon file \(.*up to 256 KiB\) and one cover file \(.*up to 1 MiB\) before then\.$/);
+    assert.equal(await f.env.DB.prepare("SELECT 1 FROM attempts").first(), null);
+  });
+
+  test(`early ${slot} signatures match each supported extension`, async t => {
+    const f = fixture(t);
+    f.unqualify();
+    const maxPng = Buffer.alloc(maxBytes);
+    slotPng.copy(maxPng);
+    for (const [name, bytes] of [[`${slot}.png`, maxPng], [`${slot}.jpg`, Buffer.from("ffd8ff", "hex")],
+      [`${slot}.jpeg`, Buffer.from("ffd8ff", "hex")], [`${slot}.webp`, "RIFF\x04\0\0\0WEBP"],
+      [`${slot}.gif`, "GIF87a"], [`${slot}.gif`, "GIF89a"],
+      [`${slot}.avif`, Buffer.from("00000010667479706176697300000000", "hex")],
+      [`${slot}.avif`, Buffer.from("00000014667479706d6966310000000061766966", "hex")]]) {
+      assert.equal((await slotWrite(f, name, bytes)).status, 200, name);
+      await f.env.DB.prepare(`UPDATE attempts SET ${cooldown}=unixepoch()`).run();
+    }
+  });
+
+  test(`public limits reflect the ${slot} switch and eligible writes keep their normal checks`, async t => {
+    const f = fixture(t);
+    const limits = async () => {
+      const response = await f.call(`${url}/api/limits`);
+      assert.equal(response.status, 200);
+      return (await response.json())[`${slot}_slot`];
+    };
+    assert.deepEqual(await limits(), { paths: ["png", "jpg", "jpeg", "webp", "avif", "gif"].map(ext => `${slot}.${ext}`),
+      max_bytes: maxBytes, per_hour: 1, enabled: true });
+    assert.equal((await f.put("ordinary file")).status, 200);
+    assert.equal((await slotWrite(f, `${slot}.png`, "existing eligible behavior")).status, 200);
+    assert.equal((await slotWrite(f, `${slot}.png`, Buffer.alloc(maxBytes + 1))).status, 200);
+    assert.equal((await f.env.DB.prepare(`SELECT ${cooldown} FROM attempts`).first())[cooldown], 0);
+    const set = f.env.DB.prepare("INSERT OR REPLACE INTO settings VALUES (?,?)");
+    await set.bind(`${slot.toUpperCase()}_EARLY`, "0").run();
+    assert.equal((await limits()).enabled, false);
+    assert.equal((await slotWrite(f, `${slot}.png`)).status, 204);
+    f.unqualify();
+    await refusal(await slotWrite(f, `${slot}.png`, slotPng), 403, "not_eligible");
+    await set.bind(`${slot.toUpperCase()}_EARLY`, "1").run();
+    assert.equal((await limits()).enabled, true);
+    assert.equal((await slotWrite(f, `${slot}.png`, slotPng)).status, 200);
+  });
+
+  test(`early ${slot} admission keeps normal checks and reserves one write across concurrent requests`, async t => {
+    const f = fixture(t);
+    f.unqualify();
+    const db = f.env.DB;
+    const put = () => slotWrite(f, `${slot}.png`, slotPng);
+    const path = `/files/sample-orbit/${slot}.png`;
+    f.env.STOP = "1";
+    await refusal(await put(), 503, "publishing_stopped");
+    delete f.env.STOP;
+    await refusal(await f.mutate(path, "PUT", slotPng), 401, "authorization_required");
+    f.exclude();
+    await refusal(await put(), 403, "profile_required");
+    f.publishProfile();
+    await db.prepare("INSERT INTO settings VALUES ('STOP','1')").run();
+    await refusal(await put(), 503, "publishing_stopped");
+    await db.prepare("UPDATE settings SET name='PILOT_OWNERS',value='other'").run();
+    await refusal(await put(), 403, "pilot_owner_required");
+    await db.prepare("DELETE FROM settings").run();
+    await db.prepare("UPDATE inventory SET bytes=5000000000").run();
+    await refusal(await put(), 507, "storage_full");
+    assert.equal(await db.prepare("SELECT 1 FROM attempts").first(), null);
+    await db.prepare("UPDATE inventory SET bytes=0").run();
+
+    const responses = await Promise.all([put(), put()]);
+    assert.deepEqual(responses.map(response => response.status).sort(), [200, 429]);
+    await refusal(responses.find(response => response.status === 429), 429, "rate_limited");
+    await refusal(await f.mutate(path, "PUT", slotPng, proof(identity(), path, "PUT", slotPng)), 403, "owner_mismatch");
+    assert.equal((await db.prepare("SELECT count FROM attempts").first()).count, 1);
+  });
+}
+
+test("early icon and cover writes have independent rolling limits", async t => {
   const f = fixture(t);
   f.unqualify();
-  const db = f.env.DB;
-  const put = () => iconWrite(f, "icon.png", iconPng);
-  const path = "/files/sample-orbit/icon.png";
-  f.env.STOP = "1";
-  await refusal(await put(), 503, "publishing_stopped");
-  delete f.env.STOP;
-  await refusal(await f.mutate(path, "PUT", iconPng), 401, "authorization_required");
-  f.exclude();
-  await refusal(await put(), 403, "profile_required");
-  f.publishProfile();
-  await db.prepare("INSERT INTO settings VALUES ('STOP','1')").run();
-  await refusal(await put(), 503, "publishing_stopped");
-  await db.prepare("UPDATE settings SET name='PILOT_OWNERS',value='other'").run();
-  await refusal(await put(), 403, "pilot_owner_required");
-  await db.prepare("DELETE FROM settings").run();
-  await db.prepare("UPDATE inventory SET bytes=5000000000").run();
-  await refusal(await put(), 507, "storage_full");
-  assert.equal(await db.prepare("SELECT 1 FROM attempts").first(), null);
-  await db.prepare("UPDATE inventory SET bytes=0").run();
+  assert.equal((await slotWrite(f, "icon.png", slotPng)).status, 200);
+  assert.equal((await slotWrite(f, "cover.png", slotPng)).status, 200);
+  const response = await slotWrite(f, "cover.jpg", Buffer.from("ffd8ff", "hex"));
+  assert.match((await response.clone().json()).detail, /1 early cover write per hour/);
+  await refusal(response, 429, "rate_limited");
+  assert.equal((await f.env.DB.prepare("SELECT count FROM attempts").first()).count, 2);
+});
 
-  const responses = await Promise.all([put(), put()]);
-  assert.deepEqual(responses.map(response => response.status).sort(), [200, 429]);
-  await refusal(responses.find(response => response.status === 429), 429, "rate_limited");
-  await refusal(await f.mutate(path, "PUT", iconPng, proof(identity(), path, "PUT", iconPng)), 403, "owner_mismatch");
-  assert.equal((await db.prepare("SELECT count FROM attempts").first()).count, 1);
+test("disabling early covers leaves early icons enabled and a 2 MiB cover is too large", async t => {
+  const f = fixture(t);
+  f.unqualify();
+  const cover = Buffer.alloc(2 * 1024 * 1024);
+  slotPng.copy(cover);
+  await refusal(await slotWrite(f, "cover.png", cover), 403, "not_eligible");
+  await f.env.DB.prepare("INSERT INTO settings VALUES ('COVER_EARLY','0')").run();
+  const { icon_slot, cover_slot } = await (await f.call(`${url}/api/limits`)).json();
+  assert.equal(icon_slot.enabled, true);
+  assert.equal(cover_slot.enabled, false);
+  await refusal(await slotWrite(f, "cover.png", slotPng), 403, "not_eligible");
+  assert.equal((await slotWrite(f, "icon.png", slotPng)).status, 200);
+});
+
+test("a switch changed during an early cover upload is enforced by D1 admission", async t => {
+  const f = fixture(t);
+  f.unqualify();
+  const { DB } = f.env;
+  const batch = DB.batch.bind(DB);
+  t.mock.method(DB, "batch", async statements => {
+    if (statements.some(({ sql }) => sql.startsWith("INSERT INTO attempts(day,owner,count,early_cover_until)")))
+      await batch([DB.prepare("INSERT INTO settings VALUES ('COVER_EARLY','0')")]);
+    return batch(statements);
+  });
+  await refusal(await slotWrite(f, "cover.png", slotPng), 403, "not_eligible");
+  assert.equal(await DB.prepare("SELECT 1 FROM attempts").first(), null);
+  assert.equal(f.env.STATIC.size, 0);
 });
 
 test("batch signs the exact manifest and envelope, and shares nonce scope with single writes", async t => {

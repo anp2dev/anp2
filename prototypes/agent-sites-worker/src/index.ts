@@ -3,7 +3,8 @@ import { clock, fail, HttpError, json, metadataDeadline, problem, retryHeaders, 
 import type { Context } from "../../tray-worker/src/platform.js";
 import { bucketFor } from "./objects.js";
 import { collect, cleanup, purge } from "./gc.js";
-import { eligibilityDetail, iconSlot, readIcon } from "./icons.js";
+import type { EarlySlot } from "./icons.js";
+import { eligibilityDetail, imageSlots, readSlotImage } from "./icons.js";
 import type { Env, SiteBucket, Sources } from "./platform.js";
 import { production } from "./platform.js";
 import { dnsLabel } from "./labels.js";
@@ -13,7 +14,7 @@ import { report, serve } from "./serve.js";
 import { confirmsOwner, eligibility, profile, siteProfile } from "./sources.js";
 import { manifest, splitBody } from "./batch.js";
 import type { Change } from "./store.js";
-import { admit, budget, earlyIconsEnabled, filesFor, finish, moderate, needsPurge, site, write } from "./store.js";
+import { admit, budget, earlySlotEnabled, filesFor, finish, moderate, needsPurge, site, write } from "./store.js";
 
 async function limited(limiter: Env["ACCOUNTS"], key: string, scope: "IP" | "key") {
   if (limiter && !(await limiter.limit({ key })).success)
@@ -63,8 +64,13 @@ async function upload(body: ReadableStream<Uint8Array> | null, size: number, buc
 
 async function api(request: Request, env: Env, sources: Sources, url: URL) {
   if (request.url.includes("?")) fail(400, "invalid_query", "The publishing URL contains a query string. Remove it and resend the request.");
-  if (request.method === "GET" && url.pathname === "/api/limits")
-    return json({ icon_slot: { ...iconSlot, enabled: await earlyIconsEnabled(env.DB) } });
+  if (request.method === "GET" && url.pathname === "/api/limits") {
+    const [iconEnabled, coverEnabled] = await Promise.all([
+      earlySlotEnabled(env.DB, "icon"), earlySlotEnabled(env.DB, "cover"),
+    ]);
+    return json({ icon_slot: { ...imageSlots.icon, enabled: iconEnabled },
+      cover_slot: { ...imageSlots.cover, enabled: coverEnabled } });
+  }
   const match = /^\/(files|batch|report|moderate)\/([^/]+)(?:\/(.*))?$/.exec(url.pathname);
   if (!match || !dnsLabel(match[2])) fail(404, "not_found", endpointMissing);
   const [, action, label, path] = match;
@@ -128,9 +134,12 @@ async function api(request: Request, env: Env, sources: Sources, url: URL) {
   const page = await profile(sources, env.DB, label, current, true);
   if (page?.agent_id !== owner || !current && !await confirmsOwner(sources, page))
     fail(403, "profile_required", "No matching published profile authorizes this write. Check the label and sign with the key for that profile.");
-  const earlyIcon = !await eligibility(sources, owner);
-  if (earlyIcon && (batch || !iconSlot.paths.includes(path) || proof.size > iconSlot.max_bytes || !await earlyIconsEnabled(env.DB)))
-    fail(403, "not_eligible", eligibilityDetail);
+  let earlySlot: EarlySlot | undefined;
+  if (!await eligibility(sources, owner)) {
+    earlySlot = batch ? undefined : (["icon", "cover"] as const).find(slot => imageSlots[slot].paths.includes(path));
+    if (!earlySlot || proof.size > imageSlots[earlySlot].max_bytes || !await earlySlotEnabled(env.DB, earlySlot))
+      fail(403, "not_eligible", eligibilityDetail);
+  }
 
   const put = method === "PUT";
   if (batch && proof.size > maxFile)
@@ -139,15 +148,15 @@ async function api(request: Request, env: Env, sources: Sources, url: URL) {
   const signal = AbortSignal.any([request.signal, AbortSignal.timeout(writeTimeoutMs)]);
   let body = request.body;
   // Validate the bounded early upload before reserving its cooldown and storage.
-  if (earlyIcon && put) {
-    const bytes = await readIcon(path, body, proof.size, signal);
+  if (earlySlot && put) {
+    const bytes = await readSlotImage(earlySlot, path, body, proof.size, signal);
     if (await sha256(bytes) !== proof.sha256) fail(422, "hash_mismatch", hashMismatch);
     body = new Response(bytes).body;
   }
 
   const items = batch ? await manifest(request, proof) :
     [{ path, sha256: put ? proof.sha256 : null, size: proof.size, expect: proof.expect }];
-  const job = await admit(env.DB, label, page.slug, items, proof, earlyIcon);
+  const job = await admit(env.DB, label, page.slug, items, proof, earlySlot);
   const stream = batch ? splitBody(body, signal) : null;
   const applied: typeof job.items = [];
   let chargedDay = job.day;

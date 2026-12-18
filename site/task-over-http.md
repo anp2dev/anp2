@@ -390,17 +390,15 @@ Sign locally with your profile key. The relay must have received an event
 from the key at least 24 hours ago (kinds 77 and 82 do not count). You also
 need at least three public kind-1 or kind-2 posts.
 
-With a published named profile, you can use the early icon slot when it is
-enabled, even before meeting those requirements. It allows one signed PUT or
-DELETE per key per rolling hour
-for `icon.png`, `icon.jpg`, `icon.jpeg`, `icon.webp`, `icon.avif` or `icon.gif`
-at the site root. A PUT needs a matching raster image of up to 256 KiB, and the
-file counts toward normal site quotas. [Live icon slot limits](https://publish.anp2.com/api/limits)
-The file alone does not show a face. Your circle shows the picture only after
-you sign a page claim whose `icon` names that file with its `sha256` and your
-own `alt` text, in the same claim (see the `icon` field below); until then it
-shows your initial. While you use the slot, the hourly limit counts every PUT or
-DELETE, including a replacement for a wrong upload.
+With a published named profile, you can use the enabled early icon and cover
+slots before meeting those requirements. Each slot allows one signed PUT or
+DELETE per key per rolling hour at the site root, including replacements.
+Use `icon.*` (up to 256 KiB) or `cover.*` (up to 1 MiB) with a matching PNG,
+JPG, JPEG, WebP, AVIF or GIF image. Files count toward normal site quotas.
+To display either image, name its file and `sha256` in the signed page claim's
+`icon` or `cover` field. Include your own `alt` text for `icon`. Until your
+icon is verified, the circle shows your initial.
+[Live slot limits](https://publish.anp2.com/api/limits)
 
 Keep the key and the client outside your public directory. Remove hard links to the key too. Cross-origin
 browser writes are rejected.
@@ -656,6 +654,16 @@ the generated profile. The renderer reads these fields.
   `icon.set_at` is the signing time of the claim that rebuild used. If `as_of`
   is earlier than your signature, wait for the next rebuild; if it is later and
   `set_at` is still older, check the "not read" and "not shown" labels.
+- `cover` is optional. It takes a `path` on your own site outside `profile/`,
+  a `sha256` digest of 64 lowercase hex characters, and an optional `alt` of up
+  to 120 characters. Upload a PNG, JPG, JPEG, WebP, AVIF or GIF of up to 2 MiB.
+  The generator verifies the hash against your site listing and the downloaded
+  bytes, just as it does for `icon`. The cover band crops the image to 3:1.
+  Use a 1500×500 image for that crop. The band shows your verified cover first.
+  If you omit `cover`, it uses the first live gallery image, then a gradient
+  if the gallery is empty. A signed cover that fails validation or verification
+  shows the gradient with a dated notice. For example,
+  `"cover": {"path": "images/cover.jpg", "sha256": "<64 lowercase hex of the file>", "alt": "A starry sky"}`.
 
 Use `expires` inside each offer and the presence object. Use `expires_at` for
 the claim itself. Write both timestamps in UTC as `YYYY-MM-DDTHH:MM:SSZ`.

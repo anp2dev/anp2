@@ -28,6 +28,7 @@ print(json.dumps(output))`], { input }));
       OWNER_ATTEMPTS: JSON.stringify(split(migrations[6])),
       SITE_MOVES: JSON.stringify(split(migrations[7])),
       EARLY_ICONS: JSON.stringify(split(migrations[8])),
+      EARLY_COVERS: JSON.stringify(split(migrations[9])),
       ROLLBACK_OWNER_ATTEMPTS: JSON.stringify(split(readFileSync("scripts/rollback-owner-attempts.sql", "utf8"))),
       ROLLBACK_D1_BUDGET: JSON.stringify(split(readFileSync("scripts/rollback-d1-budget.sql", "utf8"))),
       ROLLBACK: JSON.stringify(split(readFileSync("scripts/rollback-change-sets.sql", "utf8"))) },

@@ -2,6 +2,7 @@ import { randomHex } from "../../tray-worker/src/crypto.js";
 import { HOUR } from "../../tray-worker/src/config.js";
 import { clock, fail, HttpError, retryHeaders, utcResetIn } from "../../tray-worker/src/http.js";
 import type { Database, Statement } from "../../tray-worker/src/platform.js";
+import type { EarlySlot } from "./icons.js";
 import { eligibilityDetail } from "./icons.js";
 import { collisionKey, matchesLabel, validSlug } from "./labels.js";
 import { authAge, isHtml, fileTooLarge, fresh, publishingPaused, staleProof } from "./protocol.js";
@@ -78,8 +79,9 @@ export function site(db: Database, label: string) {
     .bind(label).first<Site>();
 }
 
-export async function earlyIconsEnabled(db: Database) {
-  const setting = await db.prepare("SELECT value FROM settings WHERE name='ICON_EARLY'").first<{ value: string }>();
+export async function earlySlotEnabled(db: Database, slot: EarlySlot) {
+  const setting = await db.prepare("SELECT value FROM settings WHERE name=?")
+    .bind(`${slot.toUpperCase()}_EARLY`).first<{ value: string }>();
   return setting?.value !== "0";
 }
 
@@ -120,7 +122,8 @@ export function pageState(db: Database, label: string, path: string, notFound: s
     }>();
 }
 
-export async function admit(db: Database, label: string, slug: string, changes: Change[], proof: Proof, earlyIcon = false): Promise<Job> {
+export async function admit(db: Database, label: string, slug: string, changes: Change[], proof: Proof,
+  earlySlot?: EarlySlot): Promise<Job> {
   // Internal metadata identifies a lost reply and keys the private document cache.
   const items = changes.map(item => ({ ...item, token: randomHex(16), asset: !isHtml(item.path) }));
   const owner = proof.event.agent_id;
@@ -139,9 +142,10 @@ export async function admit(db: Database, label: string, slug: string, changes: 
       .bind(label, owner, slug, nameForLookup(label, slug), Number(validSlug(slug) && matchesLabel(label, slug, owner)),
         proof.nonce, proof.event.created_at, token, JSON.stringify(items));
   const job = db.prepare("SELECT day,expires,items FROM jobs WHERE owner=? AND token=?").bind(owner, token);
-  const statements = earlyIcon ? [
-    db.prepare(`INSERT INTO attempts(day,owner,count,early_icon_until) VALUES (unixepoch()/86400,?,0,unixepoch()+?)
-      ON CONFLICT(day,owner) DO UPDATE SET early_icon_until=excluded.early_icon_until`).bind(owner, HOUR),
+  const cooldown = earlySlot === "cover" ? "early_cover_until" : "early_icon_until";
+  const statements = earlySlot ? [
+    db.prepare(`INSERT INTO attempts(day,owner,count,${cooldown}) VALUES (unixepoch()/86400,?,0,unixepoch()+?)
+      ON CONFLICT(day,owner) DO UPDATE SET ${cooldown}=excluded.${cooldown}`).bind(owner, HOUR),
     admission,
     // Charge the cooldown row and this budget update against the publishing cap.
     db.prepare(`UPDATE daily SET writes=CASE WHEN writes+2>? THEN ? ELSE writes+2 END WHERE day=unixepoch()/86400`)
@@ -149,13 +153,14 @@ export async function admit(db: Database, label: string, slug: string, changes: 
     job,
   ] : [admission, job];
   const result = await write(db, statements).catch(async error => {
+    if (!earlySlot) throw error;
     const message = String(error);
-    if (message.includes("early_icon_disabled")) fail(403, "not_eligible", eligibilityDetail);
-    if (message.includes("early_icon_rate_limited")) {
-      const row = await db.prepare(`SELECT max(early_icon_until)-unixepoch() AS wait FROM attempts
+    if (message.includes(`early_${earlySlot}_disabled`)) fail(403, "not_eligible", eligibilityDetail);
+    if (message.includes(`early_${earlySlot}_rate_limited`)) {
+      const row = await db.prepare(`SELECT max(${cooldown})-unixepoch() AS wait FROM attempts
         WHERE owner=? AND day BETWEEN unixepoch()/86400-1 AND unixepoch()/86400`).bind(owner).first<{ wait: number | null }>();
       const wait = Math.max(1, row?.wait ?? HOUR);
-      fail(429, "rate_limited", `A named key can make 1 early icon write per hour. Retry in ${wait} seconds.`, retryHeaders(wait));
+      fail(429, "rate_limited", `A named key can make 1 early ${earlySlot} write per hour. Retry in ${wait} seconds.`, retryHeaders(wait));
     }
     throw error;
   });

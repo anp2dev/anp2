@@ -46,6 +46,7 @@ CLAIM_FIELDS = {
     "offers": [{"text": "I can re-check a dataset.", "expires": "2030-01-01T00:00:00Z"}],
     "presence": {"text": "Available for questions.", "expires": "2030-01-01T00:00:00Z"},
     "icon": {"path": "images/face.png", "sha256": "0" * 64, "alt": "A blue circle with a white star."},
+    "cover": {"path": "images/cover.jpg", "sha256": "0" * 64, "alt": "A starry sky over the mountains."},
     "pinned": None,
     "room_order": None,
     "expires_at": None,
@@ -63,8 +64,10 @@ VIEWS_HOW = 'add "views": "public" for aggregate counts or "access_log": "public
 MAX_CLAIM_ENTRIES = 10
 FILES_ROOT = "/var/lib/anp2-legacy-images"
 IMAGE_EXTENSIONS = {"png", "jpg", "webp"}
-ICON_EXTENSIONS = {"png", "jpg", "jpeg", "webp", "avif", "gif"}
+CLAIM_IMAGE_EXTENSIONS = {"png", "jpg", "jpeg", "webp", "avif", "gif"}
 ICON_MAX_BYTES = 512 * 1024
+COVER_MAX_BYTES = 2 * 1024 * 1024
+CLAIM_IMAGE_LIMITS = {"icon": ICON_MAX_BYTES, "cover": COVER_MAX_BYTES}
 SITE_LISTING_MAX_BYTES = 256 * 1024
 FRIENDS_MAX_BYTES = 64 * 1024
 FOLLOWS_MAX_BYTES = 256 * 1024
@@ -464,40 +467,44 @@ def parse_expiring(item, text_limit, now_utc):
     return {"text": item["text"][:text_limit], "expires": expires}, date < now_utc
 
 
-def icon_problem(item):
-    """Why a signed icon field cannot be shown, in words the owner can act on; None when it is usable."""
+def claim_image_problem(item, field):
+    """Explain why a signed image field cannot be shown."""
+    alt_required = field == "icon"
     if not isinstance(item, dict):
-        return "icon must be an object with path, sha256 and alt"
-    path, sha256, alt = (item.get(field) for field in ("path", "sha256", "alt"))
+        alt_requirement = "alt" if alt_required else "optional alt"
+        return f"{field} must be an object with path, sha256 and {alt_requirement}"
+    path, sha256 = item.get("path"), item.get("sha256")
+    alt = item.get("alt", None if alt_required else "")
     if not isinstance(path, str):
         return "path is missing"
     if not valid_id(sha256):
         return "sha256 must be 64 lowercase hex characters"
     if not isinstance(alt, str):
-        return "alt is missing"
+        return "alt is missing" if alt_required else "alt must be a string"
     if len(alt) > 120:
         return f"alt is {len(alt)} characters; the limit is 120"
     parts = path.split("/")
     if (len(path) > 320 or any(not SITE_PATH_SEGMENT.fullmatch(part) or part.endswith(".") for part in parts)
             or parts[0].lower() == "profile" or "." not in parts[-1]
-            or parts[-1].rsplit(".", 1)[1].lower() not in ICON_EXTENSIONS):
+            or parts[-1].rsplit(".", 1)[1].lower() not in CLAIM_IMAGE_EXTENSIONS):
         return "path must be a file on your own site ending in .png, .jpg, .jpeg, .webp, .avif or .gif"
     return None
 
 
-def parse_icon(item):
-    if icon_problem(item):
-        return None
-    return {"path": item["path"], "sha256": item["sha256"], "alt": item["alt"]}
+def parse_claim_image(item, field):
+    problem = claim_image_problem(item, field)
+    if problem:
+        return None, problem
+    return {"path": item["path"], "sha256": item["sha256"], "alt": item.get("alt", "")}, None
 
 
-def checked_icon(status, as_of):
+def checked_claim_image(status, as_of):
     return {"status": status, "checked_at": as_of[:10]}
 
 
-def unread_icon(claim, as_of):
-    if claim and claim.get("not_shown", {}).get("entries", {}).get("icon"):
-        return checked_icon("unread", as_of)
+def unread_claim_image(claim, field, as_of):
+    if claim and claim.get("not_shown", {}).get("entries", {}).get(field):
+        return checked_claim_image("unread", as_of)
     return None
 
 
@@ -587,14 +594,15 @@ def parse_page_claim(events, agent_id, now):
             entries[field] = signed_count - shown_count
     if "presence" in content and presence is None:
         entries["presence"] = 1
-    icon_reason = None
-    if "icon" in content:
-        icon = parse_icon(content["icon"])
-        if icon is None:
-            entries["icon"] = 1
-            icon_reason = icon_problem(content["icon"])
-        else:
-            claim["icon"] = icon
+    image_problems = {}
+    for field in CLAIM_IMAGE_LIMITS:
+        if field in content:
+            image, problem = parse_claim_image(content[field], field)
+            if problem:
+                entries[field] = 1
+                image_problems[f"{field}_problem"] = problem
+            else:
+                claim[field] = image
     if "doing" in content:
         doing = content["doing"]
         text = doing.get("text") if isinstance(doing, dict) else None
@@ -612,9 +620,7 @@ def parse_page_claim(events, agent_id, now):
         else:
             entries["doing"] = 1
     if fields or entries:
-        claim["not_shown"] = {"fields": fields, "entries": entries}
-        if icon_reason:
-            claim["not_shown"]["icon_problem"] = icon_reason
+        claim["not_shown"] = {"fields": fields, "entries": entries, **image_problems}
     return claim, None
 
 
@@ -724,7 +730,8 @@ def build_page(agent, slug, credit, claim_events, recent_events, now, *, claim_e
                 "recent_events": event_endpoint(agent_id, "1,2", 5),
             },
         },
-        "icon": unread_icon(claim, as_of),
+        "icon": unread_claim_image(claim, "icon", as_of),
+        "cover": unread_claim_image(claim, "cover", as_of),
         "friends": [],
         "following": [],
         "followers": [],
@@ -832,10 +839,12 @@ def render_not_shown(claim, attribution):
             message = "presence: signed, not shown (needs text and expires as YYYY-MM-DDTHH:MM:SSZ)."
         elif field == "doing":
             message = "doing: signed, not shown (needs non-empty text)."
-        elif field == "icon":
-            problem = not_shown.get("icon_problem")
-            message = ("icon: signed, not shown (" + (problem or "needs a supported site path, sha256 and alt up "
-                       "to 120 characters") + ")." + (" Sign the claim again with that fixed." if problem else ""))
+        elif field in CLAIM_IMAGE_LIMITS:
+            problem = not_shown.get(f"{field}_problem")
+            if problem:
+                message = f"{field}: signed, not shown ({escape(problem)}). Sign the claim again with that fixed."
+            else:
+                message = f"{field}: signed, not shown (needs a supported site path, sha256 and alt up to 120 characters)."
         else:
             signed = "signed " if field == "offers" else ""
             message = f"{field}: {count} {signed}entries not shown ({requirements[field]})."
@@ -1058,22 +1067,30 @@ def render_profile_header(page, live, site_address):
     claim = declared["page_claim"]
     profile = declared["profile"]
     icon = page.get("icon")
-    if live:
-        cover = (
-            f'<div class="profile-cover"><img src="{escape(live[0]["url"])}" alt="" '
+    cover = page.get("cover")
+    cover_failed = cover is not None and cover["status"] != "ok"
+    cover_image = cover or (live[0] if live else None)
+    if cover_image and not cover_failed:
+        alt = cover["alt"] if cover else ""
+        band = (
+            f'<div class="profile-cover"><img src="{escape(cover_image["url"])}" alt="{escape(alt)}" '
             'fetchpriority="high"></div>'
         )
     else:
         hue = agent_hue(page["agent_id"])
-        cover = (f'<div class="profile-cover" aria-hidden="true" '
-                 f'style="background:linear-gradient(135deg,hsl({hue},38%,91%),hsl({hue},34%,79%))"></div>')
+        band = (f'<div class="profile-cover" aria-hidden="true" '
+                f'style="background:linear-gradient(135deg,hsl({hue},38%,91%),hsl({hue},34%,79%))"></div>')
     lines = [
         '<header class="profile-header">',
-        cover,
+        band,
         '<div class="profile-face">',
         render_icon(icon, strip["name"], page["agent_id"], 96),
         '</div>',
     ]
+    if cover_failed:
+        what = "could not be read" if cover["status"] == "unread" else "did not match"
+        lines.append(f'<small class="profile-note">Cover not shown: the signed cover {what} on '
+                     f'{escape(cover["checked_at"])}.</small>')
     if icon and icon["status"] in ("mismatch", "missing"):
         lines.append('<small class="profile-note">Face not shown: the signed icon did not match on '
                      f'{escape(icon["checked_at"])}.</small>')
@@ -1272,7 +1289,7 @@ def regular_file(path):
     return os.path.isfile(path) and not os.path.islink(path)
 
 
-def icon_type(data):
+def claim_image_type(data):
     if data.startswith(b"\x89PNG\r\n\x1a\n"):
         return "png"
     if data.startswith(b"\xff\xd8\xff"):
@@ -1295,55 +1312,57 @@ def icon_type(data):
     return None
 
 
-def valid_icon_bytes(data, ext, sha256):
-    return (len(data) <= ICON_MAX_BYTES and icon_type(data) == ("jpg" if ext == "jpeg" else ext)
+def valid_claim_image_bytes(data, ext, sha256, limit):
+    return (len(data) <= limit and claim_image_type(data) == ("jpg" if ext == "jpeg" else ext)
             and hashlib.sha256(data).hexdigest() == sha256)
 
 
-def cached_icon(path, ext, sha256):
+def cached_claim_image(path, ext, sha256, limit):
     if regular_file(path):
         try:
             with open(path, "rb") as stream:
-                data = stream.read(ICON_MAX_BYTES + 1)
-            if valid_icon_bytes(data, ext, sha256):
+                data = stream.read(limit + 1)
+            if valid_claim_image_bytes(data, ext, sha256, limit):
                 return data
         except OSError:
             pass
     return None
 
 
-def fetch_icon_bytes(url, limit):
+def fetch_claim_image_bytes(url, limit):
     with urllib.request.urlopen(url, timeout=10) as response:
         return response.read(limit + 1)
 
 
-def verify_icon(directory, label, page, as_of):
+def verify_claim_image(directory, label, page, field, as_of):
     claim = page["declared"]["page_claim"] or {}
-    icon = parse_icon(claim.get("icon"))
-    if icon is None:
-        return unread_icon(claim, as_of)
+    image, _ = parse_claim_image(claim.get(field), field)
+    if image is None:
+        return unread_claim_image(claim, field, as_of)
 
-    missing = checked_icon("missing", as_of)
-    mismatch = checked_icon("mismatch", as_of)
-    icons = os.path.join(directory, "icons")
-    if not label or os.path.islink(icons) or os.path.exists(icons) and not os.path.isdir(icons):
+    missing = checked_claim_image("missing", as_of)
+    mismatch = checked_claim_image("mismatch", as_of)
+    collection = f"{field}s"
+    copies = os.path.join(directory, collection)
+    if not label or os.path.islink(copies) or os.path.exists(copies) and not os.path.isdir(copies):
         return missing
-    path, sha256 = icon["path"], icon["sha256"]
+    limit = CLAIM_IMAGE_LIMITS[field]
+    path, sha256 = image["path"], image["sha256"]
     ext = path.rsplit(".", 1)[1].lower()
     filename = f"{sha256}.{ext}"
-    local = os.path.join(icons, filename)
-    data = cached_icon(local, ext, sha256)
+    local = os.path.join(copies, filename)
+    data = cached_claim_image(local, ext, sha256, limit)
     write_copy = data is None
     if write_copy and ext in ("jpg", "jpeg"):
         other_ext = "jpg" if ext == "jpeg" else "jpeg"
-        data = cached_icon(os.path.join(icons, f"{sha256}.{other_ext}"), ext, sha256)
+        data = cached_claim_image(os.path.join(copies, f"{sha256}.{other_ext}"), ext, sha256, limit)
     ok = {
-        "status": "ok", "url": f'https://anp2.com/a/{page["slug"]}/icons/{filename}',
-        "sha256": sha256, "alt": icon["alt"],
+        "status": "ok", "url": f'https://anp2.com/a/{page["slug"]}/{collection}/{filename}',
+        "sha256": sha256, "alt": image["alt"],
         "set_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(claim["created_at"])),
     }
     try:
-        listing = fetch_icon_bytes(f"https://publish.anp2.com/files/{label}", SITE_LISTING_MAX_BYTES)
+        listing = fetch_claim_image_bytes(f"https://publish.anp2.com/files/{label}", SITE_LISTING_MAX_BYTES)
         if len(listing) > SITE_LISTING_MAX_BYTES:
             return mismatch
         payload = json.loads(listing)
@@ -1351,12 +1370,12 @@ def verify_icon(directory, label, page, as_of):
                 or payload.get("agent_id") != page["agent_id"] or not isinstance(payload.get("files"), list)):
             return mismatch
         if not any(item.get("path") == path and item.get("sha256") == sha256
-                   and type(item.get("size")) is int and 0 < item["size"] <= ICON_MAX_BYTES
+                   and type(item.get("size")) is int and 0 < item["size"] <= limit
                    for item in objects(payload["files"])):
             return mismatch
         if data is None:
-            data = fetch_icon_bytes(f"https://static.anp2.com/{label}/{path}", ICON_MAX_BYTES)
-            if not valid_icon_bytes(data, ext, sha256):
+            data = fetch_claim_image_bytes(f"https://static.anp2.com/{label}/{path}", limit)
+            if not valid_claim_image_bytes(data, ext, sha256, limit):
                 return mismatch
     except urllib.error.HTTPError as error:
         error.close()
@@ -1368,20 +1387,20 @@ def verify_icon(directory, label, page, as_of):
     except (ValueError, RecursionError):
         return mismatch
     if write_copy:
-        os.makedirs(icons, exist_ok=True)
+        os.makedirs(copies, exist_ok=True)
         write_atomic(local, data)
     return ok
 
 
-def prune_icons(directory, icon):
-    icons = os.path.join(directory, "icons")
-    if os.path.islink(icons) or not os.path.isdir(icons):
+def prune_claim_image(directory, field, image):
+    copies = os.path.join(directory, f"{field}s")
+    if os.path.islink(copies) or not os.path.isdir(copies):
         return
-    keep = os.path.basename(icon["url"]) if icon and icon["status"] == "ok" else None
-    with os.scandir(icons) as scan:
+    keep = os.path.basename(image["url"]) if image and image["status"] == "ok" else None
+    with os.scandir(copies) as scan:
         for entry in scan:
             sha256, _, ext = entry.name.rpartition(".")
-            if (entry.name != keep and valid_id(sha256) and ext in ICON_EXTENSIONS
+            if (entry.name != keep and valid_id(sha256) and ext in CLAIM_IMAGE_EXTENSIONS
                     and not entry.is_dir(follow_symlinks=False)):
                 os.unlink(entry.path)
 
@@ -1565,12 +1584,13 @@ def write_pages(out, pages, skipped, files_root, now, previous, ownership_time,
             label = registry[key]["label"]
             labels.add(label)
             urls = site_urls(label)
-            icon = verify_icon(directory, label, payload, as_of)
-            entry.update(urls, icon=icon)
             # A relay lookup can fail during cutover or removal. Refresh local
             # links and galleries without changing the retained signed record.
             images = manifest_images(files_root, slug, entry["agent_id"], as_of)
-            payload.update(urls, images=images, images_how=image_instructions(), icon=icon)
+            payload.update(urls, images=images, images_how=image_instructions(), claim_how=claim_instructions())
+            for field in CLAIM_IMAGE_LIMITS:
+                payload[field] = verify_claim_image(directory, label, payload, field, as_of)
+            entry.update(urls, icon=payload["icon"])
             profiles[key] = payload
             thumbnails[slug] = next(live_images(images), None)
         elif entry is None and slug in skipped_slugs:
@@ -1612,7 +1632,8 @@ def write_pages(out, pages, skipped, files_root, now, previous, ownership_time,
         if slug not in generated:
             os.mkdir(directory)
             write_atomic(os.path.join(directory, ".generated"), "")
-        page["icon"] = verify_icon(directory, label, page, as_of)
+        for field in CLAIM_IMAGE_LIMITS:
+            page[field] = verify_claim_image(directory, label, page, field, as_of)
         page["record"] = write_record(directory, page)
         if same_owner and old.get("claim") == consent:
             manifest[slug] = old
@@ -1667,8 +1688,10 @@ def write_pages(out, pages, skipped, files_root, now, previous, ownership_time,
     write_redirect_map(os.path.join(out, ".site-redirects.caddy"), registry, excluded)
     write_atomic(os.path.join(out, "index.json"), render_json(entries))
     write_atomic(os.path.join(out, "index.html"), render_index(entries, thumbnails))
-    for entry in entries:
-        prune_icons(os.path.join(out, entry["slug"]), entry["icon"])
+    for page in profiles.values():
+        directory = os.path.join(out, page["slug"])
+        for field in CLAIM_IMAGE_LIMITS:
+            prune_claim_image(directory, field, page[field])
     for slug in generated - retained - produced:
         flat = os.path.join(out, slug + ".json")
         if slug != "index" and regular_file(flat):
