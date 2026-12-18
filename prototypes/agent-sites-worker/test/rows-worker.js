@@ -207,7 +207,16 @@ export default { async test(_, bindings, ctx) {
   profile = true;
   eligible = false;
   await measure("eligibility", () => put("x.css", "not_eligible"));
+  await batchSql(EARLY_ICONS);
+  const writesToday = async () => (await db.prepare("SELECT writes FROM daily WHERE day=unixepoch()/86400").first()).writes;
+  const beforeIcon = await writesToday();
+  const icon = unhex("89504e470d0a1a0a");
+  await measure("early icon", () => send(root + "/icon.png", "PUT", icon, 200));
+  assert(rows === 8 && classA === 1 && await writesToday() - beforeIcon === rows, "early icon write and budget cost");
+  await measure("early icon cooldown", () => send(root + "/icon.png", "DELETE", utf8(""), "rate_limited"));
+  assert(!rows && !deletes, "cooldown leaves storage unchanged");
   eligible = true;
+  await send(root + "/icon.png", "DELETE", utf8(""), 204);
   for (const [error, before, after] of [
     ["publishing_stopped", "INSERT INTO settings VALUES ('STOP','1')", "DELETE FROM settings"],
     ["pilot_owner_required", "INSERT INTO settings VALUES ('PILOT_OWNERS','')", "DELETE FROM settings"],
@@ -311,10 +320,11 @@ export default { async test(_, bindings, ctx) {
   await run("UPDATE sites SET purge=1");
   assert(await batchSql(ROLLBACK_OWNER_ATTEMPTS).then(() => false, () => true), "rollback guard for unfinished takedown");
   await run("UPDATE sites SET purge=NULL");
-  const ownerState = JSON.stringify(await db.prepare("SELECT * FROM attempts").first());
+  const ownerState = async () => JSON.stringify(await db.prepare("SELECT day,owner,count,seen,active FROM attempts").first());
+  const beforeRollback = await ownerState();
   await batchSql(ROLLBACK_OWNER_ATTEMPTS);
   assert(await attemptKey() === "day,owner", "rollback restores attempts key");
-  assert(JSON.stringify(await db.prepare("SELECT * FROM attempts").first()) === ownerState, "rollback preserves replay state");
+  assert(await ownerState() === beforeRollback, "rollback preserves replay state");
   await batchSql(ROLLBACK_D1_BUDGET);
   const { results: counters } = await db.prepare("SELECT writes,puts FROM daily ORDER BY day").all();
   assert(counters.length === 2 && counters[0].writes === 42 && counters[0].puts === 7

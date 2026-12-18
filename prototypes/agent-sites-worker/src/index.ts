@@ -1,8 +1,9 @@
-import { HOUR, limits } from "../../tray-worker/src/config.js";
+import { sha256 } from "../../tray-worker/src/crypto.js";
 import { clock, fail, HttpError, json, metadataDeadline, problem, retryHeaders, smallText } from "../../tray-worker/src/http.js";
 import type { Context } from "../../tray-worker/src/platform.js";
 import { bucketFor } from "./objects.js";
 import { collect, cleanup, purge } from "./gc.js";
+import { eligibilityDetail, iconSlot, readIcon } from "./icons.js";
 import type { Env, SiteBucket, Sources } from "./platform.js";
 import { production } from "./platform.js";
 import { dnsLabel } from "./labels.js";
@@ -12,7 +13,7 @@ import { report, serve } from "./serve.js";
 import { confirmsOwner, eligibility, profile, siteProfile } from "./sources.js";
 import { manifest, splitBody } from "./batch.js";
 import type { Change } from "./store.js";
-import { admit, budget, filesFor, finish, moderate, needsPurge, site, write } from "./store.js";
+import { admit, budget, earlyIconsEnabled, filesFor, finish, moderate, needsPurge, site, write } from "./store.js";
 
 async function limited(limiter: Env["ACCOUNTS"], key: string, scope: "IP" | "key") {
   if (limiter && !(await limiter.limit({ key })).success)
@@ -23,6 +24,7 @@ async function limited(limiter: Env["ACCOUNTS"], key: string, scope: "IP" | "key
 
 const writeTimeoutMs = 8 * 60_000;
 const endpointMissing = "The publishing route was not found. Check the label and use /files/<label>/<path> for writes.";
+const hashMismatch = "The raw bytes do not match the signed SHA-256 digest. Check the listing and sign a fresh request.";
 
 async function checkBody(request: Request, size: number) {
   if (size > maxFile) fail(413, "file_too_large", fileTooLarge);
@@ -61,6 +63,8 @@ async function upload(body: ReadableStream<Uint8Array> | null, size: number, buc
 
 async function api(request: Request, env: Env, sources: Sources, url: URL) {
   if (request.url.includes("?")) fail(400, "invalid_query", "The publishing URL contains a query string. Remove it and resend the request.");
+  if (request.method === "GET" && url.pathname === "/api/limits")
+    return json({ icon_slot: { ...iconSlot, enabled: await earlyIconsEnabled(env.DB) } });
   const match = /^\/(files|batch|report|moderate)\/([^/]+)(?:\/(.*))?$/.exec(url.pathname);
   if (!match || !dnsLabel(match[2])) fail(404, "not_found", endpointMissing);
   const [, action, label, path] = match;
@@ -124,18 +128,27 @@ async function api(request: Request, env: Env, sources: Sources, url: URL) {
   const page = await profile(sources, env.DB, label, current, true);
   if (page?.agent_id !== owner || !current && !await confirmsOwner(sources, page))
     fail(403, "profile_required", "No matching published profile authorizes this write. Check the label and sign with the key for that profile.");
-  if (!await eligibility(sources, owner)) fail(403, "not_eligible", `The key must have a relay event received at least ${limits.eligibility_min_age_seconds / HOUR} hours ago and ${limits.eligibility_min_posts} public kind-1 or kind-2 posts. Wait or publish qualifying posts before retrying.`);
+  const earlyIcon = !await eligibility(sources, owner);
+  if (earlyIcon && (batch || !iconSlot.paths.includes(path) || proof.size > iconSlot.max_bytes || !await earlyIconsEnabled(env.DB)))
+    fail(403, "not_eligible", eligibilityDetail);
 
   const put = method === "PUT";
   if (batch && proof.size > maxFile)
     fail(413, "file_too_large", "A batch can carry at most 95 MiB. Split the changes across requests.");
   await checkBody(request, proof.size);
   const signal = AbortSignal.any([request.signal, AbortSignal.timeout(writeTimeoutMs)]);
+  let body = request.body;
+  // Validate the bounded early upload before reserving its cooldown and storage.
+  if (earlyIcon && put) {
+    const bytes = await readIcon(path, body, proof.size, signal);
+    if (await sha256(bytes) !== proof.sha256) fail(422, "hash_mismatch", hashMismatch);
+    body = new Response(bytes).body;
+  }
 
   const items = batch ? await manifest(request, proof) :
     [{ path, sha256: put ? proof.sha256 : null, size: proof.size, expect: proof.expect }];
-  const job = await admit(env.DB, label, page.slug, items, proof);
-  const stream = batch ? splitBody(request.body, signal) : null;
+  const job = await admit(env.DB, label, page.slug, items, proof, earlyIcon);
+  const stream = batch ? splitBody(body, signal) : null;
   const applied: typeof job.items = [];
   let chargedDay = job.day;
   async function commit() {
@@ -167,7 +180,7 @@ async function api(request: Request, env: Env, sources: Sources, url: URL) {
           if (chargedDay !== Math.floor(clock() / day))
             fail(503, "unavailable", "The daily upload counter is changing. Check the listing before retrying.");
         }
-        await upload(stream ? stream.part(item.size) : request.body, item.size, bucket, key, {
+        await upload(stream ? stream.part(item.size) : body, item.size, bucket, key, {
           sha256: item.sha256,
           customMetadata: { token: item.token },
           httpMetadata: { contentType: mime(item.path)!, cacheControl: isHtml(item.path) ? "no-store" : "public, max-age=60" },
@@ -179,7 +192,7 @@ async function api(request: Request, env: Env, sources: Sources, url: URL) {
     if (error instanceof HttpError) throw error;
     if (error instanceof Error && /\b(?:10037|BadDigest)\b|checksum.*(?:mismatch|did not match)/i.test(error.message)) {
       await commit();
-      fail(422, "hash_mismatch", "The raw bytes do not match the signed SHA-256 digest. Check the listing and sign a fresh request.");
+      fail(422, "hash_mismatch", hashMismatch);
     }
     // Unknown outcome: keep the whole journal for per-object reconciliation.
     if (signal.aborted) fail(408, "upload_interrupted", `The upload was interrupted or exceeded ${writeTimeoutMs / 1000} seconds. Check the file listing and sign a fresh request if you need to send it again.`);

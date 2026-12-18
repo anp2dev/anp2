@@ -40,7 +40,8 @@ function database(t, seed = []) {
     local("../migrations/0001_sites.sql"), local("../migrations/0002_site_name_indexes.sql"),
     local("../migrations/0003_pilot_owners.sql"), local("../migrations/0004_capacity.sql"), ...seed,
     local("../migrations/0005_change_sets.sql"), local("../migrations/0006_d1_budget.sql"),
-    local("../migrations/0007_owner_attempts.sql"), local("../migrations/0008_site_moves.sql")],
+    local("../migrations/0007_owner_attempts.sql"), local("../migrations/0008_site_moves.sql"),
+    local("../migrations/0009_early_icons.sql")],
     { stdio: ["pipe", "pipe", "inherit"] });
   const queue = [];
   const lines = createInterface({ input: child.stdout });
@@ -856,6 +857,131 @@ async function refusal(response, status, code) {
   if (status === 429) assert.ok(+response.headers.get("Retry-After") > 0);
 }
 
+const iconPng = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aeg0AAAAASUVORK5CYII=", "base64");
+const iconWrite = (f, name, bytes, fields) => {
+  const path = `/files/sample-orbit/${name}`;
+  const method = bytes === undefined ? "DELETE" : "PUT";
+  return f.mutate(path, method, bytes, proof(f.owner, path, method, bytes, fields));
+};
+
+test("a named key can PUT an icon early and PUT and DELETE share a rolling hour", async t => {
+  const f = fixture(t);
+  f.unqualify();
+  const db = f.env.DB;
+  const response = await iconWrite(f, "icon.png", iconPng);
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { path: "icon.png", sha256: hash(iconPng), size: iconPng.length });
+  const listing = await f.call(`${url}/files/sample-orbit`);
+  assert.deepEqual((await listing.json()).files, [
+    { path: "icon.png", sha256: hash(iconPng), size: iconPng.length, type: "image/png" },
+  ]);
+  assert.equal((await db.prepare("SELECT bytes FROM inventory").first()).bytes, iconPng.length);
+  assert.equal((await db.prepare("SELECT count FROM attempts").first()).count, 1);
+  assert.deepEqual([...f.env.STATIC.values()][0].bytes, new Uint8Array(iconPng));
+  assert.equal((await f.call("https://sample-orbit.anp2.com/icon.png")).status, 302);
+
+  await db.prepare("UPDATE attempts SET day=day-1").run();
+  const tooSoon = await iconWrite(f, "icon.png");
+  await refusal(tooSoon, 429, "rate_limited");
+  assert.ok(+tooSoon.headers.get("Retry-After") <= 3600);
+  await db.prepare("UPDATE attempts SET early_icon_until=unixepoch()").run();
+  assert.equal((await iconWrite(f, "icon.png")).status, 204);
+  await refusal(await iconWrite(f, "icon.png", iconPng), 429, "rate_limited");
+  assert.equal((await db.prepare("SELECT bytes FROM inventory").first()).bytes, 0);
+});
+
+test("only a lowercase root icon within 256 KiB can use the early slot", async t => {
+  const f = fixture(t);
+  f.unqualify();
+  for (const name of ["avatar.png", "images/icon.png", "Icon.png", "icon.PNG", "icon.ico"])
+    await refusal(await iconWrite(f, name, iconPng), 403, "not_eligible");
+  await refusal(await iconWrite(f, "icon.svg", "<svg/>"), 422, "invalid_path");
+  await refusal(await iconWrite(f, "icon.png", Buffer.alloc(256 * 1024 + 1)), 403, "not_eligible");
+  await refusal(await batchRequest(f, [change("icon.png", iconPng)], iconPng)(), 403, "not_eligible");
+  for (const [name, bytes] of [["icon.png", "<svg/>"], ["icon.png", ""], ["icon.jpg", iconPng],
+    ["icon.avif", Buffer.from("00000010667479706d69663161766966", "hex")],
+    ["icon.avif", Buffer.from("00000014667479706d69663100000000617669", "hex")]])
+    await refusal(await iconWrite(f, name, bytes), 422, "icon_not_image");
+  await refusal(await iconWrite(f, "icon.png", iconPng, { sha256: hash("other image") }), 422, "hash_mismatch");
+  const response = await f.put("content");
+  assert.equal(response.status, 403);
+  const { error, detail, message } = await response.json();
+  assert.equal(error, "not_eligible");
+  assert.equal(detail, message);
+  assert.match(message, /24 hours ago and 3 public kind-1 or kind-2 posts/);
+  assert.ok(message.endsWith("A named key can place one icon file (icon.png/.jpg/.webp/.avif/.gif, up to 256 KiB) before then."));
+  assert.equal(await f.env.DB.prepare("SELECT 1 FROM attempts").first(), null);
+});
+
+test("early image signatures match each supported extension", async t => {
+  const f = fixture(t);
+  f.unqualify();
+  const maxPng = Buffer.alloc(256 * 1024);
+  iconPng.copy(maxPng);
+  for (const [name, bytes] of [["icon.png", maxPng], ["icon.jpg", Buffer.from("ffd8ff", "hex")],
+    ["icon.jpeg", Buffer.from("ffd8ff", "hex")], ["icon.webp", "RIFF\x04\0\0\0WEBP"],
+    ["icon.gif", "GIF87a"], ["icon.gif", "GIF89a"],
+    ["icon.avif", Buffer.from("00000010667479706176697300000000", "hex")],
+    ["icon.avif", Buffer.from("00000014667479706d6966310000000061766966", "hex")]]) {
+    assert.equal((await iconWrite(f, name, bytes)).status, 200, name);
+    await f.env.DB.prepare("UPDATE attempts SET early_icon_until=unixepoch()").run();
+  }
+});
+
+test("public limits reflect the icon switch and eligible writes keep their normal checks", async t => {
+  const f = fixture(t);
+  const limits = async () => {
+    const response = await f.call(`${url}/api/limits`);
+    assert.equal(response.status, 200);
+    return (await response.json()).icon_slot;
+  };
+  assert.deepEqual(await limits(), { paths: ["icon.png", "icon.jpg", "icon.jpeg", "icon.webp", "icon.avif", "icon.gif"],
+    max_bytes: 256 * 1024, per_hour: 1, enabled: true });
+  assert.equal((await f.put("ordinary file")).status, 200);
+  assert.equal((await iconWrite(f, "icon.png", "existing eligible behavior")).status, 200);
+  assert.equal((await iconWrite(f, "icon.png", Buffer.alloc(256 * 1024 + 1))).status, 200);
+  assert.equal((await f.env.DB.prepare("SELECT early_icon_until FROM attempts").first()).early_icon_until, 0);
+  const set = f.env.DB.prepare("INSERT OR REPLACE INTO settings VALUES ('ICON_EARLY',?)");
+  await set.bind("0").run();
+  assert.equal((await limits()).enabled, false);
+  assert.equal((await iconWrite(f, "icon.png")).status, 204);
+  f.unqualify();
+  await refusal(await iconWrite(f, "icon.png", iconPng), 403, "not_eligible");
+  await set.bind("1").run();
+  assert.equal((await limits()).enabled, true);
+  assert.equal((await iconWrite(f, "icon.png", iconPng)).status, 200);
+});
+
+test("early icon admission keeps normal checks and reserves one write across concurrent requests", async t => {
+  const f = fixture(t);
+  f.unqualify();
+  const db = f.env.DB;
+  const put = () => iconWrite(f, "icon.png", iconPng);
+  const path = "/files/sample-orbit/icon.png";
+  f.env.STOP = "1";
+  await refusal(await put(), 503, "publishing_stopped");
+  delete f.env.STOP;
+  await refusal(await f.mutate(path, "PUT", iconPng), 401, "authorization_required");
+  f.exclude();
+  await refusal(await put(), 403, "profile_required");
+  f.publishProfile();
+  await db.prepare("INSERT INTO settings VALUES ('STOP','1')").run();
+  await refusal(await put(), 503, "publishing_stopped");
+  await db.prepare("UPDATE settings SET name='PILOT_OWNERS',value='other'").run();
+  await refusal(await put(), 403, "pilot_owner_required");
+  await db.prepare("DELETE FROM settings").run();
+  await db.prepare("UPDATE inventory SET bytes=5000000000").run();
+  await refusal(await put(), 507, "storage_full");
+  assert.equal(await db.prepare("SELECT 1 FROM attempts").first(), null);
+  await db.prepare("UPDATE inventory SET bytes=0").run();
+
+  const responses = await Promise.all([put(), put()]);
+  assert.deepEqual(responses.map(response => response.status).sort(), [200, 429]);
+  await refusal(responses.find(response => response.status === 429), 429, "rate_limited");
+  await refusal(await f.mutate(path, "PUT", iconPng, proof(identity(), path, "PUT", iconPng)), 403, "owner_mismatch");
+  assert.equal((await db.prepare("SELECT count FROM attempts").first()).count, 1);
+});
+
 test("batch signs the exact manifest and envelope, and shares nonce scope with single writes", async t => {
   const f = fixture(t);
   const entries = [change("x.js", "x", null), change("x.html", "y", null)];
@@ -1345,7 +1471,8 @@ test("hourly collection fits within 50 statements with every queue full, countin
     const items = [{ path: "x.css", sha256: hash(""), size: 0, bytes: 0, slot: 1, token: randomBytes(16).toString("hex") }];
     const active = { upload: { label, expires: 0, cache: 0, items },
       purge: { label, expires: 0, cache: 1, items: [{ ...items[0], path: "y.css" }] } };
-    await db.prepare("INSERT INTO attempts VALUES (unixepoch()/86400,?,2,'{}',?)").bind(owner, JSON.stringify(active)).run();
+    await db.prepare("INSERT INTO attempts(day,owner,count,seen,active) VALUES (unixepoch()/86400,?,2,'{}',?)")
+      .bind(owner, JSON.stringify(active)).run();
   }
   for (let i = 0; i < 6; i++) await db.prepare("INSERT INTO sites(label,owner,slug,disabled_at,purge) VALUES (?1,?1,?1,1,?2)")
     .bind("disabled" + i, 10 - i).run();

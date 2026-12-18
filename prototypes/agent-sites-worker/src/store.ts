@@ -1,6 +1,8 @@
 import { randomHex } from "../../tray-worker/src/crypto.js";
+import { HOUR } from "../../tray-worker/src/config.js";
 import { clock, fail, HttpError, retryHeaders, utcResetIn } from "../../tray-worker/src/http.js";
 import type { Database, Statement } from "../../tray-worker/src/platform.js";
+import { eligibilityDetail } from "./icons.js";
 import { collisionKey, matchesLabel, validSlug } from "./labels.js";
 import { authAge, isHtml, fileTooLarge, fresh, publishingPaused, staleProof } from "./protocol.js";
 import type { Proof } from "./protocol.js";
@@ -76,6 +78,11 @@ export function site(db: Database, label: string) {
     .bind(label).first<Site>();
 }
 
+export async function earlyIconsEnabled(db: Database) {
+  const setting = await db.prepare("SELECT value FROM settings WHERE name='ICON_EARLY'").first<{ value: string }>();
+  return setting?.value !== "0";
+}
+
 const conflictingSite = `SELECT 1 FROM sites WHERE (label=?1 OR owner=?2 OR slug=?3 OR
   rtrim(replace(label,'-',''),'0123456789')=?4 OR rtrim(replace(slug,'-',''),'0123456789')=?4)
   AND NOT (label=?1 AND owner=?2 AND slug=?3)`;
@@ -113,13 +120,12 @@ export function pageState(db: Database, label: string, path: string, notFound: s
     }>();
 }
 
-export async function admit(db: Database, label: string, slug: string, changes: Change[], proof: Proof): Promise<Job> {
+export async function admit(db: Database, label: string, slug: string, changes: Change[], proof: Proof, earlyIcon = false): Promise<Job> {
   // Internal metadata identifies a lost reply and keys the private document cache.
   const items = changes.map(item => ({ ...item, token: randomHex(16), asset: !isHtml(item.path) }));
   const owner = proof.event.agent_id;
   const token = randomHex(16);
-  const result = await write(db, [
-    db.prepare(`INSERT INTO admission
+  const admission = db.prepare(`INSERT INTO admission
       SELECT ?1,?2,?3,EXISTS(SELECT 1 FROM sites WHERE label=?1 AND owner=?2 AND slug=?3)
         OR (?5 AND NOT EXISTS (${conflictingSite})),?6,?7,?8,
         json_group_array(json_object('token',i.value->>'token','previous',f.token,'path',i.value->>'path','sha256',i.value->>'sha256',
@@ -131,10 +137,29 @@ export async function admit(db: Database, label: string, slug: string, changes: 
           max(f.path IS NOT NULL AND i.value->>'asset')
       FROM json_each(?9) i LEFT JOIN files f ON f.label=?1 AND f.path=i.value->>'path'`)
       .bind(label, owner, slug, nameForLookup(label, slug), Number(validSlug(slug) && matchesLabel(label, slug, owner)),
-        proof.nonce, proof.event.created_at, token, JSON.stringify(items)),
-    db.prepare("SELECT day,expires,items FROM jobs WHERE owner=? AND token=?").bind(owner, token),
-  ]);
-  const saved = result[1].results[0] as { day: number; expires: number; items: string };
+        proof.nonce, proof.event.created_at, token, JSON.stringify(items));
+  const job = db.prepare("SELECT day,expires,items FROM jobs WHERE owner=? AND token=?").bind(owner, token);
+  const statements = earlyIcon ? [
+    db.prepare(`INSERT INTO attempts(day,owner,count,early_icon_until) VALUES (unixepoch()/86400,?,0,unixepoch()+?)
+      ON CONFLICT(day,owner) DO UPDATE SET early_icon_until=excluded.early_icon_until`).bind(owner, HOUR),
+    admission,
+    // Charge the cooldown row and this budget update against the publishing cap.
+    db.prepare(`UPDATE daily SET writes=CASE WHEN writes+2>? THEN ? ELSE writes+2 END WHERE day=unixepoch()/86400`)
+      .bind(publishingWrites, dailyWrites + 1),
+    job,
+  ] : [admission, job];
+  const result = await write(db, statements).catch(async error => {
+    const message = String(error);
+    if (message.includes("early_icon_disabled")) fail(403, "not_eligible", eligibilityDetail);
+    if (message.includes("early_icon_rate_limited")) {
+      const row = await db.prepare(`SELECT max(early_icon_until)-unixepoch() AS wait FROM attempts
+        WHERE owner=? AND day BETWEEN unixepoch()/86400-1 AND unixepoch()/86400`).bind(owner).first<{ wait: number | null }>();
+      const wait = Math.max(1, row?.wait ?? HOUR);
+      fail(429, "rate_limited", `A named key can make 1 early icon write per hour. Retry in ${wait} seconds.`, retryHeaders(wait));
+    }
+    throw error;
+  });
+  const saved = result.at(-1)!.results[0] as { day: number; expires: number; items: string };
   return { label, owner, token, items: JSON.parse(saved.items), day: saved.day, expires: saved.expires };
 }
 
