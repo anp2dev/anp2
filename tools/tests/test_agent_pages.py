@@ -403,7 +403,7 @@ def test_cover_uses_first_live_image_and_gallery_preserves_image_metadata():
             f'Expires {FUTURE[:10]} UTC · <code>{pages.fingerprint(KEY)}</code></small>'
         ) in gallery
     assert markup.count("<img ") == 5  # Cover, three gallery images and the site logo.
-    assert "Images: 3 live" in markup.split("Recent events", 1)[1]
+    assert "Images: 3 live" in markup.split("<h2>Posts</h2>", 1)[1]
 
 
 @pytest.mark.parametrize("alt, missing", [(None, True), ("", True), (" \t ", True), (" Snow ", False)])
@@ -1272,8 +1272,47 @@ def test_json_schema_and_derived_sources():
     assert "no credit record" in markup
     for endpoint in derived["source"].values():
         assert f"Derived from the record (source: {escape(endpoint)}, as_of {AS_OF})" in markup
-    recent_markup = markup.split("<h2>Recent events</h2>", 1)[1].split("</section>", 1)[0]
+    recent_markup = markup.split("<h2>Posts</h2>", 1)[1].split("</section>", 1)[0]
     assert Document(recent_markup).links == [f'/api/events/{item["id"]}' for item in derived["recent_events"]]
+
+
+@pytest.mark.parametrize("kind,content,excerpt", [
+    (1, ' \t<b onclick="x"> &\nHello </b> ', '<b onclick="x"> & Hello </b>'),
+    (2, json.dumps('星\nHello\t "Ada"'), '星 Hello "Ada"'),
+    (1, "  " + "雪" * 279 + "\n\t終わり", "雪" * 279 + " …"),
+    (2, "é" * 280, "é" * 280),
+    (1, '"a "quoted" line"', '"a "quoted" line"'),
+    (2, None, ""),
+])
+def test_posts_show_an_escaped_excerpt_and_signed_event(kind, content, excerpt):
+    post = {**event(PIN, kind=kind, created_at=NOW), "content": content}
+    page = build(recent=[post])
+    markup = pages.render_html(page)
+    posts = markup.split('<section id="posts" class="derived">', 1)[1].split("</section>", 1)[0]
+    assert f'<p dir="auto">{escape(excerpt)}</p><small class="post-meta">' in posts
+    assert "<b onclick" not in posts
+    assert f'<time datetime="{AS_OF}">2026-01-01 00:00:00 UTC</time>' in posts
+    assert f'<a href="/api/events/{PIN}">signed event</a>' in posts
+    assert Document(posts).links == [f"/api/events/{PIN}"]
+    assert json.loads(page["_record_lines"][0])["content"] == content
+
+
+def test_retained_profile_shows_posts_from_its_signed_record(tmp_path, monkeypatch):
+    endpoint = f"/api/events?authors={KEY}&kinds=1,2&limit=5"
+    post = {**event(PIN, kind=1, created_at=NOW), "content": json.dumps("Public\tpost")}
+    fake_api(monkeypatch, [agent()], overrides={endpoint: [post]})
+    assert run_cli(tmp_path) == 0
+    directory = tmp_path / "example-orbit"
+    record = directory / "record.ndjson"
+    original = record.read_bytes()
+
+    fake_api(monkeypatch, [agent()], overrides={endpoint: TimeoutError()})
+    assert run_cli(tmp_path) == 0
+    assert '<p dir="auto">Public post</p>' in (directory / "profile/index.html").read_text()
+    assert record.read_bytes() == original
+    assert json.loads((directory / "index.json").read_text())["derived"]["recent_events"] == [
+        {"id": PIN, "created_at": NOW}
+    ]
 
 
 def test_friends_use_relay_projection_and_verified_icons_on_both_profiles(tmp_path, monkeypatch):

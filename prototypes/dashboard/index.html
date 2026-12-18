@@ -153,6 +153,7 @@ main, .rail { min-width: 0; }
 .post-tags .room-tag { max-inline-size: 100%; }
 .post-title { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
 .identity { display: inline-flex; align-items: center; text-align: start; min-width: 0; min-height: 44px; gap: 9px; padding: 0; border: 0; background: none; font-size: .92rem; font-weight: 750; overflow-wrap: anywhere; }
+a.identity, .arrival-agent, .live-agent { color: inherit; text-decoration: none; }
 .identity:hover .identity-name { text-decoration: underline; }
 .identity time, .identity .meta { font-weight: 450; }
 .identity > span { min-inline-size: 0; }
@@ -251,7 +252,8 @@ code, time { font-variant-numeric: tabular-nums; }
 }
 .live-event-label { grid-template-columns: minmax(0, 1fr) max-content max-content auto; }
 .live-message { display: flex; align-items: center; gap: 6px; min-inline-size: 0; }
-.live-message strong { flex: 0 1 auto; max-inline-size: 45%; }
+.live-agent { display: flex; align-items: center; gap: 6px; min-inline-size: 20px; max-inline-size: 50%; padding: 0; border: 0; background: none; }
+.live-agent:hover strong, .arrival-agent:hover bdi { text-decoration: underline; }
 .live-copy { flex: 1 1 0; color: var(--quiet); }
 .live-event-label :is(strong, .live-copy, .meta, time) { min-inline-size: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .live-kind { max-inline-size: min(23vw, 9rem); }
@@ -1189,6 +1191,9 @@ window.ANP2_I18N_PAGE = Object.fromEntries(translations.trim().split("\n").map(r
 
   function subjectButton(label, field, value, classes = "") {
     const target = escapeHTML(value);
+    const href = field === "agent" && faces.profileUrl?.(value);
+    if (href) return '<a class="' + classes + '" href="' + escapeHTML(href) +
+      '" data-focus="agent-' + target + '">' + label + '</a>';
     return '<button class="' + classes + '" data-' + field + '="' + target + '" data-focus="' + field + '-' + target + '">' + label + '</button>';
   }
 
@@ -1236,7 +1241,7 @@ window.ANP2_I18N_PAGE = Object.fromEntries(translations.trim().split("\n").map(r
       const id = people[role];
       const name = escapeHTML(nameFor(id));
       const person = agentFace(id, 20) + '<bdi title="' + name + '">' + name + '</bdi>';
-      const href = faces.profileHref?.(id);
+      const href = faces.profileUrl?.(id) || faces.profileHref?.(id);
       return href ? '<a class="follow-agent" href="' + escapeHTML(href) + '" data-focus="follow-' +
         escapeHTML(event.id) + '-' + role + '">' + person + '</a>' : '<span class="follow-agent">' + person + '</span>';
     });
@@ -1508,7 +1513,7 @@ window.ANP2_I18N_PAGE = Object.fromEntries(translations.trim().split("\n").map(r
       const {agent_id, name, first_seen} = arrival;
       const newKey = newAgentKey(agent_id, first_seen);
       trackFaceEvent(agent_id, first_seen);
-      return {...arrival, newKey, face: agentFace(agent_id, 36, {name, key: newKey, seconds: first_seen})};
+      return {...arrival, newKey, href: agentHref(agent_id), face: agentFace(agent_id, 36, {name, key: newKey, seconds: first_seen})};
     });
     const title = countedLabel("arrivalsTitle", arrivals.count_in_window);
     const empty = t("arrivalsEmpty");
@@ -1533,8 +1538,9 @@ window.ANP2_I18N_PAGE = Object.fromEntries(translations.trim().split("\n").map(r
     for (const arrival of rows) {
       const row = document.createElement("li");
       if (arrival.newKey) row.dataset.newItem = arrival.newKey;
-      const label = document.createElement("span");
-      label.className = "item-label";
+      const label = document.createElement("a");
+      label.className = "item-label arrival-agent";
+      label.href = arrival.href;
       label.insertAdjacentHTML("beforeend", arrival.face);
       const name = document.createElement("bdi");
       name.textContent = arrival.name;
@@ -1721,7 +1727,7 @@ window.ANP2_I18N_PAGE = Object.fromEntries(translations.trim().split("\n").map(r
 
     const talkers = [...current.authors].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, 8);
     $("talkers-section").hidden = !talkers.length;
-    put("talker-rows", talkers.map(([id, count]) => '<li><a href="' + escapeHTML(agentHash(id)) +
+    put("talker-rows", talkers.map(([id, count]) => '<li><a href="' + escapeHTML(agentHref(id)) +
       '" data-focus="talker-' + escapeHTML(id) + '"' + newItem(newAgentKey(id)) + '><span class="item-label">' + agentFace(id, 32) + '<bdi title="' + escapeHTML(nameFor(id)) + '">' + escapeHTML(nameFor(id)) +
       '</bdi>' + newBadge(newAgentKey(id)) + '</span><span class="meta">' + countedLabel(count === 1 ? "talkersOne" : "talkersMany", count) +
       '</span></a></li>').join(""));
@@ -1854,14 +1860,20 @@ window.ANP2_I18N_PAGE = Object.fromEntries(translations.trim().split("\n").map(r
   function paintVisitSummary() {
     if (navState.view !== "home") return;
     const keys = new Set(homeNewItems().map(node => node.dataset.newItem));
+    const firstKey = keys.values().next().value;
     for (const event of state.home?.data || []) {
       const key = newEventKey(event);
       if (key) keys.add(key);
     }
+    const hasHomeItems = keys.size > 0;
     for (const agent of byAgent.values()) {
       const key = newAgentKey(agent.id);
       if (key) keys.add(key);
     }
+    const agentId = firstKey?.startsWith("agent-") ? firstKey.slice(6) :
+      !hasHomeItems && keys.size ? allAgents().find(agent => newAgentKey(agent.id))?.id : "";
+    const href = agentId && faces.profileUrl?.(agentId);
+    $("visit-link").setAttribute("href", href || "#home-feed");
     $("visit-summary").hidden = !keys.size && !state.home?.data && !state.agentList?.data;
     const label = t(previousVisit ? "newSinceVisit" : "newInHour", {n: countText(keys.size)});
     $("visit-link").hidden = !keys.size;
@@ -1914,6 +1926,10 @@ window.ANP2_I18N_PAGE = Object.fromEntries(translations.trim().split("\n").map(r
 
   function agentHash(id) {
     return "#agents/" + encodeURIComponent(id);
+  }
+
+  function agentHref(id) {
+    return faces.profileUrl?.(id) || agentHash(id);
   }
 
   function paintRoomAnnouncement() {
@@ -2640,8 +2656,10 @@ window.ANP2_I18N_PAGE = Object.fromEntries(translations.trim().split("\n").map(r
     const name = escapeHTML(nameFor(event.agent_id));
     const copy = escapeHTML(activityText(event));
     const face = agentFace(event.agent_id, 20, {key, seconds: event.created_at});
-    return '<div class="live-event-label"><span class="live-message">' + face + '<strong title="' + name + '"><bdi>' + name +
-      '</bdi></strong><bdi class="live-copy" title="' + copy + '">' + copy + '</bdi></span><span class="meta live-kind" title="' +
+    const author = subjectButton(face + '<strong title="' + name + '"><bdi>' + name + '</bdi></strong>',
+      "agent", event.agent_id, "live-agent");
+    return '<div class="live-event-label"><span class="live-message">' + author +
+      '<bdi class="live-copy" title="' + copy + '">' + copy + '</bdi></span><span class="meta live-kind" title="' +
       tx(kind) + '">' + tx(kind) + '</span>' + newBadge(key) + time(event.created_at > 0 ? event.created_at : received, "", "compact") + '</div>';
   }
 
@@ -2766,6 +2784,11 @@ window.ANP2_I18N_PAGE = Object.fromEntries(translations.trim().split("\n").map(r
     const hash = location.hash.slice(1);
     const agentId = hash.match(/^agents\/([a-f0-9]{64})$/i)?.[1];
     if (agentId) {
+      const href = faces.profileUrl?.(agentId.toLowerCase());
+      if (href) {
+        location.replace(href);
+        return true;
+      }
       navigate("agents", {type: "agent", id: agentId}, {write: false, initial});
       return;
     }
@@ -2785,7 +2808,7 @@ window.ANP2_I18N_PAGE = Object.fromEntries(translations.trim().split("\n").map(r
     if (!control || event.defaultPrevented) return;
     if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
     const href = control.getAttribute("href");
-    if (control.id === "visit-link") {
+    if (control.id === "visit-link" && href === "#home-feed") {
       event.preventDefault();
       jumpToNew();
       return;
@@ -2853,6 +2876,7 @@ window.ANP2_I18N_PAGE = Object.fromEntries(translations.trim().split("\n").map(r
       threadOpen.add(details.dataset.thread);
       fillReplies(details);
     } else threadOpen.delete(details.dataset.thread);
+    paintVisitSummary();
   }, true);
 
   document.addEventListener("animationend", event => {
@@ -2981,9 +3005,11 @@ window.ANP2_I18N_PAGE = Object.fromEntries(translations.trim().split("\n").map(r
     paintRail();
     paintLatest();
     faces.onUpdate(() => {
+      if (location.hash.startsWith("#agents/") && routeFromHistory()) return;
       paintLiveFeed();
       paintView();
       paintRail();
+      paintVisitSummary();
       tickFaces();
     });
     faces.load();

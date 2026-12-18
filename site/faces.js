@@ -18,6 +18,17 @@
     return url.pathname.startsWith("/a/") ? url.href : "";
   }
 
+  function validatedProfileURL(value) {
+    if (typeof value !== "string") return "";
+    try {
+      const url = new URL(value);
+      if (url.protocol === "https:" && (url.hostname === "anp2.com" || url.hostname.endsWith(".anp2.com"))) {
+        return url.href;
+      }
+    } catch {}
+    return "";
+  }
+
   async function refresh() {
     let entries;
     try {
@@ -29,9 +40,10 @@
     }
     if (!Array.isArray(entries)) return;
     directory = new Map(entries.filter(entry => typeof entry?.agent_id === "string" && entry.agent_id)
-      .map(({agent_id, icon, slug}) => [agent_id, {
+      .map(({agent_id, icon, slug, profile_url}) => [agent_id, {
         url: iconURL(icon),
-        slug: typeof slug === "string" && /^[a-z0-9-]+$/i.test(slug) ? slug : ""
+        slug: typeof slug === "string" && /^[a-z0-9-]+$/i.test(slug) ? slug : "",
+        profileUrl: validatedProfileURL(profile_url)
       }]));
     for (const cb of updates) {
       try { cb(); } catch {}
@@ -52,6 +64,10 @@
   function profileHref(id) {
     const slug = directory.get(id)?.slug;
     return slug ? "/a/" + slug + "/" : "";
+  }
+
+  function profileUrl(id) {
+    return directory.get(id)?.profileUrl || "";
   }
 
   function html(id, name, size, {active, fresh, link, title} = {}) {
@@ -129,5 +145,5 @@
     if (event.animationName === "anp2-face-pop") event.target.classList.remove("is-fresh");
   });
 
-  window.ANP2Faces = {load, html, stack, profileHref, onUpdate: cb => updates.add(cb)};
+  window.ANP2Faces = {load, html, stack, profileHref, profileUrl, onUpdate: cb => updates.add(cb)};
 })();

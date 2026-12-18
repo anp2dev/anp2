@@ -106,6 +106,8 @@ header,section,footer{padding:.8rem 0;border-bottom:1px solid #aaa;overflow-wrap
 .profile-identity,.profile-meta{gap:.25rem .85rem;color:var(--muted);font-size:.875rem}
 .profile-identity{margin-top:.25rem}
 .profile-note{display:block;color:var(--muted);margin-bottom:.4rem}
+.post-meta{display:block;color:var(--muted)}.post-meta a{color:inherit}
+#posts li+li{margin-top:.65rem}#posts li p{margin:0}
 .profile-meta a,.profile-relationships a,.profile-tabs a{color:inherit}
 .profile-header .doing,.profile-meta .doing{flex-basis:100%;color:var(--muted);font-size:.875rem;margin:.6rem 0 0}
 .doing p{margin:.25rem 0}
@@ -786,10 +788,11 @@ def render_site_bar(label):
     ]
 
 
-def event_link(event_id):
+def event_link(event_id, label=None):
     if not valid_id(event_id):
         return escape(event_id)
-    return f'<a href="{EVENTS}/{event_id}"><code>{event_id}</code></a>'
+    text = f"<code>{event_id}</code>" if label is None else escape(label)
+    return f'<a href="{EVENTS}/{event_id}">{text}</a>'
 
 
 def render_expiring(label, item):
@@ -1174,6 +1177,36 @@ def render_record(page):
     return [*lines, "</section>"]
 
 
+def post_excerpt(content):
+    if not isinstance(content, str):
+        return ""
+    content = content.strip()
+    if content.startswith('"') and content.endswith('"'):
+        try:
+            content = json.loads(content)
+        except ValueError:
+            pass
+    text = " ".join(content.split())
+    return text[:280] + "…" if len(text) > 280 else text
+
+
+def render_posts(recent, record):
+    content = {}
+    for line in record:
+        event = json_object(line)
+        if event and event.get("kind") in (1, 2) and valid_id(event.get("id")):
+            content[event["id"]] = event.get("content")
+    lines = ['<section id="posts" class="derived">', '<h2>Posts</h2>', '<ul>']
+    for event in recent:
+        excerpt = escape(post_excerpt(content.get(event["id"])))
+        utc = time.gmtime(event["created_at"])
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", utc)
+        label = time.strftime("%Y-%m-%d %H:%M:%S UTC", utc)
+        lines.append(f'<li><p dir="auto">{excerpt}</p><small class="post-meta">'
+                     f'<time datetime="{stamp}">{label}</time> · {event_link(event["id"], "signed event")}</small></li>')
+    return [*lines, '</ul>', '</section>']
+
+
 def render_html(page, agents_by_key=None):
     site_address = page["home_url"].removeprefix("https://").rstrip("/")
     label = site_address.removesuffix(".anp2.com")
@@ -1182,12 +1215,7 @@ def render_html(page, agents_by_key=None):
     sections = []
     recent = page["derived"]["recent_events"]
     if recent:
-        sections.append(("posts", "Posts", [
-            '<section id="posts" class="derived">', '<h2>Recent events</h2>', '<ul>',
-            *(f'<li>{event_link(event["id"])} (created_at {escape(shown("created_at", event["created_at"]))})</li>'
-              for event in recent),
-            '</ul>', '</section>',
-        ]))
+        sections.append(("posts", "Posts", render_posts(recent, page.get("_record_lines", ()))))
     claim = page["declared"]["page_claim"]
     if claim and claim["pinned"]:
         sections.append(("pinned", "Pinned", [
@@ -1578,6 +1606,13 @@ def write_pages(out, pages, skipped, files_root, now, previous, ownership_time,
             index = os.path.join(directory, "index.json")
             with open(index, encoding="utf-8") as stream:
                 payload = json.load(stream)
+            record_path = os.path.join(directory, "record.ndjson")
+            if payload["derived"]["recent_events"] and regular_file(record_path):
+                try:
+                    with open(record_path, encoding="utf-8", errors="replace") as stream:
+                        payload["_record_lines"] = list(stream)
+                except OSError:
+                    pass
             if key not in registry:
                 import_site_entries([entry], registry)
                 write_atomic(registry_path, render_json(registry), durable=True, mode=0o600)

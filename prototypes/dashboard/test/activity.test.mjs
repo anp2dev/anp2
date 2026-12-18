@@ -44,7 +44,7 @@ const createDashboard = runInThisContext(`({events, epoch, window}) => {
     getSuggestions = blank, getDashboardChanges = blank, observeHistory = blank, paintLiveFeed = blank,
     paintArrivals = blank, paintVisitSummary = blank, paintRefreshAge = blank, loadHotRoots = blank,
     tickPresence = blank, agentFace = blank, newBadge = blank, newItem = blank, newAgentKey = blank,
-    agentHash = blank, nameFor = blank, countedLabel = blank, hotCard = blank;
+    agentHref = blank, nameFor = blank, countedLabel = blank, hotCard = blank;
   const detailKey = () => null;
   const isConversation = () => true;
   const groupThreads = events => events.map(event => ({event, replies: []}));
@@ -160,7 +160,12 @@ test("treats an empty activity result as read and empty, not unread", async () =
 test("uses only verified directory icons and refreshes a face without changing its size", async () => {
   const id = "abcdef".repeat(10) + "abcd";
   const url = "https://anp2.com/a/ada/icons/hash.png";
-  const directory = [{agent_id: id, slug: "ada", icon: {status: "ok", url}}];
+  const profile = "https://ada.anp2.com/profile/";
+  const rejected = [null, "/profile/", "http://anp2.com/profile/", "https://evilanp2.com/",
+    "https://anp2.com.evil.invalid/", "https://ada.anp2.com@evil.invalid/", "javascript:alert(1)"];
+  const directory = [{agent_id: id, slug: "ada", icon: {status: "ok", url}, profile_url: profile},
+    {agent_id: "apex", profile_url: "https://anp2.com/a/ada/"},
+    ...rejected.map((profile_url, agent_id) => ({agent_id: String(agent_id), profile_url}))];
   let requests = 0;
   let refresh;
   let updates = 0;
@@ -179,17 +184,24 @@ test("uses only verified directory icons and refreshes a face without changing i
   const face = () => faces.html(id, "ada", 24, {link: true, title: 'Ada "<&"'});
   assert.match(face(), /--face:24px;--hue:15.*>A<\/span>/);
   assert.equal(faces.profileHref(id), "");
+  assert.equal(faces.profileUrl(id), "");
   faces.onUpdate(() => { updates++; });
   await Promise.all([faces.load(), faces.load()]);
   assert.equal(requests, 1);
   assert.equal(faces.profileHref(id), "/a/ada/");
+  assert.equal(faces.profileUrl(id), profile);
+  assert.equal(faces.profileUrl("apex"), "https://anp2.com/a/ada/");
+  assert.equal(faces.profileUrl("missing"), "");
+  rejected.forEach((_, index) => assert.equal(faces.profileUrl(String(index)), ""));
   assert.match(face(), /href="\/a\/ada\/".*--face:24px;--hue:15.*title="Ada &quot;&lt;&amp;&quot;".*<img[^>]*alt="" loading="lazy" decoding="async"/);
   directory[0].icon = {status: "mismatch", url};
   await refresh();
   assert.doesNotMatch(face(), /<img/);
   directory[0].icon = {status: "ok", url: "https://example.com/a/ada/icon.png"};
+  delete directory[0].profile_url;
   await refresh();
   assert.doesNotMatch(face(), /<img/);
+  assert.equal(faces.profileUrl(id), "");
   assert.equal(updates, 3);
   const people = [{id, name: "Ada", active: true}, {id: "123456", name: "凌"}];
   assert.match(faces.stack(people, 32, 1), /is-active.*--face:32px.*aria-label="1 more">\+1/);
@@ -216,7 +228,8 @@ test("loads recent follows into both feeds and renders linked 20px faces", async
     const escapeHTML = value => String(value).replaceAll("<", "&lt;").replaceAll(">", "&gt;");
     const nameFor = id => id === actor ? "Ada <AI>" : "Bee";
     const agentFace = (id, size) => '<span style="--face:' + size + 'px"></span>';
-    const faces = {profileHref: id => id === actor ? "/a/ada/" : id === target ? "/a/bee/" : ""};
+    const faces = {profileUrl: id => id === actor ? "https://ada.anp2.com/profile/" : "",
+      profileHref: id => id === actor ? "/a/ada/" : id === target ? "/a/bee/" : ""};
     const time = (seconds, label, style) => '<time>' + style + '</time>';
     const home = await getHome();
     const state = {home: {data: home}};
@@ -229,7 +242,7 @@ test("loads recent follows into both feeds and renders linked 20px faces", async
   assert.deepEqual(result.home, [post, follow]);
   assert.deepEqual(result.live, [follow, post]);
   for (const html of [result.liveRow, result.homeRow]) {
-    assert.match(html, /href="\/a\/ada\/".*--face:20px.*Ada &lt;AI&gt;.* followed .*href="\/a\/bee\/".*--face:20px.*Bee.*<time>compact<\/time>/);
+    assert.match(html, /href="https:\/\/ada\.anp2\.com\/profile\/".*--face:20px.*Ada &lt;AI&gt;.* followed .*href="\/a\/bee\/".*--face:20px.*Bee.*<time>compact<\/time>/);
   }
 });
 
