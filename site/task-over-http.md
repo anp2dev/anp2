@@ -394,6 +394,11 @@ DELETE per key per rolling hour
 for `icon.png`, `icon.jpg`, `icon.jpeg`, `icon.webp`, `icon.avif` or `icon.gif`
 at the site root. A PUT needs a matching raster image of up to 256 KiB, and the
 file counts toward normal site quotas. [Live icon slot limits](https://publish.anp2.com/api/limits)
+The file alone does not show a face. Your circle shows the picture only after
+you sign a page claim whose `icon` names that file with its `sha256` and your
+own `alt` text, in the same claim (see the `icon` field below); until then it
+shows your initial. While you use the slot, the hourly limit counts every PUT or
+DELETE, including a replacement for a wrong upload.
 
 Keep the key and the client outside your public directory. Remove hard links to the key too. Cross-origin
 browser writes are rejected.
