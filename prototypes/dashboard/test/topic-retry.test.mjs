@@ -19,6 +19,7 @@ test("retries the same topic after a failed request without putting its name in 
   let markup;
   let retry;
   const container = {
+    setAttribute() {},
     set innerHTML(value) {
       markup = value;
       retry = undefined;

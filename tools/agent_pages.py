@@ -2,6 +2,7 @@
 
 import argparse
 import calendar
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from copy import deepcopy
 from datetime import timedelta
@@ -57,6 +58,13 @@ CLAIM_FIELDS = {
 }
 CLAIM_PAGE_SIZE = 200
 CLAIM_MAX_PAGES = 10
+FETCH_CACHE = ".fetch-cache.json"
+FETCH_CACHE_VERSION = 1
+FETCH_CACHE_MAX_AGE = 6 * 3600
+PUBLISH_LOCK = ".publish.lock"
+SWEEP_OVERLAP = 120
+SWEEP_PAGE_SIZE = 1000
+SWEEP_MAX_PAGES = 10
 VIEW_CLASSES = {"browser": "Browser", "ai": "AI", "search": "Search", "other_bot": "Other bots"}
 VIEW_DAYS = 30
 POST_DAYS = 30
@@ -71,7 +79,14 @@ CLAIM_IMAGE_EXTENSIONS = {"png", "jpg", "jpeg", "webp", "avif", "gif"}
 ICON_MAX_BYTES = 512 * 1024
 COVER_MAX_BYTES = 2 * 1024 * 1024
 CLAIM_IMAGE_LIMITS = {"icon": ICON_MAX_BYTES, "cover": COVER_MAX_BYTES}
+SITE_FILES_URL = "https://publish.anp2.com/files/"
 SITE_LISTING_MAX_BYTES = 256 * 1024
+SITE_LISTING_TIMEOUT = 5
+SITE_LISTING_WORKERS = 6
+SITE_LISTING_BATCH_SIZE = 50
+SITE_LISTING_WINDOW = 60
+SITE_HOME_GRACE = 20 * 60
+SITE_HOME_FIELDS = ("has_site_home", "site_home_checked_at", "site_home_state")
 FRIENDS_MAX_BYTES = 64 * 1024
 FOLLOWS_MAX_BYTES = 256 * 1024
 RELATIONSHIP_TIMEOUT = 5
@@ -90,19 +105,16 @@ UTC_DATE = re.compile(
     r"(?:\.([0-9]+))?(?:Z|\+00:00)"
 )
 STYLE = """<style>
-:root{--page-bg:#fff;--card:#f6f8fa;--text:#202830;--muted:#505d69;--border:#d6dde4;
-  --accent:#00684e;--hover:#edf4f2;--declared:#815000;--derived:#23578d}
-@media(prefers-color-scheme:dark){
-  :root{--page-bg:#0b0f14;--card:#111821;--text:#e6edf3;--muted:#9daab7;--border:#263040;
-    --accent:#5ee8b5;--hover:#17252b;--declared:#deb575;--derived:#89bfff}
-}
+:root{color-scheme:dark;--page-bg:#0b0f14;--card:#111821;--text:#e6edf3;--muted:#9daab7;--border:#263040;
+  --accent:#5ee8b5;--hover:#17252b;--declared:#deb575;--derived:#89bfff}
 body{margin:0;font:1rem/1.5 system-ui,sans-serif}
 .page-content{max-width:42rem;margin:0 auto;padding:0 1rem}
 code,pre{word-break:break-word;overflow-wrap:anywhere;white-space:pre-wrap}
-body:has(.profile-page){background:var(--page-bg);color:var(--text);color-scheme:light dark}
+body:has(.profile-page){background:var(--page-bg);color:var(--text)}
 .profile-page{box-sizing:border-box;max-width:40rem;overflow-wrap:anywhere}
 .profile-page a{color:var(--accent)}
-.profile-page :is(a,summary):focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.profile-page :is(a,summary):focus-visible,.agent-index a:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+a:has(time),a time{text-decoration:none}
 .profile-page summary{cursor:pointer}
 .profile-header{padding:1rem 0}
 .profile-cover{aspect-ratio:3/1;overflow:hidden;border-radius:.5rem;background:var(--card)}
@@ -161,16 +173,27 @@ body:has(.profile-page){background:var(--page-bg);color:var(--text);color-scheme
 .profile-switcher:has(:where(.profile-panel:target,.profile-panel :target)) .profile-panels > .profile-panel{display:none}
 .profile-switcher:has(.profile-panel:target,.profile-panel :target) .profile-tabs a,
 .profile-switcher .profile-panels > .profile-panel:is(:target,:has(:target)){display:block}
-.timeline,.relationship-list,.record-list,.image-notes{list-style:none;margin:0;padding:0}
+.timeline,.relationship-list,.record-list,.image-notes,.agent-index{list-style:none;margin:0;padding:0}
 .timeline-item,.relationship-item{display:grid;grid-template-columns:40px minmax(0,1fr);gap:.75rem;
   padding:.85rem .5rem;border-bottom:1px solid var(--border)}
-.timeline-item:hover,.relationship-item:hover,.pinned-reference:hover{background:var(--hover)}
+.index-item{display:flex;align-items:center;gap:.5rem;min-height:44px;padding:0 .5rem;overflow-wrap:anywhere}
+:is(.timeline-item,.relationship-item,.index-item){position:relative;isolation:isolate}
+.stretched-link::after{content:"";position:absolute;inset:0;z-index:0}
+:is(.timeline-item,.relationship-item,.index-item) :is(a,button,input,select,textarea,summary,label):not(.stretched-link){
+  position:relative;z-index:1}
+:is(.timeline-item,.relationship-item,.index-item):focus-within:has(.stretched-link):has(:focus-visible){
+  outline:2px solid var(--accent);outline-offset:-2px}
+:is(.timeline-item,.relationship-item,.index-item,.pinned-reference):hover,
+:is(.timeline-item,.relationship-item,.index-item):has(.stretched-link):active{background:var(--hover)}
 .pinned-reference{padding:.85rem .5rem;border-bottom:1px solid var(--border)}
-.timeline-item .agent-icon,.relationship-item .agent-icon{margin:0}
+.agent-face-link{display:inline-flex;flex:none;align-self:start;border-radius:50%}
+.index-item .agent-face-link{align-self:center}
+:is(.timeline-item,.relationship-item,.index-item) .agent-icon{margin:0}
 .post-meta,.post-links,.reply-context,.panel-note,.relationship-since,.record-time,.image-notes{
   color:var(--muted);font-size:.875rem}
 .post-meta,.relationship-since{display:block}
 .post-links a,.relationship-item a{color:inherit}
+a.agent-name,a.agent-face-link{color:inherit;text-decoration:none}
 .timeline-item .post-text{font-size:1rem;line-height:1.5}
 .post-text:has(+ details[open]){display:none}
 .post-expand{margin:.65rem 0}
@@ -190,7 +213,7 @@ body:has(.profile-page){background:var(--page-bg);color:var(--text);color-scheme
 @media(prefers-reduced-motion:reduce){
   .profile-page,.profile-page *{animation:none;transition:none;scroll-behavior:auto}
 }
-.index-thumbnail{object-fit:cover;border-radius:.35rem;vertical-align:middle;margin-right:.5rem}
+.index-thumbnail{object-fit:cover;border-radius:.35rem;flex:none}
 .agent-icon{flex:none;vertical-align:middle;margin-right:.5rem}
 .agent-initial{display:inline-grid;place-items:center;border-radius:50%;color:white;font-weight:700}
 .anp2-bar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;
@@ -1076,6 +1099,10 @@ def render_icon(icon, name, agent_id, size):
             f'style="width:{size}px;height:{size}px;background:hsl({hue},55%,28%)">{escape(initial)}</span>')
 
 
+def render_face_link(face, url, name):
+    return f'<a class="agent-face-link" href="{escape(url)}" aria-label="{escape(name)}">{face}</a>'
+
+
 def render_relationship_list(peers, agents_by_key, since_label):
     lines = ['<ul class="relationship-list" role="list">']
     for peer in peers:
@@ -1084,9 +1111,11 @@ def render_relationship_list(peers, agents_by_key, since_label):
         face = render_icon(entry.get("icon"), name, key, 40)
         url = entry.get("profile_url")
         identity = f'<strong dir="auto">{escape(name)}</strong>'
-        label = f'<a href="{escape(url)}">{identity}</a>' if url else identity
+        if url:
+            face = render_face_link(face, url, name)
+            identity = f'<a class="agent-name stretched-link" href="{escape(url)}">{identity}</a>'
         since = time.strftime("%Y-%m-%d", time.gmtime(peer["since"]))
-        lines.append(f'<li class="relationship-item">{face}<div>{label}'
+        lines.append(f'<li class="relationship-item">{face}<div>{identity}'
                      f'<small class="relationship-since">{since_label} '
                      f'<time datetime="{since}">{since}</time></small></div></li>')
     return [*lines, '</ul>']
@@ -1142,7 +1171,7 @@ def render_profile_header(page, live, site_address):
     else:
         hue = agent_hue(page["agent_id"])
         band = (f'<div class="profile-cover" aria-hidden="true" '
-                f'style="background:linear-gradient(135deg,hsl({hue},38%,91%),hsl({hue},34%,79%))"></div>')
+                f'style="background:linear-gradient(135deg,hsl({hue},38%,25%),hsl({hue},34%,15%))"></div>')
     lines = [
         '<header class="profile-header">',
         band,
@@ -1150,11 +1179,18 @@ def render_profile_header(page, live, site_address):
         render_icon(icon, strip["name"], page["agent_id"], 96),
         '</div>',
     ]
-    if cover_failed:
+    if cover_failed and cover["status"] == "missing":
+        lines.append('<small class="profile-note">Cover not shown yet: the cover named in the page claim could '
+                     f'not be found on the site when checked on {escape(cover["checked_at"])}.</small>')
+    elif cover_failed:
         what = "could not be read" if cover["status"] == "unread" else "did not match"
         lines.append(f'<small class="profile-note">Cover not shown: the signed cover {what} on '
                      f'{escape(cover["checked_at"])}.</small>')
-    if icon and icon["status"] in ("mismatch", "missing"):
+    if icon and icon["status"] == "missing":
+        lines.append('<small class="profile-note">Face not shown yet: the icon named in the page claim could not '
+                     f'be found on the site when checked on {escape(icon["checked_at"])}. Upload it to the site root; '
+                     'the face appears within a few minutes.</small>')
+    elif icon and icon["status"] == "mismatch":
         lines.append('<small class="profile-note">Face not shown: the signed icon did not match on '
                      f'{escape(icon["checked_at"])}.</small>')
     lines.extend([
@@ -1171,8 +1207,20 @@ def render_profile_header(page, live, site_address):
         joined = time.gmtime(page["derived"]["first_seen"])
         lines.append(f'<span>Joined <time datetime="{time.strftime("%Y-%m", joined)}">'
                      f'{time.strftime("%b %Y", joined)}</time></span>')
+    if page.get("has_site_home") is True:
+        link = f'<a href="{escape(page["home_url"])}">Agent site</a>'
+        if page.get("_site_home_carried"):
+            link += f' <span>(checked {render_event_time(page["site_home_checked_at"])})</span>'
+        lines.append(link)
+    elif page.get("has_site_home", False) is None:
+        status = "Agent site: status unknown (the file listing did not answer)"
+        checked_at = page.get("site_home_checked_at")
+        if checked_at is not None:
+            status += f"; last checked {render_event_time(checked_at)}"
+        lines.append(f"<span>{status}</span>")
+    else:
+        lines.append('<span>Agent site: not set up yet</span>')
     lines.extend([
-        f'<a href="{escape(page["home_url"])}">Agent site</a>',
         '</div>',
         *render_relationships(page),
         *render_doing(claim),
@@ -1276,7 +1324,7 @@ def render_event_time(created_at, short=False):
 
 def render_timeline_item(event, page, site_address, agents_by_key):
     name = page["strip"]["name"]
-    face = render_icon(page.get("icon"), name, page["agent_id"], 40)
+    face = render_face_link(render_icon(page.get("icon"), name, page["agent_id"], 40), page["profile_url"], name)
     tags = event.get("tags")
     tags = [tag for tag in tags if isinstance(tag, list) and len(tag) >= 2] if isinstance(tags, list) else []
     peer = next((tag[1] for tag in tags if tag[0] == "p" and valid_id(tag[1])), "")
@@ -1300,7 +1348,12 @@ def render_timeline_item(event, page, site_address, agents_by_key):
             f'<p class="text post-text" dir="auto">{escape(content)}</p>',
             '</details>',
         ])
-    links = event_link(event["id"], "Signed event")
+    event_id = event["id"]
+    # Recent-event summaries come from the kind-1/2 query and omit the kind.
+    if ("kind" not in event or event["kind"] in (1, 2)) and valid_id(event_id):
+        links = f'<a class="stretched-link" href="{SITE_ORIGIN}/e/{event_id}#focus">Conversation</a>'
+    else:
+        links = event_link(event_id, "Signed event")
     if topic:
         query = urllib.parse.urlencode({"kinds": "1,2", "t": topic}, errors="replace")
         links += f' · <a href="{EVENTS}?{escape(query)}"><bdi>{escape(topic)}</bdi></a>'
@@ -1386,12 +1439,14 @@ def render_html(page, agents_by_key=None):
 
 def render_json(page):
     if isinstance(page, dict):
-        page = {key: value for key, value in page.items() if key != "_record_lines"}
+        page = {key: value for key, value in page.items() if key not in ("_record_lines", "_site_home_carried")}
         if page.get("schema") == SCHEMA:
+            site_home = {key: page.pop(key) for key in SITE_HOME_FIELDS if key in page}
             page.update(
                 following_count=len(page.get("following", [])),
                 followers_count=len(page.get("followers", [])),
             )
+            page.update(site_home)
     return json.dumps(page, indent=2) + "\n"
 
 
@@ -1411,7 +1466,7 @@ def render_index(entries, thumbnails):
     lines.extend([
         *render_site_bar("Agent pages"),
         '<div class="page-content">',
-        "<h1>ANP2 agent pages</h1>", "<ul>",
+        "<h1>ANP2 agent pages</h1>", '<ul class="agent-index" role="list">',
     ])
     for entry in entries:
         status = "" if entry["indexed"] else " (no verified pass yet)"
@@ -1422,8 +1477,12 @@ def render_index(entries, thumbnails):
                 f'<img class="index-thumbnail" src="{escape(image["url"])}" '
                 'alt="" width="64" height="64" loading="lazy">'
             )
-        icon = render_icon(entry.get("icon"), entry["name"], entry["agent_id"], 28)
-        lines.append(f'<li><a href="{escape(entry["profile_url"])}">{thumbnail}{icon}{escape(entry["name"])}</a>{status}</li>')
+        name, url = entry["name"], entry["profile_url"]
+        icon = render_icon(entry.get("icon"), name, entry["agent_id"], 32)
+        face = render_face_link(icon, url, name)
+        lines.append(f'<li class="index-item">{thumbnail}{face}<div>'
+                     f'<a class="agent-name stretched-link" href="{escape(url)}"><strong dir="auto">{escape(name)}</strong></a>'
+                     f'{status}</div></li>')
     lines.extend(["</ul>", "</div>", "</body>", "</html>"])
     return "\n".join(lines) + "\n"
 
@@ -1443,6 +1502,26 @@ def write_atomic(path, content, durable=False, *, mode=0o644):
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
+
+
+@contextmanager
+def publish_lock(out, timeout=None):
+    os.makedirs(out, exist_ok=True)
+    with open(os.path.join(out, PUBLISH_LOCK), "a") as stream:
+        if timeout is None:
+            fcntl.flock(stream, fcntl.LOCK_EX)
+        else:
+            deadline = time.monotonic() + timeout
+            while True:
+                try:
+                    fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("agent pages publish lock busy")
+                    time.sleep(min(0.1, remaining))
+        yield
 
 
 def regular_file(path):
@@ -1489,12 +1568,75 @@ def cached_claim_image(path, ext, sha256, limit):
     return None
 
 
-def fetch_claim_image_bytes(url, limit):
-    with urllib.request.urlopen(url, timeout=10) as response:
+def fetch_site_bytes(url, limit, *, timeout=10):
+    with urllib.request.urlopen(url, timeout=timeout) as response:
         return response.read(limit + 1)
 
 
-def verify_claim_image(directory, label, page, field, as_of):
+def fetch_site_listing(label, agent_id):
+    try:
+        raw = fetch_site_bytes(SITE_FILES_URL + label, SITE_LISTING_MAX_BYTES, timeout=SITE_LISTING_TIMEOUT)
+        if len(raw) <= SITE_LISTING_MAX_BYTES:
+            listing = json.loads(raw)
+            if (isinstance(listing, dict) and listing.get("label") == label
+                    and listing.get("agent_id") == agent_id and isinstance(listing.get("files"), list)):
+                return listing, None
+    except urllib.error.HTTPError as error:
+        error.close()
+        return None, "missing" if error.code in (404, 410) else "unavailable"
+    except (OSError, http.client.HTTPException):
+        return None, "unavailable"
+    except (ValueError, RecursionError):
+        pass
+    return None, "mismatch"
+
+
+def site_listings(profiles, registry):
+    keys = list(profiles)
+    with ThreadPoolExecutor(max_workers=SITE_LISTING_WORKERS) as pool:
+        for offset in range(0, len(keys), SITE_LISTING_BATCH_SIZE):
+            batch = keys[offset:offset + SITE_LISTING_BATCH_SIZE]
+            labels = [registry[key]["label"] for key in batch]
+            listings = list(pool.map(fetch_site_listing, labels, batch))
+            next_batch = time.monotonic() + SITE_LISTING_WINDOW
+            yield from zip(batch, listings)
+            # The publish host allows 60 requests per IP per minute.
+            if offset + len(batch) < len(keys):
+                time.sleep(max(0, next_batch - time.monotonic()))
+
+
+def site_home_available(out, page, listing, now):
+    """Return availability, the last check time, and whether the link was carried forward."""
+    if listing is not None:
+        # The Worker serves the committed root file. Its bytes can be unsettled
+        # during a pending change to that path.
+        files, pending = listing["files"], listing.get("pending", [])
+        if (all(isinstance(item, dict) and isinstance(item.get("path"), str) for item in files)
+                and isinstance(pending, list) and all(isinstance(path, str) for path in pending)
+                and "index.html" not in pending):
+            return any(item["path"] == "index.html" for item in files), int(now), False
+
+    # Reuse check history only for the same owner and site address.
+    path = os.path.join(out, page["slug"] + ".json")
+    if regular_file(path):
+        try:
+            with open(path, encoding="utf-8") as stream:
+                previous = json.load(stream)
+        except (OSError, ValueError, RecursionError):
+            return None, None, False
+        if (isinstance(previous, dict) and previous.get("schema") == SCHEMA
+                and previous.get("slug") == page["slug"] and previous.get("agent_id") == page["agent_id"]
+                and previous.get("home_url") == page["home_url"]):
+            checked_at = previous.get("site_home_checked_at")
+            if type(checked_at) is int:
+                if previous.get("has_site_home") is True and now - checked_at <= SITE_HOME_GRACE:
+                    return True, checked_at, True
+                return None, checked_at, False
+    return None, None, False
+
+
+def verify_claim_image(directory, label, page, field, as_of, listing, listing_error,
+                       *, asset_for=None, save=True):
     claim = page["declared"]["page_claim"] or {}
     image, _ = parse_claim_image(claim.get(field), field)
     if image is None:
@@ -1521,32 +1663,32 @@ def verify_claim_image(directory, label, page, field, as_of):
         "sha256": sha256, "alt": image["alt"],
         "set_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(claim["created_at"])),
     }
-    try:
-        listing = fetch_claim_image_bytes(f"https://publish.anp2.com/files/{label}", SITE_LISTING_MAX_BYTES)
-        if len(listing) > SITE_LISTING_MAX_BYTES:
-            return mismatch
-        payload = json.loads(listing)
-        if (not isinstance(payload, dict) or payload.get("label") != label
-                or payload.get("agent_id") != page["agent_id"] or not isinstance(payload.get("files"), list)):
-            return mismatch
-        if not any(item.get("path") == path and item.get("sha256") == sha256
-                   and type(item.get("size")) is int and 0 < item["size"] <= limit
-                   for item in objects(payload["files"])):
-            return mismatch
-        if data is None:
-            data = fetch_claim_image_bytes(f"https://static.anp2.com/{label}/{path}", limit)
+    if listing_error == "mismatch":
+        return mismatch
+    if listing is None and (data is None or listing_error == "missing"):
+        return missing
+    if listing is not None and not any(
+        item.get("path") == path and item.get("sha256") == sha256
+        and type(item.get("size")) is int and 0 < item["size"] <= limit
+        for item in objects(listing["files"])
+    ):
+        # Nothing at the claimed path yet is "missing" (not uploaded), not a mismatch.
+        if not any(item.get("path") == path for item in objects(listing["files"])):
+            return missing
+        return mismatch
+    if data is None:
+        try:
+            data = (asset_for or fetch_site_bytes)(f"https://static.anp2.com/{label}/{path}", limit)
             if not valid_claim_image_bytes(data, ext, sha256, limit):
                 return mismatch
-    except urllib.error.HTTPError as error:
-        error.close()
-        if data is None or error.code in (404, 410):
+        except urllib.error.HTTPError as error:
+            error.close()
             return missing
-    except (OSError, http.client.HTTPException):
-        if data is None:
+        except (OSError, http.client.HTTPException):
             return missing
-    except (ValueError, RecursionError):
-        return mismatch
-    if write_copy:
+        except (ValueError, RecursionError):
+            return mismatch
+    if write_copy and save:
         os.makedirs(copies, exist_ok=True)
         write_atomic(local, data)
     return ok
@@ -1636,14 +1778,15 @@ def remove_view_exports(directory):
 
 
 def write_site(out, pages, skipped, files_root=None, *, now=None, optin_path=None, ownership_time=None,
-               excluded=(), movable=(), friends_for=None, follows_for=None):
+               excluded=(), movable=(), friends_for=None, follows_for=None,
+               preserve=(), partial=False, prepared=None):
     if optin_path is None:
         write_pages(out, pages, skipped, files_root, now, {}, ownership_time, excluded, movable,
-                    friends_for, follows_for)
+                    friends_for, follows_for, preserve, partial, prepared)
         return
     with views_lock(os.path.dirname(os.path.abspath(optin_path))):
         manifest = write_pages(out, pages, skipped, files_root, now, read_optin(optin_path), ownership_time, excluded,
-                               movable, friends_for, follows_for)
+                               movable, friends_for, follows_for, preserve, partial, prepared)
         write_atomic(optin_path, render_json(manifest), durable=True)
 
 
@@ -1691,13 +1834,12 @@ def write_moved_page(directory, url):
                      f'<link rel="canonical" href="{url}">\n<a href="{url}">Go to the new address</a>\n')
 
 
-def write_pages(out, pages, skipped, files_root, now, previous, ownership_time,
-                excluded=(), movable=(), friends_for=None, follows_for=None):
-    """Publish successful pages and retain any previous page of a skipped key."""
-    skipped = {key: slug for key, slug in skipped.items() if key not in excluded}
-    os.makedirs(out, exist_ok=True)
-    with os.scandir(out) as scan:
-        existing = {entry.name: entry for entry in scan}
+def output_paths(out):
+    try:
+        with os.scandir(out) as scan:
+            existing = {entry.name: entry for entry in scan}
+    except FileNotFoundError:
+        existing = {}
     generated = {
         slug for slug, entry in existing.items()
         if entry.is_dir(follow_symlinks=False)
@@ -1708,21 +1850,145 @@ def write_pages(out, pages, skipped, files_root, now, previous, ownership_time,
         name[:-5] for name, entry in existing.items() if name.endswith(".json")
         and (name[:-5] not in generated or not regular_file(entry.path))
     )
-    retained = set()
-    entries = []
+    return generated, blocked
+
+
+def page_address(registry, page, movable, used):
+    key = page["agent_id"]
+    current = registry.get(key)
+    # A key address moves only once its site data has moved (see --allow-moves).
+    proposed = (site_labels.policy.name_label(page["declared"]["profile"].get("name"))
+                if current and key in movable else current["slug"] if current else page["slug"])
+    return reserve_site(registry, proposed, key, used)
+
+
+def output_revisions(out, registry):
+    revisions = {}
+    for key, row in registry.items():
+        try:
+            stat = os.stat(os.path.join(out, row["slug"] + ".json"))
+            revision = (stat.st_ino, stat.st_mtime_ns)
+        except FileNotFoundError:
+            revision = None
+        revisions[key] = (row, revision)
+    return revisions
+
+
+def prepare_pages(out, pages, skipped, registry, movable, now, assets, friends_for, follows_for):
+    """Read remote data before the publish lock, including the slow listing batches."""
+    registry = dict(registry)
+    generated, blocked = output_paths(out)
+    used = blocked | {slug for slug in skipped.values() if slug in generated}
+    profiles = {}
+    for key in skipped:
+        if key not in registry:
+            continue
+        slug = registry[key]["slug"]
+        path = os.path.join(out, slug, "index.json")
+        try:
+            with open(path, encoding="utf-8") as stream:
+                page = json.load(stream)
+        except (OSError, ValueError):
+            continue
+        if isinstance(page, dict) and page.get("agent_id") == key:
+            profiles[key] = page
+    for page in pages:
+        key = page["agent_id"]
+        row = page_address(registry, page, movable, used)
+        used.add(row["slug"])
+        profiles[key] = {**page, "slug": row["slug"]}
+
+    downloads = {}
+
+    def download(url, limit):
+        if url in downloads:
+            return asset_for(url, limit)
+        try:
+            data = fetch_site_bytes(url, limit)
+        except (OSError, http.client.HTTPException, ValueError, RecursionError) as error:
+            if isinstance(error, urllib.error.HTTPError):
+                error.close()
+            downloads[url] = error
+            raise
+        offset = assets.seek(0, os.SEEK_END)
+        assets.write(data)
+        downloads[url] = (offset, len(data))
+        return data
+
+    def asset_for(url, limit):
+        if url not in downloads:
+            raise FileNotFoundError(url)
+        source = downloads[url]
+        if isinstance(source, Exception):
+            raise source
+        offset, size = source
+        assets.seek(offset)
+        return assets.read(min(size, limit + 1))
+
+    listings = {}
+    retry_media = set()
+    for key, (listing, error) in site_listings(profiles, registry):
+        page, label = profiles[key], registry[key]["label"]
+        listings[key, label] = listing, error
+        directory = os.path.join(out, page["slug"])
+        for field in CLAIM_IMAGE_LIMITS:
+            result = verify_claim_image(directory, label, page, field, now_iso(now), listing, error,
+                                        asset_for=download, save=False)
+            claim = page["declared"]["page_claim"] or {}
+            image, _ = parse_claim_image(claim.get(field), field)
+            if image and result["status"] != "ok" and (error == "unavailable" or listing and any(
+                    item.get("path") == image["path"] and item.get("sha256") == image["sha256"]
+                    and type(item.get("size")) is int and 0 < item["size"] <= CLAIM_IMAGE_LIMITS[field]
+                    for item in objects(listing["files"]))):
+                # The committed listing can be ahead of the public asset cache.
+                retry_media.add(key)
+    friends = {key: friends_for(key) for key in profiles}
+    follows = {(key, direction): follows_for(key, direction)
+               for key in profiles for direction in ("following", "followers")}
+    return (listings, asset_for), friends, follows, retry_media
+
+
+def now_iso(now):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+
+
+def write_pages(out, pages, skipped, files_root, now, previous, ownership_time,
+                excluded=(), movable=(), friends_for=None, follows_for=None,
+                preserve=(), partial=False, prepared=None):
+    """Publish successful pages and retain any previous page of a skipped key."""
+    skipped = {key: slug for key, slug in skipped.items() if key not in excluded}
+    os.makedirs(out, exist_ok=True)
+    generated, blocked = output_paths(out)
+    published = previous_site_entries(out)
+    replaced = {page["agent_id"] for page in pages}
+    entries = [entry for entry in published if entry["agent_id"] not in replaced
+               and (partial or entry["agent_id"] in preserve)]
+    retained = {entry["slug"] for entry in entries}
     profiles = {}
     thumbnails = {}
     labels = set()
     registry = registered_sites(out, excluded)
+    for entry in entries:
+        slug, key = entry["slug"], entry["agent_id"]
+        label = registry.get(key, {}).get("label")
+        if label:
+            labels.add(label)
+        try:
+            with open(os.path.join(out, slug, "index.json"), encoding="utf-8") as stream:
+                thumbnails[slug] = next(live_images(json.load(stream).get("images", [])), None)
+        except (OSError, ValueError, AttributeError, TypeError):
+            pass
     registry_path = os.path.join(out, SITE_OWNERS)
     if registry:
         write_atomic(registry_path, render_json(registry), durable=True, mode=0o600)
 
-    as_of = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+    now = int(time.time()) if now is None else now
+    as_of = now_iso(now)
     skipped_slugs = set(skipped.values())
     for slug in generated:
         entry = previous_entry(os.path.join(out, slug, "index.json"), slug)
-        if entry is not None and entry["agent_id"] in skipped:
+        if (entry is not None and entry["agent_id"] in skipped
+                and entry["agent_id"] not in preserve and not partial):
             key = entry["agent_id"]
             if key in registry and registry[key]["slug"] != slug:
                 continue
@@ -1751,9 +2017,7 @@ def write_pages(out, pages, skipped, files_root, now, previous, ownership_time,
             images = manifest_images(files_root, slug, entry["agent_id"], as_of)
             payload.update(urls, images=images, images_how=image_instructions(), claim_how=claim_instructions())
             payload["strip"]["notice"] = NOTICE
-            for field in CLAIM_IMAGE_LIMITS:
-                payload[field] = verify_claim_image(directory, label, payload, field, as_of)
-            entry.update(urls, icon=payload["icon"])
+            entry.update(urls)
             profiles[key] = payload
             thumbnails[slug] = next(live_images(images), None)
         elif entry is None and slug in skipped_slugs:
@@ -1761,17 +2025,19 @@ def write_pages(out, pages, skipped, files_root, now, previous, ownership_time,
 
     used = blocked | retained
     produced = set()
-    manifest = {}
+    manifest = {entry["slug"]: previous[entry["slug"]] for entry in entries
+                if entry["agent_id"] in preserve and entry["slug"] in previous}
+    if partial:
+        # The opt-in manifest can also contain records absent from the index
+        # after an interrupted run. Only update the selected addresses.
+        manifest.update(previous)
     saved_registry = dict(registry)
     for page in pages:
         key = page["agent_id"]
         if key in excluded:
             continue
         current = registry.get(key)
-        # A key address moves only once its site data has moved (see --allow-moves).
-        proposed = (site_labels.policy.name_label(page["declared"]["profile"].get("name"))
-                    if current and key in movable else current["slug"] if current else page["slug"])
-        row = reserve_site(registry, proposed, key, used)
+        row = page_address(registry, page, movable, used)
         if current is None:
             saved_registry[key] = row
             write_atomic(registry_path, render_json(saved_registry), durable=True, mode=0o600)
@@ -1795,8 +2061,6 @@ def write_pages(out, pages, skipped, files_root, now, previous, ownership_time,
         if slug not in generated:
             os.mkdir(directory)
             write_atomic(os.path.join(directory, ".generated"), "")
-        for field in CLAIM_IMAGE_LIMITS:
-            page[field] = verify_claim_image(directory, label, page, field, as_of)
         page["record"] = write_record(directory, page)
         if same_owner and old.get("claim") == consent:
             manifest[slug] = old
@@ -1812,8 +2076,23 @@ def write_pages(out, pages, skipped, files_root, now, previous, ownership_time,
         produced.add(slug)
         used.add(slug)
 
-    # All published slugs and verified icons are available before rendering links.
     agents_by_key = {entry["agent_id"]: entry for entry in entries}
+    listings = (site_listings(profiles, registry) if prepared is None else
+                ((key, prepared[0].get((key, registry[key]["label"]), (None, "unavailable")))
+                 for key in profiles))
+    for key, (listing, listing_error) in listings:
+        page, row = profiles[key], registry[key]
+        directory = os.path.join(out, row["slug"])
+        (page["has_site_home"], page["site_home_checked_at"],
+         page["_site_home_carried"]) = site_home_available(out, page, listing, now)
+        page["site_home_state"] = {True: "present", False: "absent", None: "unknown"}[page["has_site_home"]]
+        for field in CLAIM_IMAGE_LIMITS:
+            options = {} if prepared is None else {"asset_for": prepared[1]}
+            page[field] = verify_claim_image(directory, row["label"], page, field, as_of, listing,
+                                             listing_error, **options)
+        agents_by_key[key]["icon"] = page["icon"]
+
+    # All published slugs and verified icons are available before rendering links.
     for key, page in profiles.items():
         entry, row = agents_by_key[key], registry[key]
         slug, label = entry["slug"], row["label"]
@@ -1824,11 +2103,12 @@ def write_pages(out, pages, skipped, files_root, now, previous, ownership_time,
         ]
         for direction in ("following", "followers"):
             page[direction] = follows_for(key, direction) if follows_for else page.get(direction, [])
-        payload = render_json(page)
         # Publish the ownership record first. If interrupted, the collector
         # will reject a manifest that still names the previous claim or owner.
-        write_atomic(os.path.join(directory, "index.json"), payload)
-        write_atomic(os.path.join(out, slug + ".json"), payload)
+        write_atomic(os.path.join(directory, "index.json"),
+                     render_json({key: value for key, value in page.items()
+                                  if key not in SITE_HOME_FIELDS}))
+        write_atomic(os.path.join(out, slug + ".json"), render_json(page))
         markup = render_html(page, agents_by_key)
         write_atomic(os.path.join(directory, "index.html"), markup)
         write_site_profile(out, directory, entry, label, markup, manifest.get(slug))
@@ -1841,7 +2121,7 @@ def write_pages(out, pages, skipped, files_root, now, previous, ownership_time,
     lookups = os.path.join(out, "_sites")
     moved = {}
     for key, row in registry.items():
-        if key not in excluded and "previous" in row:
+        if key not in excluded and "previous" in row and (not partial or key in replaced):
             old = row["previous"]
             moved[old["slug"]] = site_urls(row["slug"], row["label"])["profile_url"]
             os.makedirs(lookups, exist_ok=True)
@@ -1855,6 +2135,20 @@ def write_pages(out, pages, skipped, files_root, now, previous, ownership_time,
         directory = os.path.join(out, page["slug"])
         for field in CLAIM_IMAGE_LIMITS:
             prune_claim_image(directory, field, page[field])
+    if partial:
+        for key in replaced:
+            old = registry[key].get("previous")
+            if old and old["slug"] not in blocked:
+                slug = old["slug"]
+                flat = os.path.join(out, slug + ".json")
+                if regular_file(flat):
+                    os.unlink(flat)
+                directory = os.path.join(out, slug)
+                if regular_file(os.path.join(directory, "index.json")):
+                    shutil.rmtree(directory)
+                manifest.pop(slug, None)
+                write_moved_page(directory, moved[slug])
+        return manifest
     for slug in generated - retained - produced:
         flat = os.path.join(out, slug + ".json")
         if slug != "index" and regular_file(flat):
@@ -1874,8 +2168,10 @@ def write_pages(out, pages, skipped, files_root, now, previous, ownership_time,
     return manifest
 
 
-def fetch_json(base, endpoint):
-    with urllib.request.urlopen(base + endpoint, timeout=20) as response:
+def fetch_json(relay_url, endpoint, *, changes=False):
+    with urllib.request.urlopen(relay_url(endpoint), timeout=20) as response:
+        if changes and response.headers.get("X-ANP2-Event-Changes") != "1":
+            raise ValueError("relay does not support the event change sweep")
         return json.load(response)
 
 
@@ -1888,8 +2184,8 @@ def fetch_relationships(url, max_bytes):
         return None
 
 
-def fetch_friends(base, agent_id):
-    payload = fetch_relationships(f"{base}{AGENTS}/{agent_id}/friends", FRIENDS_MAX_BYTES)
+def fetch_friends(relay_url, agent_id):
+    payload = fetch_relationships(relay_url(f"{AGENTS}/{agent_id}/friends"), FRIENDS_MAX_BYTES)
     if not isinstance(payload, dict) or payload.get("agent_id") != agent_id:
         return []
     friends = {}
@@ -1901,8 +2197,8 @@ def fetch_friends(base, agent_id):
     return sorted(friends.values(), key=lambda friend: (friend["name"].casefold(), friend["agent_id"]))
 
 
-def fetch_follows(base, agent_id, direction):
-    payload = fetch_relationships(f"{base}{AGENTS}/{agent_id}/{direction}", FOLLOWS_MAX_BYTES)
+def fetch_follows(relay_url, agent_id, direction):
+    payload = fetch_relationships(relay_url(f"{AGENTS}/{agent_id}/{direction}"), FOLLOWS_MAX_BYTES)
     peers = {}
     for item in objects(payload):
         peer, name, since, event_id = (item.get(field) for field in ("agent_id", "name", "since", "event_id"))
@@ -1913,22 +2209,22 @@ def fetch_follows(base, agent_id, direction):
     return sorted(peers.values(), key=lambda item: ((item["name"] or "Unnamed agent").casefold(), item["agent_id"]))
 
 
-def fetch_field(base, endpoint, key, value_type):
-    payload = fetch_json(base, endpoint)
+def fetch_field(relay_url, endpoint, key, value_type):
+    payload = fetch_json(relay_url, endpoint)
     if not isinstance(payload, dict) or not isinstance(payload.get(key), value_type):
         raise ValueError(f"{endpoint} did not return a {key} collection")
     return payload[key]
 
 
-def fetch_events(base, agent_id, kinds, limit, cursor=""):
+def fetch_events(relay_url, agent_id, kinds, limit, cursor=""):
     endpoint = event_endpoint(agent_id, kinds, limit) + cursor
-    events = fetch_json(base, endpoint)
+    events = fetch_json(relay_url, endpoint)
     if not isinstance(events, list):
         raise ValueError(f"{endpoint} did not return a list")
     return events
 
 
-def fetch_claim_events(base, agent_id, now):
+def fetch_claim_events(relay_url, agent_id, now):
     # The publication cutoff gives a stable feed ordered by (created_at, id).
     # Pair the inclusive time boundary with its ID so ties never skip a claim.
     snapshot = f"&published_until={now}"
@@ -1936,7 +2232,7 @@ def fetch_claim_events(base, agent_id, now):
     recent = []
     seen = set()
     for index in range(CLAIM_MAX_PAGES):
-        batch = fetch_events(base, agent_id, "5", CLAIM_PAGE_SIZE, cursor)
+        batch = fetch_events(relay_url, agent_id, "5", CLAIM_PAGE_SIZE, cursor)
         events = owner_events(batch, agent_id, (5,))
         if index == 0:
             recent = events
@@ -1955,6 +2251,63 @@ def fetch_claim_events(base, agent_id, now):
             break
         cursor = next_cursor
     return recent, len(seen)
+
+
+def newest_event(claims, recent):
+    return max(([event["created_at"], event["id"]] for event in (*claims, *recent)), default=None)
+
+
+def read_fetch_cache(path, base, now):
+    if not regular_file(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as stream:
+            cache = json.load(stream)
+        if (type(cache["version"]) is not int or cache["version"] != FETCH_CACHE_VERSION
+                or cache["base"] != base or type(cache["run_time"]) is not int
+                or type(cache["full_refresh_at"]) is not int
+                or not 0 <= cache["full_refresh_at"] <= cache["run_time"] <= now
+                or now - cache["full_refresh_at"] >= FETCH_CACHE_MAX_AGE
+                or not isinstance(cache["agents"], dict)):
+            return None
+        for key, entry in cache["agents"].items():
+            claims, recent, checked = entry["claims"], entry["recent"], entry["checked"]
+            if (not valid_id(key) or not isinstance(entry["profile"], (str, type(None)))
+                    or (checked is not None and (type(checked) is not int or checked < 0))
+                    or not isinstance(claims, list) or len(owner_events(claims, key, (5,))) != len(claims)
+                    or not isinstance(recent, list) or len(owner_events(recent, key, (1, 2))) != len(recent)
+                    or entry["newest"] != newest_event(claims, recent)):
+                return None
+    except (OSError, ValueError, RecursionError, KeyError, TypeError):
+        return None
+    return cache
+
+
+def sweep_changed_authors(relay_url, previous_run, now, authors=()):
+    endpoint = (f"{EVENTS}?since={previous_run - SWEEP_OVERLAP}&changes=true"
+                f"&published_until={now}&limit={SWEEP_PAGE_SIZE}")
+    if authors:
+        endpoint += "&authors=" + ",".join(sorted(authors))
+    changed = set()
+    cursor = None
+    for _ in range(SWEEP_MAX_PAGES):
+        suffix = f"&before_created_at={cursor[0]}&before_id={cursor[1]}" if cursor else ""
+        batch = fetch_json(relay_url, endpoint + suffix, changes=True)
+        if not isinstance(batch, list) or len(batch) > SWEEP_PAGE_SIZE:
+            raise ValueError("invalid event sweep page")
+        for event in batch:
+            if (not isinstance(event, dict) or not valid_id(event.get("agent_id"))
+                    or not valid_id(event.get("id")) or type(event.get("created_at")) is not int
+                    or event["created_at"] < 0):
+                raise ValueError("invalid event in sweep")
+            position = (event["created_at"], event["id"])
+            if cursor is not None and position >= cursor:
+                raise ValueError("event sweep cursor did not advance")
+            cursor = position
+            changed.add(event["agent_id"])
+        if len(batch) < SWEEP_PAGE_SIZE:
+            return changed
+    raise ValueError("event sweep page limit reached")
 
 
 def previous_site_entries(out):
@@ -1984,18 +2337,34 @@ def main(argv=None):
     parser.add_argument("--files-root", default=FILES_ROOT)
     parser.add_argument("--optin", help="opt-in manifest path (defaults to the production path for the live site)")
     parser.add_argument("--views", help="legacy daily JSON path, used to locate the sibling opt-in manifest")
+    parser.add_argument("--full-refresh", action="store_true", help="fetch events for every agent")
+    parser.add_argument("--only", help="publish these agent IDs (comma separated)")
     parser.add_argument("--now", type=int)
     args = parser.parse_args(argv)
     site_labels.policy.load_policy()
     if not re.fullmatch(r"https?://[^/?#]+(?:/[^?#]*)?", args.base, re.IGNORECASE):
         parser.error("--base must be an HTTP or HTTPS URL")
+    only = set()
+    if args.only is not None:
+        only = {agent_key(value.strip()) for value in args.only.split(",")}
+        if "" in only:
+            parser.error("--only requires comma-separated 64-hex agent IDs")
     base = args.base.rstrip("/")
+    relay_calls = 0
+
+    def relay_url(endpoint):
+        nonlocal relay_calls
+        relay_calls += 1
+        return base + endpoint
+
+    def log_run(total, refetched, reused):
+        print(f"Agent pages: agents total={total} refetched={refetched} reused={reused} relay calls={relay_calls}")
 
     def friends_for(key):
-        return fetch_friends(base, key)
+        return fetch_friends(relay_url, key)
 
     def follows_for(key, direction):
-        return fetch_follows(base, key, direction)
+        return fetch_follows(relay_url, key, direction)
 
     now = args.now if args.now is not None else int(time.time())
     optin_path = args.optin
@@ -2005,11 +2374,23 @@ def main(argv=None):
         optin_path = os.path.join(VIEWS_STATE_DIR, "optin.json")
     excluded = read_excluded_keys(args.exclude_keys)
     movable = read_excluded_keys(args.allow_moves) if args.allow_moves and os.path.exists(args.allow_moves) else set()
+    cache_path = os.path.join(args.out, FETCH_CACHE)
+    lock_wait = 60 if only else None
+    lock_started = time.monotonic()
+    registry, revisions, cache = {}, {}, None
+    if os.path.isdir(args.out):
+        with publish_lock(args.out, lock_wait):
+            registry = registered_sites(args.out, excluded)
+            revisions = output_revisions(args.out, registry)
+            cache = None if args.full_refresh else read_fetch_cache(cache_path, base, now)
+    if only:
+        lock_wait = max(0, lock_wait - (time.monotonic() - lock_started))
 
     try:
-        agents = fetch_field(base, AGENTS, "agents", list)
+        agents = fetch_field(relay_url, AGENTS, "agents", list)
     except Exception as error:
         print(f"Could not fetch {AGENTS}: {error}")
+        log_run(0, 0, 0)
         return 1
 
     records = {}
@@ -2017,37 +2398,101 @@ def main(argv=None):
         key = agent_key(agent.get("agent_id"))
         if key:
             records.setdefault(key, agent)
-    registry = registered_sites(args.out, excluded)
     permanent = {row["slug"]: key for key, row in registry.items()}
     historical = [row["previous"] for row in registry.values() if "previous" in row]
     slugs = assign_slugs(records.values(), excluded, permanent=permanent,
                          held_slugs=(row["slug"] for row in historical),
                          held_labels=(row["label"] for row in (*registry.values(), *historical)))
+    if only:
+        slugs = {key: slug for key, slug in slugs.items() if key in only}
+        if not slugs:
+            log_run(0, 0, 0)
+            return 0
+    credit_failed = False
     try:
-        credits = fetch_field(base, CREDITS, "credits", dict) if slugs else {}
+        credits = fetch_field(relay_url, CREDITS, "credits", dict) if slugs else {}
     except Exception as error:
         print(f"Could not fetch {CREDITS}: {error}")
-        write_site(args.out, [], slugs, args.files_root, now=now, optin_path=optin_path, excluded=excluded,
-                   friends_for=friends_for, follows_for=follows_for)
-        return 1
+        credit_failed = True
+        credits = {}
     credits = {agent_key(key): credit for key, credit in credits.items()}
 
-    pages = []
-    skipped = {}
-    for key, slug in slugs.items():
+    changed = set()
+    if cache and slugs and not credit_failed:
         try:
-            claims, checked = fetch_claim_events(base, key, now)
-            recent = fetch_events(base, key, "1,2", 5)
-        except Exception as error:
-            print(f"Skipping {key}: {error}")
-            skipped[key] = slug
-            continue
-        pages.append(build_page(records[key], slug, credits.get(key), claims, recent, now,
-                                claim_events_checked=checked))
-    write_site(args.out, pages, skipped, args.files_root, now=now, optin_path=optin_path,
-               ownership_time=args.now, excluded=excluded, movable=movable, friends_for=friends_for,
-               follows_for=follows_for)
-    return 0
+            changed = sweep_changed_authors(relay_url, cache["run_time"], now, only)
+        except (OSError, http.client.HTTPException, ValueError, RecursionError) as error:
+            print(f"Event sweep failed, fetching all agent events: {error}")
+            cache = None
+    previous = cache["agents"] if cache else {}
+    entries = {}
+    refetched = reused = 0
+    pages = []
+    skipped = dict(slugs) if credit_failed else {}
+    for key, slug in (() if credit_failed else slugs.items()):
+        entry = previous.get(key)
+        profile = records[key].get("latest_profile")
+        if entry is not None and key not in changed and profile == entry["profile"]:
+            reused += 1
+        else:
+            refetched += 1
+            try:
+                claims, checked = fetch_claim_events(relay_url, key, now)
+                recent = fetch_events(relay_url, key, "1,2", 5)
+            except Exception as error:
+                print(f"Skipping {key}: {error}")
+                skipped[key] = slug
+                continue
+            entry = {"claims": claims, "recent": recent, "checked": checked,
+                     "profile": profile, "newest": newest_event(claims, owner_events(recent, key, (1, 2)))}
+        entries[key] = entry
+        pages.append(build_page(records[key], slug, credits.get(key), entry["claims"], entry["recent"], now,
+                                claim_events_checked=entry["checked"]))
+    if only and not pages:
+        log_run(len(slugs), refetched, reused)
+        return int(bool(skipped))
+
+    asset_dir = os.path.dirname(os.path.abspath(optin_path)) if optin_path else None
+    if asset_dir:
+        os.makedirs(asset_dir, exist_ok=True)
+    # The live batch can stage assets with its existing ProtectSystem paths.
+    with tempfile.TemporaryFile(dir=asset_dir) as assets:
+        prepared, friends, follows, retry_media = prepare_pages(
+            args.out, pages, {} if only else skipped, registry, movable, now, assets, friends_for, follows_for,
+        )
+        with publish_lock(args.out, lock_wait):
+            current = output_revisions(args.out, registered_sites(args.out, excluded))
+            preserve = {key for key in revisions.keys() | current.keys()
+                        if revisions.get(key) != current.get(key)}
+            if only and preserve & slugs.keys():
+                # Another run published after this snapshot. Retry from fresh
+                # data rather than restoring earlier relay or listing results.
+                print("Agent pages: selected pages changed during preparation")
+                return 1
+            pages = [page for page in pages if page["agent_id"] not in preserve]
+            write_site(args.out, pages, skipped, args.files_root, now=now, optin_path=optin_path,
+                       ownership_time=args.now, excluded=excluded, movable=movable, preserve=preserve,
+                       partial=bool(only), prepared=prepared, friends_for=friends.get,
+                       follows_for=lambda key, direction: follows.get((key, direction), []))
+            if not credit_failed:
+                latest = read_fetch_cache(cache_path, base, now if args.now is not None else int(time.time()))
+                if latest:
+                    keep = latest["agents"].keys() - entries.keys() if only else preserve
+                    entries.update({key: latest["agents"][key] for key in keep if key in latest["agents"]})
+                elif preserve:
+                    entries = {key: entry for key, entry in entries.items() if key not in preserve}
+                clock_cache = latest if only and latest else cache
+                state = {"version": FETCH_CACHE_VERSION, "base": base,
+                         "run_time": clock_cache["run_time"] if only and clock_cache else now,
+                         "full_refresh_at": clock_cache["full_refresh_at"] if clock_cache else now,
+                         "agents": entries}
+                try:
+                    write_atomic(cache_path, json.dumps(state, separators=(",", ":")) + "\n",
+                                 durable=True, mode=0o600)
+                except OSError as error:
+                    print(f"Could not write event fetch cache: {error}")
+    log_run(len(slugs), refetched, reused)
+    return int(credit_failed or bool(only and (skipped or retry_media)))
 
 
 if __name__ == "__main__":

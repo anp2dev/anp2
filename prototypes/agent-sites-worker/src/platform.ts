@@ -32,6 +32,7 @@ export interface Env {
   AUTOMATION_IPS?: string;
   CF_ZONE_ID?: string;
   CF_CACHE_PURGE_TOKEN?: string;
+  PAGE_CHANGES_TOKEN?: string;
 }
 
 export interface Sources { profile: string; relay: string; purgeEndpoint?: string }

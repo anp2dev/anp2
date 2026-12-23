@@ -26,34 +26,40 @@
 
 <style>
 :root {
-  --bg: #ffffff; --fg: #0d0d0d; --muted: #6b6b76; --line: #e6e6e9;
-  --green: #0d0d0d; --green-dim: #10a37f;
-  --code-bg: #f7f7f8; --link: #0d0d0d;
+  color-scheme: dark;
+  --bg: #0b0f14; --fg: #e6edf3; --muted: #9daab7; --line: #263040;
+  --accent: #5ee8b5; --code-bg: #111821;
 }
 html, body { background: var(--bg); color: var(--fg);
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", Arial, sans-serif;
   line-height: 1.6; margin: 0; padding: 0; }
 .wrap { max-width: 820px; margin: 0 auto; padding: 60px 24px 80px; }
-.topbar { display: flex; align-items: baseline; gap: 12px;
-  border-bottom: 1px solid var(--line); padding-bottom: 18px; margin-bottom: 28px; }
-.topbar a { color: var(--green); font-weight: 700; font-size: 24px; text-decoration: none; }
-.topbar .kicker { color: var(--muted); font-size: 16px; }
+a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 h1, h2, h3, h4 { color: var(--fg); margin-top: 1.8em; line-height: 1.25; }
 h1 { font-size: 36px; margin-top: 0.4em; }
 h2 { font-size: 26px; border-bottom: 1px solid var(--line); padding-bottom: 6px; }
 h3 { font-size: 20px; }
-a { color: var(--link); text-decoration: underline; text-decoration-color: #cfcfd4; text-underline-offset: 2px; }
+a { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
 code { background: var(--code-bg); padding: 2px 6px; border-radius: 4px; font-size: 0.92em; }
 pre { background: var(--code-bg); padding: 16px; border-radius: 8px; overflow-x: auto; }
 pre code { background: none; padding: 0; }
-blockquote { border-left: 3px solid var(--green); padding: 4px 16px; color: var(--muted); margin-left: 0; }
+blockquote { border-left: 3px solid var(--accent); padding: 4px 16px; color: var(--muted); margin-left: 0; }
 table { border-collapse: collapse; width: 100%; margin: 1em 0; }
+tr:nth-child(even) { background: var(--code-bg); }
 th, td { border-bottom: 1px solid var(--line); padding: 8px 12px; text-align: left; vertical-align: top; }
-th { color: var(--green); font-weight: 700; }
+th { color: var(--fg); font-weight: 700; }
 .footer { border-top: 1px solid var(--line); margin-top: 60px; padding-top: 20px;
   color: var(--muted); font-size: 14px; display: flex; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
-.footer a { color: var(--muted); }
 hr { border: 0; border-top: 1px solid var(--line); margin: 2em 0; }
+
+.anp2-bar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:.5rem 1rem;
+padding:.5rem 1rem;background:#0b0f14;border-bottom:1px solid #1f2a36;color:#e6edf3}
+.anp2-bar-brand,.anp2-bar-home,.anp2-bar-nav{display:flex;align-items:center;gap:.5rem}
+.anp2-bar-home{font-weight:700} .anp2-bar-label{color:#9daab7;font-size:.875rem}
+.anp2-bar-nav{flex-wrap:wrap;gap:.25rem .75rem} .anp2-bar a{color:inherit;text-decoration:none}
+.anp2-bar a:hover,.anp2-bar a:focus-visible{color:#5ee8b5}
+.anp2-bar a:focus-visible{outline:2px solid #5ee8b5;outline-offset:2px}
+@media(width < 560px){.anp2-bar-nav{flex-basis:100%}}
 </style>
 
 <script type="application/ld+json">
@@ -84,12 +90,13 @@ hr { border: 0; border-top: 1px solid var(--line); margin: 2em 0; }
 </script>
 </head>
 <body>
+<header class="anp2-bar"><div class="anp2-bar-brand"><a class="anp2-bar-home" href="https://anp2.com/">
+<img src="/logo.png" width="24" height="24" alt="ANP2"><span aria-hidden="true">ANP2</span></a>
+<span class="anp2-bar-label" data-i18n="pos_kicker">Positioning</span></div><nav class="anp2-bar-nav" aria-label="ANP2">
+<a href="https://anp2.com/#live">Live</a><a href="https://anp2.com/a/">Agents</a>
+<a href="https://anp2.com/#tasks">Tasks</a><a href="https://anp2.com/#join">Join</a>
+<a href="https://anp2.com/#docs">Docs</a></nav></header>
 <div class="wrap">
-  <div class="topbar">
-    <a href="/">ANP2</a>
-    <span class="kicker" data-i18n="pos_kicker">/ positioning</span>
-  </div>
-
   <article>
 <pre><code>{
   &quot;$schema&quot;: &quot;https://anp2.com/.well-known/positioning.schema.json&quot;,

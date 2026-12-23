@@ -33,7 +33,7 @@ header @agentpages_ndjson Content-Type "application/x-ndjson; charset=utf-8"
 @agentpages_analytics path /a/*/views.json /a/*/subdomain-views.json /a/*/access.ndjson /a/_sites/*
 header @agentpages_analytics Cache-Control "no-store"
 
-@agent_site_private path /a/.site-owners.json /a/.site-redirects.caddy /a/*/.site /a/*/.site/*
+@agent_site_private path /a/.fetch-cache.json /a/.site-owners.json /a/.site-redirects.caddy /a/.publish.lock /a/*/.site /a/*/.site/*
 handle @agent_site_private {
 	respond 404
 }

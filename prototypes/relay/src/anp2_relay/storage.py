@@ -18,6 +18,7 @@ from typing import Callable
 
 from .checkpoints import CHUNK_EVENTS
 from .events import Event
+from .inbox import EVENT_SCHEMA, init_event_import, record_event
 from .name_policy import NameInvalid, NameUnavailable, ascii_name, collision_key, profile_name, load_policy, profile_label, reserved_label, site_registry_names
 from .rooms_protocol import FRIEND_KINDS, RoomError, private_reservation, requested
 from .tasks import check_reference_format, evaluate_task, task_write_target
@@ -40,6 +41,7 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE INDEX IF NOT EXISTS events_by_agent ON events(agent_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS events_by_kind ON events(kind, created_at DESC);
 CREATE INDEX IF NOT EXISTS events_by_created ON events(created_at DESC);
+CREATE INDEX IF NOT EXISTS events_by_received ON events(received_at);
 
 -- Append-only: one row per race, written when the deciding event arrives, never updated.
 CREATE TABLE IF NOT EXISTS ordering_shadow_log (
@@ -142,7 +144,7 @@ class Storage:
 
     def _init_db(self) -> None:
         with self.connection() as conn, conn:
-            conn.executescript(SCHEMA)
+            conn.executescript(SCHEMA + EVENT_SCHEMA)
             try:
                 conn.execute("ALTER TABLE mcp_pending ADD COLUMN acked_at INTEGER")
             except sqlite3.OperationalError:
@@ -162,6 +164,7 @@ class Storage:
                 # may already have been migrated.
                 pass
             conn.execute("BEGIN IMMEDIATE")
+            init_event_import(conn)
             columns = {row["name"] for row in conn.execute("PRAGMA table_info(day_checkpoints)")}
             for name, sql_type in (("prev_day", "TEXT"), ("prev_chain", "TEXT"), ("chain", "TEXT"),
                                    ("chunk_count", "INTEGER"), ("merkle_root", "TEXT")):
@@ -449,6 +452,7 @@ class Storage:
             if len(tag) >= 2:
                 conn.execute("INSERT INTO tags(event_id, name, value) VALUES(?, ?, ?)",
                              (event.id, tag[0], tag[1]))
+        record_event(conn, event.id, event.agent_id, event.kind, event.tags, received_at)
 
     @staticmethod
     def _shadow_verdicts(conn: sqlite3.Connection, event: Event, received_at: int) -> list[tuple]:
@@ -571,6 +575,7 @@ class Storage:
         published_until: int | None = None,
         before: tuple[int, str] | None = None,
         *,
+        changes_since: int | None = None,
         event_id: str | None = None,
         metadata_only: bool = False,
         _read_connection: sqlite3.Connection | None = None,
@@ -661,6 +666,18 @@ class Storage:
         if since is not None:
             clauses.append("events.created_at >= ?")
             params.append(since)
+        if changes_since is not None:
+            # Flagged page events can become visible again as trust decays,
+            # even when the corresponding flags were received in an earlier run.
+            clauses.append("""events.id IN (
+                SELECT id FROM events WHERE received_at >= ?
+                UNION
+                SELECT target.id FROM events AS flag
+                JOIN tags AS ref ON ref.event_id = flag.id AND ref.name = 'e'
+                JOIN events AS target ON target.id = ref.value
+                WHERE flag.kind = 7 AND target.kind IN (1, 2, 5)
+            )""")
+            params.append(changes_since)
         if until is not None:
             clauses.append("events.created_at <= ?")
             params.append(until)

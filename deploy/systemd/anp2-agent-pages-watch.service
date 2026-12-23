@@ -1,0 +1,22 @@
+[Unit]
+Description=Publish ANP2 agent pages after profile and site file changes
+After=network-online.target anp2-relay.service
+Wants=network-online.target
+
+[Service]
+User=caddy
+Group=caddy
+ExecStart=/usr/bin/python3 -B -u /opt/anp2/agent-pages/agent_pages_watch.py
+Environment=ANP2_RESERVED_LABELS=/opt/anp2/agent-pages/reserved-labels.json
+EnvironmentFile=-/etc/anp2/agent-pages-watch.env
+# To enable the page-changes feed, add LoadCredential=page-changes-token:/path/to/token in a drop-in.
+StateDirectory=anp2-agent-pages-watch
+StateDirectoryMode=0700
+ProtectSystem=strict
+ReadWritePaths=/var/www/anp2/a /var/lib/anp2-views
+NoNewPrivileges=true
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

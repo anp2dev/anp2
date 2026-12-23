@@ -1,12 +1,15 @@
+import argparse
 import ast
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timezone
 import io
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -62,6 +65,108 @@ def fixture():
         "components": {"schemas": {"Checkpoint": {"type": "object"}}},
     }
     return curated, live
+
+
+FULL_INTRO = b"# Extended reference\r\n\r\nRefreshed 2026-06-10 UTC.\r\n\r\n---\r\n\r\n"
+FULL_DOC = b"## Guide\nSource: https://anp2.com/guide.md\n\n"
+FULL_CARD = b"\n\n---\n\n## Agent card\nSource: https://anp2.com/.well-known/agent-card.json\n\n"
+FULL_WRITING = "## Writing — deep dives\r\nCurated writing.\r\n\r\n- Final line".encode()
+FULL_GUIDE = (b"Old guide\n\n---\n\n## Inside the guide\n\nText after the rule.\n\n"
+              b"````markdown\n```\n\n---\n\n## Example\nSource: https://anp2.com/example.md\n\n"
+              b"## Writing\nExample text\n````")
+FULL_JSON = b'```json\n{"name": "Old card"}\n```'
+FULL_ORIGINAL = FULL_INTRO + FULL_DOC + FULL_GUIDE + FULL_CARD + FULL_JSON + b"\n\n" + FULL_WRITING
+
+
+class RecentChangesTests(unittest.TestCase):
+    def test_skips_rejected_subjects_and_logs_only_the_hashes(self):
+        log = ("aaaaaaa 2026-12-20 Add relay checkpoint\n"
+               "0500e36 2026-12-19 Relay: human-readable conversation page\n"
+               "bbbbbbb 2026-12-18 Add \u65e5\n"
+               "ccccccc 2026-12-17 Keep older change\n")
+        stderr = io.StringIO()
+        with patch.object(refresh.subprocess, "check_output", return_value=log), redirect_stderr(stderr):
+            changes = refresh.recent_changes(refresh.ROOT)
+        self.assertEqual(changes, [
+            {"date": "2026-12-20", "commit": "aaaaaaa", "summary": "Add relay checkpoint"},
+            {"date": "2026-12-17", "commit": "ccccccc", "summary": "Keep older change"},
+        ])
+        self.assertEqual(stderr.getvalue(), "".join(f"relay changes: skipped {commit}: subject fails the text check\n"
+                                                     for commit in ("0500e36", "bbbbbbb")))
+
+
+class LlmsFullTests(unittest.TestCase):
+    def test_refresh_preserves_framing_and_only_dates_a_change(self):
+        guide = FULL_GUIDE.replace(b"Old guide", b"New guide for an operator")
+        card = b'{"name": "New card"}'
+        expected = (FULL_INTRO.replace(b"2026-06-10", b"2026-12-22") + FULL_DOC + guide + FULL_CARD
+                    + FULL_JSON.replace(b'{"name": "Old card"}', card) + b"\n\n" + FULL_WRITING)
+        with patch.object(refresh, "fetch", side_effect=[guide + b"\n", card, guide, card]) as fetch, \
+                patch.object(refresh, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2026, 12, 22, tzinfo=timezone.utc)
+            result = refresh.refresh_llms_full(FULL_ORIGINAL)
+            self.assertEqual(result, expected)
+            clock.now.return_value = datetime(2026, 12, 23, tzinfo=timezone.utc)
+            self.assertEqual(refresh.refresh_llms_full(result), expected)
+        self.assertEqual(fetch.call_args_list, [
+            call(refresh.ORIGIN + "/guide.md"), call(refresh.ORIGIN + "/.well-known/agent-card.json"),
+        ] * 2)
+
+    def test_individual_fetch_failures_keep_the_old_document(self):
+        for failure, message in ((OSError("offline"), "offline"), (b" \r\n", "empty response"),
+                                 (b"\xff", "invalid start byte"), (b"\x00", "non-text bytes")):
+            with self.subTest(failure=failure), patch.object(
+                refresh, "fetch", side_effect=[failure, b'{"name": "New card"}'],
+            ), redirect_stderr(io.StringIO()) as stderr:
+                result = refresh.refresh_llms_full(FULL_ORIGINAL)
+                self.assertIn(FULL_GUIDE + FULL_CARD, result)
+                self.assertIn(b'```json\n{"name": "New card"}\n```', result)
+                self.assertIn(f"kept {refresh.ORIGIN}/guide.md:", stderr.getvalue())
+                self.assertIn(message, stderr.getvalue())
+                self.assertEqual(len(stderr.getvalue().splitlines()), 1)
+
+    def test_keeps_trailing_document_lines_and_supports_an_unfenced_card(self):
+        card = b'{"name": "New card"}\n\n\n'
+        original = FULL_ORIGINAL.replace(FULL_JSON + b"\n\n", b'{"name": "Old card"}\n')
+        with patch.object(refresh, "fetch", side_effect=[FULL_GUIDE, card] * 2):
+            result = refresh.refresh_llms_full(original)
+            self.assertTrue(result.endswith(card + b"\n" + FULL_WRITING))
+            self.assertEqual(refresh.refresh_llms_full(result), result)
+
+    def test_outside_origin_is_never_fetched(self):
+        original = FULL_ORIGINAL.replace(b"https://anp2.com/guide.md", b"https://anp2.com.example/guide.md")
+        with patch.object(refresh, "fetch", return_value=b'{"name": "Old card"}') as fetch, \
+                redirect_stderr(io.StringIO()) as stderr:
+            self.assertEqual(refresh.refresh_llms_full(original), original)
+        fetch.assert_called_once_with(refresh.ORIGIN + "/.well-known/agent-card.json")
+        self.assertIn("expected a Source URL", stderr.getvalue())
+        response = io.BytesIO()
+        with self.assertRaisesRegex(ValueError, "redirect leaves"):
+            refresh.SameOriginRedirect().redirect_request(
+                None, response, 302, "Found", {}, "http://anp2.com/guide.md",
+            )
+        self.assertTrue(response.closed)
+
+    def test_rejects_source_layout_changes_and_disallowed_text(self):
+        for replacement, message in (
+            (b"New guide\n\n---\n\n## Another doc\nSource: https://anp2.com/extra.md\n\nText", "Source URLs"),
+            (b"New guide \xe6\x97\xa5", "disallowed text"),
+            (b"New guide " + b"Anpo" + b"ria", "disallowed text"),
+        ):
+            with self.subTest(message=message), patch.object(
+                refresh, "fetch", side_effect=[replacement, b'{"name": "Old card"}'],
+            ), self.assertRaisesRegex(ValueError, message):
+                refresh.refresh_llms_full(FULL_ORIGINAL)
+
+    def test_refuses_to_hide_the_writing_section_inside_a_fence(self):
+        original = FULL_ORIGINAL.replace(FULL_JSON, b'{"name": "Old card"}')
+        for card, message in (
+            (b'```json\n{"name": "New card"}', "missing Writing section"),
+            (b'{"name": "New card"}\n\n## Writing\nInserted text\n\n```', "Writing section changed"),
+        ):
+            with self.subTest(message=message), patch.object(refresh, "fetch", side_effect=[FULL_GUIDE, card]), \
+                    self.assertRaisesRegex(ValueError, message):
+                refresh.refresh_llms_full(original)
 
 
 class BlockTests(unittest.TestCase):
@@ -149,14 +254,25 @@ class RefreshTests(unittest.TestCase):
                 refresh.OPENAPI: refresh.json_bytes(curated),
                 "llms.txt": b"# Original\n\n## Governance\n",
                 "skill.md": b"# Original\n\n## 8. Read the network\n",
+                refresh.LLMS_FULL: FULL_ORIGINAL,
             }
             for path, content in originals.items():
                 (site / path).write_bytes(content)
+            responses = {
+                refresh.LIVE_OPENAPI: refresh.json_bytes(live),
+                refresh.ORIGIN + "/guide.md": FULL_GUIDE.replace(b"Old guide", b"New guide"),
+            }
+
+            def fetch(url):
+                if url == refresh.ORIGIN + "/.well-known/agent-card.json":
+                    raise OSError("agent card fixture unavailable")
+                return responses[url]
+
             with patch.object(refresh, "ROOT", root), patch.object(
-                refresh, "fetch", return_value=refresh.json_bytes(live),
+                refresh, "fetch", side_effect=fetch,
             ), patch.object(refresh, "recent_changes", return_value=history):
                 output = io.StringIO()
-                with redirect_stdout(output):
+                with redirect_stdout(output), redirect_stderr(io.StringIO()) as stderr:
                     self.assertEqual(refresh.main(["--check"]), 1)
                     for path in refresh.FILES:
                         self.assertIn(f"Would update site/{path}", output.getvalue())
@@ -165,10 +281,57 @@ class RefreshTests(unittest.TestCase):
                     saved = {path: (site / path).read_bytes() for path in refresh.FILES}
                     self.assertEqual(refresh.main([]), 0)
                     self.assertEqual(refresh.main(["--check"]), 0)
+                self.assertIn("agent card fixture unavailable", stderr.getvalue())
             self.assertEqual(saved, {path: (site / path).read_bytes() for path in refresh.FILES})
             self.assertEqual(json.loads(saved[refresh.CHANGES]), history)
             self.assertLess(len(saved[refresh.CAPABILITIES]), 4096)
             self.assertIn(b"GET /api/checkpoint/{day}", saved[refresh.CAPABILITIES])
+            self.assertIn(b"New guide", saved[refresh.LLMS_FULL])
+            self.assertIn(FULL_JSON, saved[refresh.LLMS_FULL])
+
+    def test_deploy_failure_alerts_once_and_preserves_exit_code(self):
+        for alert_failure in (None, subprocess.TimeoutExpired("test-notifier", 60)):
+            with self.subTest(alert_failure=alert_failure):
+                local = {path: FULL_ORIGINAL for path in refresh.FILES}
+                args = argparse.Namespace(check=False, deploy=True)
+                alert = Mock(side_effect=alert_failure)
+                with patch.object(refresh.argparse.ArgumentParser, "parse_args", return_value=args), \
+                        patch.object(refresh, "read_optional", side_effect=local.values()), \
+                        patch.object(refresh, "fetch", return_value=b"{}"), \
+                        patch.object(refresh, "recent_changes", return_value=[]), \
+                        patch.object(refresh, "build_outputs", return_value=(local.copy(), "")), \
+                        patch.object(refresh, "refresh_llms_full", return_value=FULL_ORIGINAL), \
+                        patch.object(refresh, "deploy", side_effect=ValueError("simulated failure")) as deploy, \
+                        redirect_stderr(io.StringIO()) as stderr:
+                    self.assertEqual(refresh.main([], alert=alert), 2)
+                deploy.assert_called_once_with(refresh.ROOT, local, local, "")
+                alert.assert_called_once()
+                self.assertIn("simulated failure", stderr.getvalue())
+                self.assertEqual("could not be delivered" in stderr.getvalue(), alert_failure is not None)
+
+    def test_malformed_bundle_still_deploys_the_other_files(self):
+        alert = Mock()
+        local = {path: FULL_ORIGINAL for path in refresh.FILES}
+        with patch.object(refresh, "read_optional", side_effect=lambda path: FULL_ORIGINAL), \
+                patch.object(refresh, "fetch", return_value=b"{}"), \
+                patch.object(refresh, "recent_changes", return_value=[]), \
+                patch.object(refresh, "build_outputs", return_value=(local.copy(), "")), \
+                patch.object(refresh, "refresh_llms_full", side_effect=ValueError("bad bundle")), \
+                patch.object(refresh, "deploy") as deploy, redirect_stderr(io.StringIO()):
+            self.assertEqual(refresh.main(["--deploy"], alert=alert), 2)
+        deploy.assert_called_once()
+        alert.assert_called_once()
+
+    def test_deploy_accepts_a_live_file_equal_to_the_repository_copy(self):
+        baseline = {"local_sha256": refresh.checksum(b"old"), "live_sha256": refresh.checksum(b"old")}
+        self.assertEqual(refresh.deploy_content(
+            refresh.LLMS_FULL, b"synced", b"wanted", b"synced", baseline, ""), b"wanted")
+
+    def test_check_failure_does_not_alert(self):
+        alert = Mock()
+        with patch.object(refresh, "read_optional", return_value=None), redirect_stderr(io.StringIO()):
+            self.assertEqual(refresh.main(["--check"], alert=alert), 2)
+        alert.assert_not_called()
 
     def test_deploy_preserves_live_edits_across_updates(self):
         path = "llms.txt"
@@ -185,8 +348,9 @@ class RefreshTests(unittest.TestCase):
         self.assertEqual(next_merge, live.replace(b"Old", b"Later"))
 
     def test_deploy_refuses_unmergeable_drift(self):
-        with self.assertRaisesRegex(ValueError, "no AUTO block"):
-            refresh.deploy_content(refresh.OPENAPI, b"old", b"new", b"edited", {}, "")
+        for path in (refresh.OPENAPI, refresh.LLMS_FULL):
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, "no AUTO block"):
+                refresh.deploy_content(path, b"old", b"new", b"edited", {}, "")
 
 
 if __name__ == "__main__":

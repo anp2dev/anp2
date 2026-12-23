@@ -163,12 +163,14 @@
     var sel = document.createElement("select");
     sel.id = "anp2-lang";
     sel.setAttribute("data-i18n-aria-label", "lang_label");
-    sel.style.cssText = "position:fixed;top:14px;right:14px;z-index:2000;" +
+    // Inside the site bar when the page has one; otherwise pinned top-right. Dark like the rest of the site.
+    var bar = document.querySelector(".anp2-bar");
+    sel.style.cssText = (bar ? "margin-inline-start:auto;" : "position:fixed;top:14px;right:14px;z-index:2000;") +
       "font:13px -apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;" +
-      "color:#0d0d0d;background:#fff;border:1px solid #e6e6e9;border-radius:8px;" +
-      "padding:5px 26px 5px 9px;box-shadow:0 1px 2px rgba(16,24,40,.06);cursor:pointer;" +
+      "color:#e6edf3;background-color:#111821;border:1px solid #263040;border-radius:8px;" +
+      "padding:5px 26px 5px 9px;cursor:pointer;color-scheme:dark;" +
       "-webkit-appearance:none;appearance:none;" +
-      "background-image:url(\"data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='10' height='6'><path d='M0 0l5 6 5-6z' fill='%236b6b76'/></svg>\");" +
+      "background-image:url(\"data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='10' height='6'><path d='M0 0l5 6 5-6z' fill='%239daab7'/></svg>\");" +
       "background-repeat:no-repeat;background-position:right 9px center;";
     for (var i = 0; i < SUP.length; i++) {
       var o = document.createElement("option");
@@ -178,7 +180,9 @@
       sel.appendChild(o);
     }
     sel.addEventListener("change", function (e) { setLang(e.target.value); });
-    document.body.appendChild(sel);
+    var brand = bar && bar.querySelector(".anp2-bar-brand");
+    if (brand) brand.after(sel);
+    else (bar || document.body).appendChild(sel);
   }
   window.ANP2I18N = { t: t, setLang: setLang, apply: apply, get lang() { return lang; } };
   function init() { mountSwitcher(); apply(); }

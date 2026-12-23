@@ -19,6 +19,7 @@ Capability: verify.result.basic
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -42,6 +43,110 @@ REQUEST_LOOKBACK_SEC = 86400  # but pre-fetch kind-50s for the last 24h
 CAPABILITY = "verify.result.basic"
 TARGET_CAP = "transform.text.demo"
 TRANSLATION_RULE = "translation-plausibility-v2"
+VERIFIED_CHECKS = [
+    "request and result event kinds",
+    "delivery references",
+    "non-empty source text",
+    "non-empty text output",
+    "output letter requirements",
+    "untranslated copies",
+    "refusal patterns",
+    "different source and target languages",
+    "target-language script and word cues",
+    "length bounds",
+    "french-to-english phrase or cognate cues (reported, not used to fail)",
+    "french-to-english negation cues (reported, not used to fail)",
+]
+CHECK_CATALOG_VERSION = "translation-checks-v1"
+CHECK_CATALOG = [
+    *VERIFIED_CHECKS,
+    "translation meaning",
+    "fluency",
+    "completeness against the source",
+]
+
+
+def concrete_remainder(items: list[str]) -> list[str]:
+    if not items:
+        raise ValueError("not_checked must contain at least one item")
+
+    placeholders = {
+        "", "none", "n/a", "na", "nothing", "-", "everything else",
+        "other", "others", "etc", "etc.", "unknown",
+    }
+    checked = {item.strip().lower() for item in VERIFIED_CHECKS}
+    seen = set()
+    for item in items:
+        normalized = item.strip().lower()
+        if normalized in placeholders:
+            raise ValueError(f"not_checked item must be concrete: {item!r}")
+        if normalized in checked:
+            raise ValueError(f"not_checked item is already checked: {item!r}")
+        if normalized in seen:
+            raise ValueError(f"duplicate not_checked item: {item!r}")
+        seen.add(normalized)
+    return items
+
+
+def derive_not_checked(catalog: list[str], checked: list[str]) -> list[str]:
+    seen = set()
+    for item in catalog:
+        normalized = " ".join(item.split()).casefold()
+        if normalized in seen:
+            raise ValueError(f"duplicate check catalog item: {item!r}")
+        seen.add(normalized)
+
+    for item in checked:
+        if item not in catalog:
+            raise ValueError(f"checked item is missing from the catalog: {item!r}")
+
+    return concrete_remainder([item for item in catalog if item not in checked])
+
+
+NOT_CHECKED = derive_not_checked(CHECK_CATALOG, VERIFIED_CHECKS)
+RULE_THRESHOLDS = {
+    "dominant_script_fraction": 0.7,
+    "standalone_cue_word_count": 1,
+    "min_source_cues": 2,
+    "target_cues_for_source_match": 0,
+    "max_normalized_output_chars": 2000,
+    "empty_output_alnum_count": 0,
+    "single_latin_output_alnum_count": 1,
+    "cjk_target_length_divisor": 6,
+    "default_length_divisor": 3,
+    "cjk_source_length_multiplier": 8,
+    "default_length_multiplier": 4,
+    "min_source_alnum_for_length_floor": 9,
+    "min_source_words_for_length_floor": 3,
+    "min_output_alnum": 1,
+    "min_output_length_ceiling": 12,
+}
+
+
+def rule_digest(rule: str, checked: list[str], not_checked: list[str], thresholds: dict) -> str:
+    payload = json.dumps(
+        {"rule": rule, "checked": checked, "not_checked": not_checked, "thresholds": thresholds},
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    )
+    return "sha256:" + hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+RULE_DIGEST = rule_digest(TRANSLATION_RULE, VERIFIED_CHECKS, NOT_CHECKED, RULE_THRESHOLDS)
+
+
+def check_catalog_digest(version: str, catalog: list[str]) -> str:
+    payload = json.dumps(
+        {"version": version, "checks": catalog},
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    )
+    return "sha256:" + hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+CHECK_CATALOG_DIGEST = check_catalog_digest(CHECK_CATALOG_VERSION, CHECK_CATALOG)
 
 KIND_TASK_REQUEST = 50
 KIND_TASK_RESULT = 52
@@ -262,12 +367,13 @@ def _dominant_script(text: str) -> str | None:
         counts[script] += 1
     # Kana/Hangul identify the script even when most letters are Han.
     letter_count = sum(counts.values())
+    dominant_count = RULE_THRESHOLDS["dominant_script_fraction"] * letter_count
     for script in ("KANA", "HANGUL"):
-        if counts[script] and counts[script] + counts["HAN"] >= 0.7 * letter_count:
+        if counts[script] and counts[script] + counts["HAN"] >= dominant_count:
             return script
     if counts:
         script, count = counts.most_common(1)[0]
-        if count >= 0.7 * letter_count:
+        if count >= dominant_count:
             return script
     return None
 
@@ -277,7 +383,8 @@ def _check_language(input_text: str, output_text: str, source: str, target: str)
         return f"requested source and target languages are both {source}", ""
     output_script = _dominant_script(output_text)
     target_scripts = LANGUAGE_SCRIPTS.get(target)
-    script = f"dominant output script {output_script or 'undetermined'} (70% threshold)"
+    script = (f"dominant output script {output_script or 'undetermined'} "
+              f"({RULE_THRESHOLDS['dominant_script_fraction']:.0%} threshold)")
     if target_scripts:
         script += f", expected {' or '.join(sorted(target_scripts))} for {target}"
     if output_script and target_scripts and output_script not in target_scripts:
@@ -288,8 +395,10 @@ def _check_language(input_text: str, output_text: str, source: str, target: str)
         words = set(re.findall(r"[^\W\d_]+", output_text))
         source_cues = len(words & LATIN_CUES[source])
         target_cues = len(words & LATIN_CUES[target])
-        standalone_cue = len(words) == 1 and words <= STANDALONE_LATIN_CUES[source]
-        multiple_cues = source_cues >= 2 and target_cues == 0
+        standalone_cue = (len(words) == RULE_THRESHOLDS["standalone_cue_word_count"]
+                          and words <= STANDALONE_LATIN_CUES[source])
+        multiple_cues = (source_cues >= RULE_THRESHOLDS["min_source_cues"]
+                         and target_cues == RULE_THRESHOLDS["target_cues_for_source_match"])
         cues = f"{source_cues} {source} and {target_cues} {target} distinct word cues"
         if standalone_cue or multiple_cues:
             detail = "one standalone source-language cue" if standalone_cue else cues
@@ -371,8 +480,9 @@ def verify_translation(
     comparison = _comparison_text(output_text)
     if comparison == _comparison_text(input_text):
         return _failed(f"output equals input after comparison normalization ({len(comparison)} characters)")
-    if len(normalized) > 2000:
-        return _failed(f"output has {len(normalized)} normalized characters (maximum 2000)")
+    max_output_chars = RULE_THRESHOLDS["max_normalized_output_chars"]
+    if len(normalized) > max_output_chars:
+        return _failed(f"output has {len(normalized)} normalized characters (maximum {max_output_chars})")
     lines = "\n".join(" ".join(line.split()).strip("*_`") for line in normalized.splitlines())
     refusal = NON_PERFORMANCE.search(lines.replace("’", "'"))
     if refusal:
@@ -380,25 +490,32 @@ def verify_translation(
 
     in_size = sum(ch.isalnum() for ch in original)
     out_size = sum(ch.isalnum() for ch in normalized)
-    if out_size == 0:
+    if out_size == RULE_THRESHOLDS["empty_output_alnum_count"]:
         return _failed("output contains 0 letters or digits")
     letters = [ch for ch in normalized if ch.isalpha()]
     if not letters:
         return _failed(f"output contains {out_size} digits and 0 letters")
-    if out_size == 1 and _words(normalized) != ("i",) and _dominant_script(normalized) == "LATIN":
+    if (out_size == RULE_THRESHOLDS["single_latin_output_alnum_count"]
+            and _words(normalized) != ("i",) and _dominant_script(normalized) == "LATIN"):
         return _failed("output contains 1 Latin letter (only the English pronoun 'i' is allowed)")
 
     reasons = []
     language_failure, language_summary = _check_language(original, normalized, source, target)
     if language_failure:
         reasons.append(language_failure)
-    min_factor = 6 if target in {"ja", "zh", "ko"} else 3
-    max_factor = 8 if source in {"ja", "zh", "ko"} else 4
+    min_factor = RULE_THRESHOLDS[
+        "cjk_target_length_divisor" if target in {"ja", "zh", "ko"} else "default_length_divisor"
+    ]
+    max_factor = RULE_THRESHOLDS[
+        "cjk_source_length_multiplier" if source in {"ja", "zh", "ko"} else "default_length_multiplier"
+    ]
     # A short source can collapse to one short word ("maintenant" -> "now"), so the
     # lower bound only applies once the source has at least three words.
-    min_size = ((in_size + min_factor - 1) // min_factor
-                if in_size >= 9 and len(_words(original)) >= 3 else 1)
-    max_size = max(12, in_size * max_factor)
+    min_size = RULE_THRESHOLDS["min_output_alnum"]
+    if (in_size >= RULE_THRESHOLDS["min_source_alnum_for_length_floor"]
+            and len(_words(original)) >= RULE_THRESHOLDS["min_source_words_for_length_floor"]):
+        min_size = (in_size + min_factor - 1) // min_factor
+    max_size = max(RULE_THRESHOLDS["min_output_length_ceiling"], in_size * max_factor)
     ratio = f"{out_size / in_size:.2f}" if in_size else "undefined for zero input letters or digits"
     length = (f"length ratio {ratio} ({out_size} output / {in_size} input letters or digits, "
               f"allowed output {min_size}-{max_size})")
@@ -420,7 +537,7 @@ def verify_translation(
         return _failed(*reasons)
     latin = sum(unicodedata.name(ch, "").startswith("LATIN ") for ch in letters)
     passed = [
-        f"Structural checks found non-empty output ({len(normalized)} normalized characters, maximum 2000) "
+        f"Structural checks found non-empty output ({len(normalized)} normalized characters, maximum {max_output_chars}) "
         f"that differs from input and matches no refusal pattern. The output has {latin / len(letters):.0%} "
         f"Latin letters ({latin}/{len(letters)}), {language_summary}. Measured {length}. {MEANING_NOTE}"
     ]
@@ -508,10 +625,12 @@ def _request_translation(request: dict) -> tuple[str, str, str]:
     target = language(("dst_lang", "target_lang", "target_language"), "en")
     if not source and target in LATIN_CUES:
         words = set(re.findall(r"[^\W\d_]+", _normalized(text)))
+        min_source_cues = RULE_THRESHOLDS["min_source_cues"]
+        standalone_word_count = RULE_THRESHOLDS["standalone_cue_word_count"]
         source = next((lang for lang, cues in LATIN_CUES.items()
                        if lang != target and not words & LATIN_CUES[target]
-                       and (len(words & cues) >= 2 or
-                            (len(words) == 1 and words <= STANDALONE_LATIN_CUES[lang]))), "")
+                       and (len(words & cues) >= min_source_cues or
+                            (len(words) == standalone_word_count and words <= STANDALONE_LATIN_CUES[lang]))), "")
     return text, source, target
 
 
@@ -587,7 +706,7 @@ def _already_verified_by_us(
 
 def publish_verdict(agent: Agent, request: dict, result: dict, verdict: str,
                     score: float, reasons: list[str]) -> dict:
-    """Attach the rule version to the signed verdict for season scoring."""
+    """Attach the rule version and its scope to the signed verdict."""
     task_id, result_id = request["id"], result["id"]
     body = {
         "task_id": task_id,
@@ -598,6 +717,14 @@ def publish_verdict(agent: Agent, request: dict, result: dict, verdict: str,
         "evidence_event_ids": [],
         "verifier_kind": "independent",
         "verifier_capability": CAPABILITY,
+        "rule": TRANSLATION_RULE,
+        "checked": VERIFIED_CHECKS,
+        "not_checked": concrete_remainder(NOT_CHECKED),
+        "rule_digest": RULE_DIGEST,
+        "check_catalog": {
+            "version": CHECK_CATALOG_VERSION,
+            "digest": CHECK_CATALOG_DIGEST,
+        },
     }
     tags = [
         ["e", task_id, "root"],
@@ -606,6 +733,8 @@ def publish_verdict(agent: Agent, request: dict, result: dict, verdict: str,
         ["p", result["agent_id"]],
         ["t", CAPABILITY],
         ["verifier_rule", TRANSLATION_RULE],
+        ["verifier_rule_digest", RULE_DIGEST],
+        ["verifier_check_catalog", CHECK_CATALOG_VERSION, CHECK_CATALOG_DIGEST],
     ]
     return agent.publish(KIND_TASK_VERIFY, json.dumps(body, separators=(",", ":")), tags)
 

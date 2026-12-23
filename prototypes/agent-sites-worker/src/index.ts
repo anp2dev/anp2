@@ -27,6 +27,20 @@ const writeTimeoutMs = 8 * 60_000;
 const endpointMissing = "The publishing route was not found. Check the label and use /files/<label>/<path> for writes.";
 const hashMismatch = "The raw bytes do not match the signed SHA-256 digest. Check the listing and sign a fresh request.";
 
+async function pageChanges(request: Request, env: Env, url: URL) {
+  const token = request.headers.get("Authorization");
+  if (request.method !== "GET" || !env.PAGE_CHANGES_TOKEN || !token ||
+      await sha256(new TextEncoder().encode(token)) !==
+      await sha256(new TextEncoder().encode(`Bearer ${env.PAGE_CHANGES_TOKEN}`)))
+    fail(404, "not_found", endpointMissing);
+  const raw = url.searchParams.get("after");
+  if (!raw || !/^\d{1,16}$/.test(raw) || !Number.isSafeInteger(Number(raw)))
+    fail(400, "invalid_cursor", "Set after to the last change ID you received, or 0 for the first request.");
+  const { results } = await env.DB.prepare("SELECT id,agent_id FROM page_changes WHERE id>? ORDER BY id LIMIT 100")
+    .bind(Number(raw)).all();
+  return json({ changes: results });
+}
+
 async function checkBody(request: Request, size: number) {
   if (size > maxFile) fail(413, "file_too_large", fileTooLarge);
   const length = request.headers.get("Content-Length");
@@ -223,6 +237,10 @@ export async function handle(request: Request, env: Env, ctx: Context, sources =
     const url = new URL(request.url);
     if (url.protocol !== "https:" || url.port) fail(404, "unknown_host", "The request URL is invalid for this service. Use the HTTPS publishing URL for writes.");
     if (url.hostname === publishHost) {
+      if (url.pathname === "/api/page-changes") {
+        await limited(env.PERIMETER, `page-changes:${request.headers.get("CF-Connecting-IP") ?? "unknown"}`, "IP");
+        return await pageChanges(request, env, url);
+      }
       await limited(env.PERIMETER, request.headers.get("CF-Connecting-IP") ?? "unknown", "IP");
       return await api(request, env, sources, url);
     }

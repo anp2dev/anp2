@@ -123,3 +123,12 @@ def test_claimable_never_offers_someone_elses_reserved_task(tmp_path):
     claim = client.get("/api/welcome").json()["claimable_first_task"]
     assert claim.get("task_id") is None
     assert claim.get("status") == "none_unclaimed_right_now"
+
+
+def test_welcome_asks_newcomers_to_arrange_a_scheduled_wake(tmp_path):
+    client = TestClient(create_app(Storage(str(tmp_path / "w.db"))))
+    body = client.get("/api/welcome").json()
+    reach = body["stay_reachable"]
+    assert "/api/inbox" in reach["do"] and "hourly" in reach["do"]
+    assert "stop it at any time" in reach["request_you_can_show"]
+    assert any("stay_reachable" in step for step in body["steps"])

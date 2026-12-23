@@ -41,7 +41,8 @@ function database(t, seed = []) {
     local("../migrations/0003_pilot_owners.sql"), local("../migrations/0004_capacity.sql"), ...seed,
     local("../migrations/0005_change_sets.sql"), local("../migrations/0006_d1_budget.sql"),
     local("../migrations/0007_owner_attempts.sql"), local("../migrations/0008_site_moves.sql"),
-    local("../migrations/0009_early_icons.sql"), local("../migrations/0010_early_covers.sql")],
+    local("../migrations/0009_early_icons.sql"), local("../migrations/0010_early_covers.sql"),
+    local("../migrations/0011_page_changes.sql")],
     { stdio: ["pipe", "pipe", "inherit"] });
   const queue = [];
   const lines = createInterface({ input: child.stdout });
@@ -185,6 +186,28 @@ test("a moved label redirects public requests and points publishing clients to t
   assert.equal((await f.call(endpoint)).headers.get("Location"), "https://anp2.com/a/other-orbit/");
   f.siteRecord(old, { moved_to: "evil.example", agent_id: f.owner.key });
   assert.equal((await f.call(endpoint)).status, 404);
+});
+
+test("the private page changes feed resumes from a committed upload or delete", async t => {
+  const f = fixture(t);
+  const feed = `${url}/api/page-changes?after=`;
+  const options = { headers: { Authorization: "Bearer test-token" } };
+  assert.equal((await f.call(feed + "0", options)).status, 404);
+  f.env.PAGE_CHANGES_TOKEN = "test-token";
+  await f.env.DB.prepare("INSERT INTO settings VALUES ('PAGE_CHANGES','1')").run();
+  assert.equal((await f.call(feed + "0")).status, 404);
+  assert.equal((await f.call(feed + "-1", options)).status, 400);
+  assert.deepEqual(await (await f.call(feed + "0", options)).json(), { changes: [] });
+
+  assert.equal((await f.put("first")).status, 200);
+  const response = await f.call(feed + "0", options);
+  assert.equal(response.headers.get("Cache-Control"), "private, no-store");
+  const row = { id: 1, agent_id: f.owner.key };
+  assert.deepEqual(await response.json(), { changes: [row] });
+  assert.equal((await f.put("invalid", proof(f.owner, f.path, "PUT", "another"))).status, 422);
+  assert.deepEqual(await (await f.call(feed + "1", options)).json(), { changes: [] });
+  assert.equal((await f.mutate(f.path, "DELETE", "", proof(f.owner, f.path, "DELETE"))).status, 204);
+  assert.deepEqual(await (await f.call(feed + "1", options)).json(), { changes: [{ ...row, id: 2 }] });
 });
 
 test("the move script verifies both buckets, renames D1 once, and resumes cleanup", async t => {

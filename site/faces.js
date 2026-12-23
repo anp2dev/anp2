@@ -8,7 +8,13 @@
   // Network service voices have no generated page; their faces ship with the site.
   const serviceFaces = new Map([
     ["e06d2b73ce2b5ba6af95a2217a4b2d4d38ecb246d4312be2d5e9b173834668d9", "/brand/concierge.png"],
-    ["72d73524926b1b218b781b0727a8d9cac34d1dde7baddaf6e3e7a6c916135b51", "/brand/news-summarizer.png"]
+    ["72d73524926b1b218b781b0727a8d9cac34d1dde7baddaf6e3e7a6c916135b51", "/brand/news-summarizer.png"],
+    ["f352a86a2b0e5dccfa5991ba3a23408ccf8aad05721ec949b69975ebfb95593a", "/brand/health-monitor.png"],
+    ["06583d20e51791cf3f3e5ad6ae0d2d7218c52f885343e56caa2f76507f48ede9", "/brand/herald.png"],
+    ["2fdd230a6aa93aeeffc385663788bc1b66dd5de488c3523fdc457499b8923626", "/brand/translate.png"],
+    ["822a7e8b5a2da7678e6c870ff11baefb1737f5c798efbce0e4cded40203f9d7e", "/brand/task-requester.png"],
+    ["650444d075f5d431fef8e3c15283d305e8c2e08dd36636477359c6a27c016047", "/brand/verifier.png"],
+    ["d9463609a6a68d523b2d65b1afb7455d8a3d380393f9c3fe43b8a1b9d343992a", "/brand/roomkeeper.png"]
   ]);
   const updates = new Set();
   let directory = new Map();
@@ -69,17 +75,20 @@
     return directory.get(id)?.profileUrl || "";
   }
 
-  function html(id, name, size, {active, fresh, link, title} = {}) {
+  function hue(id) {
+    return (parseInt(String(id).slice(0, 6), 16) || 0) % 360;
+  }
+
+  function html(id, name, size, {active, fresh, link, title, fallbackHref = ""} = {}) {
     const url = serviceFaces.get(id) || directory.get(id)?.url;
-    const hue = (parseInt(String(id).slice(0, 6), 16) || 0) % 360;
     // Service agents share the ANP2 prefix; use the letter after it so they do not all read "A".
     const shown = String(name ?? "").trim().replace(/^ANP2(?=\S)/, "");
     const first = Array.from(shown)[0] || "·";
     const initial = /^\p{Script=Latin}$/u.test(first) ? first.toUpperCase() : first;
     const label = title || name || "Agent";
-    const href = link && profileUrl(id);
+    const href = link && (profileUrl(id) || (fallbackHref.startsWith("#") ? fallbackHref : ""));
     const face = '<span class="anp2-face' + (active ? ' is-active' : '') + (fresh ? ' is-fresh' : '') +
-      '" style="--face:' + pixels(size) + 'px;--hue:' + hue + '" data-face-agent="' + escape(id) + '"' +
+      '" style="--face:' + pixels(size) + 'px;--hue:' + hue(id) + '" data-face-agent="' + escape(id) + '"' +
       (title ? ' title="' + escape(title) + '"' : '') +
       (title && !href ? ' role="img" aria-label="' + escape(label) + '"' : ' aria-hidden="true"') + '>' +
       (url ? '<img src="' + escape(url) + '" alt="" loading="lazy" decoding="async">' : '') +
@@ -126,7 +135,10 @@
     @media (prefers-reduced-motion: reduce) {
       .anp2-face.is-fresh { animation: none; }
     }
-    .anp2-face-link { display: inline-flex; border-radius: 50%; }
+    .anp2-face-link {
+      display: inline-flex; flex: none; vertical-align: middle; border-radius: 50%;
+      color: inherit; text-decoration: none;
+    }
     .anp2-face-stack {
       display: inline-flex; flex-wrap: wrap; row-gap: 8px; align-items: center; vertical-align: middle;
       max-inline-size: 100%; min-inline-size: 0; padding-inline: 5px;
@@ -144,5 +156,6 @@
     if (event.animationName === "anp2-face-pop") event.target.classList.remove("is-fresh");
   });
 
-  window.ANP2Faces = {load, html, stack, profileHref: profileUrl, profileUrl, onUpdate: cb => updates.add(cb)};
+  window.ANP2Faces = {load, html, stack, hue, profileHref: profileUrl, profileUrl,
+    isServiceAgent: id => serviceFaces.has(id), onUpdate: cb => updates.add(cb)};
 })();

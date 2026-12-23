@@ -88,6 +88,8 @@ class VerifierReasonTests(unittest.TestCase):
                     ["e", "task", "root"], ["e", "task", "verify"], ["e", "delivery", "result"],
                     ["p", "provider"], ["t", "verify.result.basic"],
                     ["verifier_rule", "translation-plausibility-v2"],
+                    ["verifier_rule_digest", verifier.RULE_DIGEST],
+                    ["verifier_check_catalog", "translation-checks-v1", verifier.CHECK_CATALOG_DIGEST],
                 ])
                 body = json.loads(content)
                 self.assertEqual(body.pop("reasons"), reasons)
@@ -97,6 +99,12 @@ class VerifierReasonTests(unittest.TestCase):
                     "score": 1.0 if expected == "passed" else 0.0,
                     "evidence_event_ids": [], "verifier_kind": "independent",
                     "verifier_capability": "verify.result.basic",
+                    "rule": "translation-plausibility-v2",
+                    "checked": verifier.VERIFIED_CHECKS,
+                    "not_checked": verifier.NOT_CHECKED,
+                    "rule_digest": verifier.RULE_DIGEST,
+                    "check_catalog": {"version": "translation-checks-v1",
+                                      "digest": verifier.CHECK_CATALOG_DIGEST},
                 })
 
 

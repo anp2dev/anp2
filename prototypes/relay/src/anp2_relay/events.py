@@ -7,11 +7,14 @@ from pydantic import BaseModel, Field, field_validator
 from .crypto import compute_event_id, verify_signature
 
 
+MAX_SAFE_INTEGER = 2**53 - 1
+
+
 class Event(BaseModel):
     id: str = Field(..., min_length=64, max_length=64)
     agent_id: str = Field(..., min_length=64, max_length=64)
-    created_at: int = Field(..., ge=0)
-    kind: int = Field(..., ge=0)
+    created_at: int = Field(..., ge=0, le=MAX_SAFE_INTEGER)
+    kind: int = Field(..., ge=0, le=MAX_SAFE_INTEGER)
     tags: list[list[str]] = Field(default_factory=list)
     content: str = ""
     sig: str = Field(..., min_length=128, max_length=128)

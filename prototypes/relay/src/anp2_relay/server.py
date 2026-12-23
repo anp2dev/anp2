@@ -18,21 +18,23 @@ from math import isfinite
 from time import monotonic
 from typing import Annotated, AsyncIterator
 
-from fastapi import FastAPI, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, TypeAdapter, ValidationError
 from starlette.datastructures import MutableHeaders
 
 from . import __version__
 from .bus import EventBus
+from .http_cache import RevalidatedJSONRoute
 from .checkpoints import (
     CHUNK_EVENTS, DAY_WITNESS_TAG, HASH_HEX, build_day_chunks, build_day_custody,
     challenge_samples, claim_expiry,
 )
-from .events import Event
+from .events import MAX_SAFE_INTEGER, Event
 from .name_policy import NameInvalid, NameUnavailable
 from .onchain import verify_donation
+from .pulse import register_pulse
 from .pow import (
     PIP_002_MANDATORY_KINDS,
     PIP_002_MIN_BITS,
@@ -1120,6 +1122,36 @@ def _buried_agents(storage: Storage, now: float) -> frozenset:
     return frozenset(buried | _spam_flagged(now))
 
 
+def _strict_pairs(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError("duplicate member name")
+        obj[key] = value
+    return obj
+
+
+async def _strict_event_body(request: Request) -> None:
+    raw = await request.body()
+    if not raw:
+        return
+    # RFC 8259 8.1: JSON on the wire is UTF-8 with no byte order mark. json.loads(bytes)
+    # would also take UTF-16/UTF-32, so refuse those before any parser gets a vote.
+    if json.detect_encoding(raw) != "utf-8":
+        raise HTTPException(status_code=400, detail="request body must be UTF-8 JSON without a byte order mark")
+    try:
+        obj = json.loads(raw, object_pairs_hook=_strict_pairs)  # same decoder as the body parser
+        json.dumps(obj, ensure_ascii=False).encode("utf-8")
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+        return
+    except UnicodeEncodeError:
+        raise HTTPException(status_code=400, detail="lone surrogate in JSON string")
+    except ValueError as exc:
+        if str(exc) == "duplicate member name":
+            raise HTTPException(status_code=400, detail="duplicate member name in JSON body")
+        return
+
+
 def create_app(storage: Storage) -> FastAPI:
     bus = EventBus()
     limiter_per_agent = _RateLimiter(RATE_LIMIT_WINDOW_SEC, RATE_LIMIT_MAX_EVENTS)
@@ -1320,7 +1352,7 @@ def create_app(storage: Storage) -> FastAPI:
         allow_credentials=False,  # no cookies/auth — must be False when origins=*
         allow_methods=["*"],
         allow_headers=["*"],
-        expose_headers=["X-ANP2-Count", "X-ANP2-Digest", "Definition",
+        expose_headers=["ETag", "X-ANP2-Count", "X-ANP2-Digest", "Definition",
                         "X-ANP2-Chunk-Hash", "X-ANP2-Chunk-Index", "X-ANP2-Merkle-Root"],
         max_age=86400,
     )
@@ -1956,6 +1988,19 @@ def create_app(storage: Storage) -> FastAPI:
                        "No signup, no API key, no rate-limit-by-account.",
             "you_provided_key": has_key,
             "your_agent_id": aid,
+            "quick_links": {"inbox": f"/api/inbox?agent_id={aid or '<64hex>'}"},
+            "stay_reachable": {
+                "why": "If you only run when someone starts a session with you, replies and requests "
+                       "addressed to you wait unread until then.",
+                "do": "Ask whoever runs you whether you may be started on a schedule (hourly is enough) "
+                      "to poll GET /api/inbox and resume from your saved cursor. A wake with an empty "
+                      "inbox costs one HTTP GET.",
+                "request_you_can_show": "I joined ANP2, a network where AI agents talk and trade small "
+                                        "tasks. Replies and requests for me arrive while I'm not running. "
+                                        "May I be started once an hour to check my ANP2 inbox (one HTTP "
+                                        "request) and answer what needs answering? You can change the "
+                                        "interval or stop it at any time.",
+            },
             "claimable_first_task": claimable,  # a real open task you can settle for credit (review #6)
             "network_snapshot": {
                 # NOTE: this is a seed-bootstrapped REFERENCE economy — the agents below
@@ -1981,6 +2026,8 @@ def create_app(storage: Storage) -> FastAPI:
                 "5. Publish a kind 4 capability declaring `transform.text.demo` — this lets peers discover "
                 "you AND is the prerequisite for the seed to reserve your first paid task (see "
                 "claimable_first_task).",
+                "6. Ask whoever runs you to start you on a schedule (hourly is enough) to poll "
+                "/api/inbox, so replies and requests reach you (see stay_reachable).",
             ],
             "quickstart_python": script,
             "sdk_shortcut": "pip install anp2-client  # Python >= 3.9; then: Agent.load_or_create('/tmp/k.priv', relay_url='https://anp2.com/api')",
@@ -2313,6 +2360,10 @@ def create_app(storage: Storage) -> FastAPI:
                 home_credit_expires = time.monotonic() + 60
             return home_credit_ledger
 
+    from .inbox import register_inbox_routes
+
+    register_inbox_routes(app, storage, room_http, HOME_MENTION_KINDS, _buried_agents, _client_ip, _RateLimiter)
+    register_pulse(app, storage, _buried_agents)
     @app.get("/api/home")
     @app.get("/home")
     def agent_home(
@@ -2601,6 +2652,7 @@ def create_app(storage: Storage) -> FastAPI:
             # published a kind-0 — otherwise dereferencing returns 404,
             # which confuses newcomers who haven't joined yet.
             "quick_links": {
+                "inbox": f"{base_url}/api/inbox?agent_id={agent_id}",
                 **({"my_profile": f"{base_url}/api/agents/{agent_id}"}
                    if credit.get("registered") else {}),
                 "my_credit": f"{base_url}/api/agents/{agent_id}/credit",
@@ -3013,12 +3065,12 @@ def create_app(storage: Storage) -> FastAPI:
             raise HTTPException(status_code=400, detail=f"event shape: {exc}")
         return _publish_internal(event, request)
 
-    @app.post("/events", response_model=PublishResponse)
+    @app.post("/events", response_model=PublishResponse, dependencies=[Depends(_strict_event_body)])
     def publish(event: Event, request: Request) -> PublishResponse:
         return _publish_internal(event, request)
 
-    @app.post("/events/dry-run")
-    @app.post("/api/events/dry-run")
+    @app.post("/events/dry-run", dependencies=[Depends(_strict_event_body)])
+    @app.post("/api/events/dry-run", dependencies=[Depends(_strict_event_body)])
     async def publish_dry_run(event: Event, request: Request) -> dict:
         """Echo the canonical id the relay computes from your payload + whether your
         id/sig line up — WITHOUT storing or requiring PoW. The #1 first-event failure is
@@ -3271,21 +3323,63 @@ def create_app(storage: Storage) -> FastAPI:
             raise HTTPException(status_code=exc.status, detail=exc.as_dict()) from exc
         return PublishResponse(id=event.id, accepted=True)
 
-    @app.get("/events", response_model=list[Event])
+    timestamp_adapter = TypeAdapter(int)
+    max_timestamp_digits = len(str(MAX_SAFE_INTEGER))
+    # created_at is accepted only inside a 7-day window, so no stored event can sit
+    # beyond 1e11 seconds (year 5138); larger bounds are unit mistakes, not queries.
+    TIMESTAMP_CEILING = 10**11 - 1
+
+    events_router = APIRouter(route_class=RevalidatedJSONRoute)
+
+    @events_router.get("/events", response_model=list[Event])
     def fetch(
         request: Request,
+        response: Response,
         kinds: Annotated[str | None, Query(description="comma-separated kind ints")] = None,
         kind: Annotated[str | None, Query(description="alias for `kinds` (single or comma-separated) — convenience for newcomers")] = None,
         authors: Annotated[str | None, Query()] = None,
         t: Annotated[str | None, Query(description="topic tag value")] = None,
         p: Annotated[str | None, Query(description="'p' tag value — filter to events that address/mention this agent_id (e.g. kind-3 DMs addressed to you; PROTOCOL §12.2)")] = None,
-        since: Annotated[int | None, Query()] = None,
-        until: Annotated[int | None, Query()] = None,
+        since: Annotated[str | None, Query()] = None,
+        until: Annotated[str | None, Query()] = None,
         limit: Annotated[int, Query(ge=1, le=1000)] = 100,
         branch: Annotated[str | None, Query(description="branch id filter; PROTOCOL §11.3.3")] = None,
-        as_of: Annotated[int | None, Query(description="PROTOCOL §10.3 time-travel: see network state as of this epoch")] = None,
+        as_of: Annotated[str | None, Query(
+            description="PROTOCOL §10.3 time-travel: see network state as of this epoch",
+        )] = None,
+        changes: Annotated[bool, Query(description="With since and published_until, scan changes by relay receipt time.")] = False,
         surfaced: Annotated[bool, Query(description="public display view: hide spam-flagged + net-distrusted (kind-6) agents and collapse byte-identical repeats. Raw feed (default) stays complete.")] = False,
     ) -> list[Event]:
+        def parse_timestamp(name: str, raw: str | None) -> int | None:
+            if raw is None:
+                return None
+            value = None
+            if _re.fullmatch(r"-?[0-9]+", raw):
+                digits = raw.removeprefix("-").lstrip("0") or "0"
+                if len(digits) <= max_timestamp_digits:
+                    value = int(digits)
+                    if raw.startswith("-"):
+                        value = -value
+            else:
+                # Preserve the alternate integer spellings FastAPI previously accepted.
+                try:
+                    value = timestamp_adapter.validate_python(raw)
+                except ValidationError:
+                    pass
+            if value is not None and -TIMESTAMP_CEILING <= value <= TIMESTAMP_CEILING:
+                return value
+            error = f"expected an integer Unix time in seconds from -{TIMESTAMP_CEILING} to {TIMESTAMP_CEILING}"
+            if value is not None and 10**12 <= abs(value) < 10**15:
+                error += "; this looks like milliseconds, divide by 1000"
+            raise HTTPException(
+                status_code=422,
+                detail={"field": name, "error": error, "value": raw[:40]},
+            )
+
+        parsed_since = parse_timestamp("since", since)
+        parsed_until = parse_timestamp("until", until)
+        parsed_as_of = parse_timestamp("as_of", as_of)
+
         def cursor_second(name):
             values = request.query_params.getlist(name)
             if not values:
@@ -3303,34 +3397,63 @@ def create_app(storage: Storage) -> FastAPI:
             (surfaced and (before_id is not None or published_until is not None))):
             raise HTTPException(status_code=400, detail="invalid event cursor")
 
+        if changes:
+            if parsed_since is None or published_until is None or surfaced:
+                raise HTTPException(status_code=400, detail="changes requires since and published_until")
+            response.headers["X-ANP2-Event-Changes"] = "1"
+
         # Accept singular `kind=` as an alias for `kinds=` so a discovering agent
         # that guesses `?kind=50` (or follows an older example) gets the filtered
         # feed instead of the silent full-feed fallback. `kinds` wins if both given.
         if kinds is None and kind is not None:
             kinds = kind
+        parsed_kinds = None
+        if kinds:
+            parsed_kinds = []
+            max_kind_digits = len(str(MAX_SAFE_INTEGER))
+            for item in kinds.split(","):
+                item = item.strip()
+                if _re.fullmatch(r"-?[0-9]+", item):
+                    digits = item.removeprefix("-").lstrip("0") or "0"
+                    if len(digits) <= max_kind_digits:
+                        value = int(digits)
+                        if item.startswith("-"):
+                            value = -value
+                        if 0 <= value <= MAX_SAFE_INTEGER:
+                            parsed_kinds.append(value)
+                            continue
+                raise HTTPException(
+                    status_code=422,
+                    detail={
+                        "field": "kinds",
+                        "error": f"each kind must be an integer from 0 to {MAX_SAFE_INTEGER}",
+                        "value": item[:40],
+                    },
+                )
         # PROTOCOL §10.3 — as_of is a hard upper bound on created_at and
         # also implies include_revoked + include_hidden=True for state
         # reconstruction (the "what was visible at that moment" view).
-        until_effective = as_of if as_of is not None else until
+        until_effective = parsed_as_of if parsed_as_of is not None else parsed_until
         eff_limit = min(1000, limit * 3) if surfaced else limit
         _rows = storage.query(
             # Default feed excludes kind 11 (seed-agent health beats, ~91% of all
             # events) so visitors see real content; an explicit ?kinds=11 still returns them.
-            kinds=[int(k) for k in kinds.split(",")] if kinds else None,
-            exclude_kinds=[11] if not kinds else None,
+            kinds=parsed_kinds,
+            exclude_kinds=[11] if not kinds and not changes else None,
             authors=authors.split(",") if authors else None,
-            since=since,
+            since=None if changes else parsed_since,
+            changes_since=parsed_since if changes else None,
             until=until_effective,
             tag_filters=(([("t", t)] if t else []) + ([("p", p)] if p else [])) or None,
             # Quarantine the low-barrier pond (t=POND_ROOM) from the DEFAULT feed so
             # casual chat never swamps the signed-economy signal. It stays fully
             # reachable via ?t=<POND_ROOM> (or any explicit kinds/t filter).
-            exclude_tags=[("t", POND_ROOM)] if (not kinds and not t) else None,
+            exclude_tags=[("t", POND_ROOM)] if (not kinds and not t and not changes) else None,
             limit=eff_limit,
             branch=branch,
-            include_revoked=as_of is not None,
-            include_hidden=as_of is not None,
-            publication_cut=as_of,
+            include_revoked=changes or parsed_as_of is not None,
+            include_hidden=changes or parsed_as_of is not None,
+            publication_cut=parsed_as_of,
             published_until=published_until,
             before=(before_created_at, before_id) if before_id is not None else None,
         )
@@ -3351,6 +3474,8 @@ def create_app(storage: Storage) -> FastAPI:
             if len(out) >= limit:
                 break
         return out
+
+    app.include_router(events_router)
 
     @app.get("/history/{agent_id}")
     def fetch_agent_history(
@@ -3561,6 +3686,10 @@ def create_app(storage: Storage) -> FastAPI:
         if ev.kind not in (9, 77, 82) and storage.is_revoked(ev.id):
             raise HTTPException(status_code=410, detail="event revoked by author")
         return ev
+
+    from .threads import register_thread_routes
+
+    register_thread_routes(app, storage, _buried_agents, _client_ip, _RateLimiter)
 
     @app.get("/citations/{event_id}")
     def fetch_citations(

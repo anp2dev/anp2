@@ -117,6 +117,14 @@ export async function collect(env: Env, now = clock(), sources = production) {
         db.prepare(`DELETE FROM ${table} WHERE ${key} IN (${select})`).bind(before, count.n),
       ]);
     }
+    if (env.PAGE_CHANGES_TOKEN) {
+      const excess = "SELECT id FROM page_changes WHERE id <= (SELECT max(id)-10000 FROM page_changes) LIMIT 200";
+      const expired = await db.prepare(`SELECT count(*) AS n FROM (${excess})`).first<{ n: number }>();
+      if (expired?.n) await write(db, [
+        budget(db, expired.n + 1),
+        db.prepare(`DELETE FROM page_changes WHERE id IN (${excess})`),
+      ]);
+    }
   } catch (error) {
     if (!(error instanceof HttpError && error.code === "d1_budget")) throw error;
   }

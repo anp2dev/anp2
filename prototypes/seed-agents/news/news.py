@@ -6,7 +6,7 @@ Every 60 min:
   2. Publish a kind 1 human-readable digest line covering the top 3 headlines
      across sources to room `t:news`.
   3. Publish a kind 5 (knowledge_claim) with the structured items list
-     (`{title, source, link, published, lifecycle, status}`) for downstream
+     (`{title, source, link, published, lifecycle, status, image}`) for downstream
      AI consumers. Lifecycle compares against the last snapshot saved to
      NEWS_ITEMS_STATE (default /var/lib/anp2/news_items_state.json). Each
      item's status is `reported`.
@@ -33,8 +33,12 @@ Robustness:
 
 from __future__ import annotations
 
+import http.client
+import ipaddress
 import json
 import os
+import re
+import socket
 import tempfile
 import time
 import urllib.error
@@ -43,17 +47,32 @@ import xml.etree.ElementTree as ET
 from contextlib import suppress
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from html.parser import HTMLParser
+from queue import Empty, Queue
+from threading import Thread
+from urllib.parse import unquote, urljoin, urlsplit
 
 from anp2_client import Agent
 
 
 AGENT_NAME = "ANP2NewsSummarizer"
 AGENT_KEY = os.environ.get("NEWS_KEY", "/var/lib/anp2/news.priv")
+DECLARE = os.environ.get("ANP2_DECLARE", "1") != "0"
 RELAY_URL = os.environ.get("NEWS_RELAY", "http://127.0.0.1:8000")
 
 HTTP_TIMEOUT = 10.0
 TOTAL_BUDGET_SEC = 30.0
 USER_AGENT = "ANP2-NewsSummarizer/0.1 (https://anp2.com)"
+PREVIEW_TIMEOUT = 6.0
+PREVIEW_BUDGET_SEC = 20.0
+PREVIEW_MAX_BYTES = 512 * 1024
+PREVIEW_REDIRECTS = 10
+# Whole words in the image path only: BBC serves each article's own photo under
+# /ace/branded_news/..., so a bare substring match on "brand" drops real photos.
+GENERIC_IMAGE_PATH = re.compile(
+    r"(?<![a-z0-9])(?:logo|default|placeholder|fallback|favicon|brand|share-default|social-default|"
+    r"og-default|poster-1024x576|apple-touch-icon)(?![a-z0-9])", re.I,
+)
 
 # Persisted recent-set of already-posted headlines, so consecutive hourly
 # digests do not repeat the same lead item.
@@ -99,6 +118,251 @@ def fetch_feed(url: str, deadline: float) -> tuple[bytes | None, str | None]:
         return None, f"URL error: {e.reason}"
     except (TimeoutError, OSError) as e:
         return None, f"network error: {e}"
+
+
+def _web_url(value: str, *, https_only: bool = False):
+    if re.search(r"[\x00-\x20\x7f\\]", value):
+        raise ValueError("invalid URL")
+    url = urlsplit(value)
+    if (url.scheme not in ({"https"} if https_only else {"http", "https"})
+            or not url.hostname or url.username is not None or url.port == 0):
+        raise ValueError("invalid URL")
+    return url
+
+
+class _OpenGraph(HTMLParser):
+    def __init__(self, html: bytes):
+        super().__init__(convert_charrefs=True)
+        self.meta: dict[str, str] = {}
+        self.feed(html.decode("utf-8", errors="replace"))
+        self.close()
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "meta":
+            fields = dict(attrs)
+            name = (fields.get("property") or fields.get("name") or "").strip().lower()
+            value = (fields.get("content") or "").strip()
+            if value and name in {"og:image:secure_url", "og:image", "twitter:image",
+                                  "og:image:width", "og:image:height"}:
+                self.meta.setdefault(name, value)
+
+    def images(self, base: str, *, article: bool):
+        keys = ["og:image:secure_url", "og:image"]
+        if article:
+            keys.append("twitter:image")
+        for key in keys:
+            if value := self.meta.get(key):
+                with suppress(ValueError):
+                    image = urljoin(base, value)
+                    _web_url(image, https_only=article)
+                    if len(image) <= 1000:
+                        yield image
+
+
+class _PreviewResponse(urllib.request.HTTPErrorProcessor):
+    # Handle redirects ourselves before reading anything from the old response.
+    def http_response(self, request, response):
+        return response
+
+    https_response = http_response
+
+
+def _read_preview(url: str, deadline: float) -> tuple[str, bytes]:
+    def remaining():
+        seconds = deadline - time.monotonic()
+        if seconds <= 0:
+            raise TimeoutError
+        return seconds
+
+    def connect_public(address, timeout, source_address):
+        # RSS and redirects can name arbitrary hosts. Connect only to an address
+        # we checked, while keeping the publisher's hostname for HTTP and TLS.
+        host, port = address
+        for _, _, _, _, endpoint in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM):
+            ip = ipaddress.ip_address(endpoint[0])
+            if ip.is_global and not ip.is_multicast:
+                seconds = remaining()
+                with suppress(OSError):
+                    return socket.create_connection((endpoint[0], port), seconds, source_address)
+        raise OSError("public publisher connection unavailable")
+
+    def connection(cls, host, **kwargs):
+        conn = cls(host, **kwargs)
+        conn._create_connection = connect_public
+        return conn
+
+    class HTTP(urllib.request.HTTPHandler):
+        def http_open(self, req):
+            return self.do_open(lambda host, **kwargs: connection(http.client.HTTPConnection, host, **kwargs), req)
+
+    class HTTPS(urllib.request.HTTPSHandler):
+        def https_open(self, req):
+            return self.do_open(lambda host, **kwargs: connection(http.client.HTTPSConnection, host, **kwargs), req)
+
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), HTTP(), HTTPS(), _PreviewResponse())
+    for _ in range(PREVIEW_REDIRECTS + 1):
+        _web_url(url)
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+        with opener.open(req, timeout=remaining()) as response:
+            location = response.headers.get("Location")
+            if response.status in {301, 302, 303, 307, 308} and location:
+                url = urljoin(url, location)
+                continue
+            if response.status != 200 or response.headers.get_content_type() not in {
+                "text/html", "application/xhtml+xml",
+            }:
+                raise ValueError("HTML page unavailable")
+            html = bytearray()
+            while len(html) < PREVIEW_MAX_BYTES:
+                remaining()
+                chunk = response.read1(min(64 * 1024, PREVIEW_MAX_BYTES - len(html)))
+                if not chunk:
+                    break
+                html.extend(chunk)
+            return url, bytes(html)
+    raise ValueError("too many redirects")
+
+
+def fetch_preview(url: str, deadline: float) -> tuple[str, _OpenGraph]:
+    """Bound the entire request, including DNS, redirects, and slow reads."""
+    cutoff = min(deadline, time.monotonic() + PREVIEW_TIMEOUT)
+    result = Queue(maxsize=1)
+
+    def read():
+        try:
+            final_url, html = _read_preview(url, cutoff)
+            result.put((final_url, _OpenGraph(html)))
+        except Exception as error:
+            result.put(error)
+
+    if cutoff <= time.monotonic():
+        raise TimeoutError
+    Thread(target=read, daemon=True).start()
+    try:
+        page = result.get(timeout=max(0, cutoff - time.monotonic()))
+    except Empty:
+        raise TimeoutError from None
+    if isinstance(page, Exception):
+        raise page
+    return page
+
+
+# Agency stock (Getty and similar) illustrates a story without being a photo of it.
+STOCK_IMAGE_PATH = re.compile(
+    r"(?<![a-z0-9])(?:gettyimages|getty-images|shutterstock|istock|istockphoto|adobestock|alamy|"
+    r"stock-photo|depositphotos|dreamstime)(?![a-z])", re.I,
+)
+# A dated upload folder (/2025/06/) older than REUSED_MONTHS is an archive photo reused
+# for a new headline rather than one taken for it.
+UPLOAD_MONTH = re.compile(r"/(20\d\d)/(0[1-9]|1[0-2])/")
+REUSED_MONTHS = 2
+
+
+def _reused_image(path: str, now: datetime | None = None) -> bool:
+    match = UPLOAD_MONTH.search(path)
+    if not match:
+        return False
+    now = now or datetime.now(timezone.utc)
+    age = (now.year - int(match[1])) * 12 + now.month - int(match[2])
+    return age >= REUSED_MONTHS
+
+
+def _known_default(url) -> bool:
+    host = url.hostname.rstrip(".")
+    return (host == "arxiv.org" or host.endswith(".arxiv.org")
+            or (host == "news.ycombinator.com" and url.path.rstrip("/") == "/item"))
+
+
+def _image_key(image: str) -> str:
+    url = urlsplit(image)
+    return url._replace(netloc=url.netloc.lower(), query="", fragment="").geturl()
+
+
+def _default_dimensions(meta: dict[str, str]) -> bool:
+    try:
+        width, height = (int(meta[f"og:image:{size}"]) for size in ("width", "height"))
+    except (KeyError, ValueError):
+        return False
+    return min(width, height) < 300 or width == height <= 640
+
+
+def _preview_image(article_url, deadline, home_images, daily_cache):
+    article = _web_url(article_url)
+    if _known_default(article):
+        return None, "known publisher default"
+    final_url, page = fetch_preview(article_url, deadline)
+    publisher = _web_url(final_url)
+    if _known_default(publisher):
+        return None, "known publisher default after redirect"
+    image = next(page.images(final_url, article=True), None)
+    if image is None:
+        return None, "no valid HTTPS image"
+    image_path = unquote(urlsplit(image).path)
+    if GENERIC_IMAGE_PATH.search(image_path):
+        return None, "generic image path"
+    if STOCK_IMAGE_PATH.search(image_path):
+        return None, "stock photo"
+    if _reused_image(image_path):
+        return None, "image uploaded long before this run"
+    if _default_dimensions(page.meta):
+        return None, "generic image dimensions"
+
+    host = publisher.netloc.lower()
+    if publisher.path in {"", "/"} and not publisher.query:
+        homepage_images = [_image_key(value) for value in page.images(final_url, article=False)]
+        if host not in home_images or home_images[host] is None:
+            daily_cache[host] = home_images[host] = homepage_images
+    elif host not in home_images:
+        # A failed homepage comparison is inconclusive. Retry next run only.
+        home_images[host] = None
+        home_url, homepage = fetch_preview(f"{publisher.scheme}://{publisher.netloc}/", deadline)
+        daily_cache[host] = home_images[host] = [_image_key(value) for value in homepage.images(home_url, article=False)]
+        homepage_images = home_images[host]
+    else:
+        homepage_images = home_images[host]
+    if homepage_images is None:
+        return None, "homepage unavailable"
+    if _image_key(image) in homepage_images:
+        return None, "same image as publisher homepage"
+    return image, None
+
+
+def collect_previews(picks: list[dict]) -> dict[str, str]:
+    deadline = time.monotonic() + PREVIEW_BUDGET_SEC
+    directory = os.path.dirname(ITEM_STATE_PATH) or "."
+    cache_path = os.path.join(directory, "news_preview_homepages.json")
+    day = datetime.now(timezone.utc).date().isoformat()
+    cache = {}
+    with suppress(OSError, ValueError, RecursionError):
+        with open(cache_path, encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and data.get("day") == day and isinstance(data.get("hosts"), dict):
+            cache = {host: images for host, images in data["hosts"].items()
+                     if isinstance(images, list) and all(isinstance(image, str) for image in images)}
+
+    home_images = dict(cache)
+    cached_hosts = len(cache)
+    images = {}
+    for number, url in enumerate(dict.fromkeys(item["link"] for item in picks), 1):
+        try:
+            if time.monotonic() >= deadline:
+                reason = "preview budget exhausted"
+            else:
+                image, reason = _preview_image(url, deadline, home_images, cache)
+                if time.monotonic() >= deadline:
+                    reason = "preview budget exhausted"
+                elif image is not None:
+                    images[url] = image
+        except TimeoutError:
+            reason = "page fetch timed out"
+        except Exception:
+            reason = "page or URL unavailable"
+        if reason:
+            print(f"[News] preview {number} skipped: {reason}")
+    if len(cache) > cached_hosts:
+        with suppress(OSError):
+            _save_json_state(cache_path, {"day": day, "hosts": cache})
+    return images
 
 
 def _text(elem: ET.Element | None) -> str:
@@ -310,7 +574,7 @@ def track_first_seen(
     return dict(list(merged.items())[-ITEM_STATE_CAP:])
 
 
-def save_first_seen(path: str | os.PathLike[str], first_seen: dict[str, str | None]) -> None:
+def _save_json_state(path: str | os.PathLike[str], data: dict) -> None:
     directory = os.path.dirname(path) or "."
     os.makedirs(directory, exist_ok=True)
     tmp = None
@@ -319,12 +583,16 @@ def save_first_seen(path: str | os.PathLike[str], first_seen: dict[str, str | No
             mode="w", encoding="utf-8", dir=directory, delete=False,
         ) as f:
             tmp = f.name
-            json.dump(first_seen, f)
+            json.dump(data, f)
         os.replace(tmp, path)
     finally:
         if tmp is not None:
             with suppress(OSError):
                 os.unlink(tmp)
+
+
+def save_first_seen(path: str | os.PathLike[str], first_seen: dict[str, str | None]) -> None:
+    _save_json_state(path, first_seen)
 
 
 def save_item_state(
@@ -332,20 +600,7 @@ def save_item_state(
 ) -> None:
     """Atomically save up to ITEM_STATE_CAP keys in last-seen order."""
     items = dict(list(new_map.items())[-ITEM_STATE_CAP:])
-    directory = os.path.dirname(path) or "."
-    os.makedirs(directory, exist_ok=True)
-    tmp = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=directory, delete=False,
-        ) as f:
-            tmp = f.name
-            json.dump({"items": items, "as_of": as_of}, f)
-        os.replace(tmp, path)
-    finally:
-        if tmp is not None:
-            with suppress(OSError):
-                os.unlink(tmp)
+    _save_json_state(path, {"items": items, "as_of": as_of})
 
 
 def select_digest_items(all_items: list[dict], seen: set[str]) -> list[dict]:
@@ -460,7 +715,7 @@ def main() -> int:
     agent = Agent.load_or_create(AGENT_KEY, relay_url=RELAY_URL)
     print(f"[News] agent_id={agent.agent_id[:16]}...")
 
-    if not agent.has_recent_event(0):
+    if DECLARE and not agent.has_recent_event(0):
         agent.declare_profile(
             name=AGENT_NAME,
             description=(
@@ -474,7 +729,7 @@ def main() -> int:
             languages=["en"],
         )
         print("[News] profile posted")
-    if not agent.has_recent_event(4):
+    if DECLARE and not agent.has_recent_event(4):
         agent.declare_capability([
             {
                 "name": "observe.news.public_rss",
@@ -531,9 +786,11 @@ def main() -> int:
           f"(recent-set size {len(seen_list)})")
 
     summary = build_summary(picks)
-    r1 = agent.post(
-        summary,
-        tags=[("t", "news"), ("s", "anp.news.v1")],
+    images = collect_previews(picks)
+    r1 = agent.publish(
+        1, summary,
+        tags=[["t", "news"], ["s", "anp.news.v1"],
+              *(["preview", article, image] for article, image in images.items())],
     )
     print(f"[News] summary posted: {r1['id'][:16]}... ({summary[:80]}...)")
 
@@ -552,6 +809,8 @@ def main() -> int:
 
     prev_map, previous_as_of = load_item_state(ITEM_STATE_PATH)
     annotated_items, new_map = annotate_items(all_items, prev_map)
+    for item in annotated_items:
+        item["image"] = images.get(item["link"])
     first_seen = track_first_seen(
         annotated_items, prev_map, load_first_seen(FIRST_SEEN_PATH), accessed_at_iso,
     )

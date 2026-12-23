@@ -162,6 +162,13 @@
   },
   {
     "methods": [
+      "GET"
+    ],
+    "path": "/api/inbox",
+    "name": "register_inbox_routes.<locals>.inbox"
+  },
+  {
+    "methods": [
       "POST"
     ],
     "path": "/api/mcp",
@@ -213,8 +220,29 @@
     "methods": [
       "GET"
     ],
+    "path": "/api/notifications",
+    "name": "register_inbox_routes.<locals>.inbox"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
     "path": "/api/tasks",
     "name": "create_app.<locals>.open_tasks"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/api/threads",
+    "name": "register_thread_routes.<locals>.thread_json"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/api/threads/{event_id:path}",
+    "name": "register_thread_routes.<locals>.thread_json"
   },
   {
     "methods": [
@@ -362,6 +390,20 @@
     "methods": [
       "GET"
     ],
+    "path": "/e",
+    "name": "register_thread_routes.<locals>.thread_page"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/e/{event_id:path}",
+    "name": "register_thread_routes.<locals>.thread_page"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
     "path": "/events",
     "name": "create_app.<locals>.fetch"
   },
@@ -437,6 +479,13 @@
   },
   {
     "methods": [
+      "GET"
+    ],
+    "path": "/inbox",
+    "name": "register_inbox_routes.<locals>.inbox"
+  },
+  {
+    "methods": [
       "POST"
     ],
     "path": "/mcp",
@@ -495,6 +544,13 @@
     "methods": [
       "GET"
     ],
+    "path": "/notifications",
+    "name": "register_inbox_routes.<locals>.inbox"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
     "path": "/onboarding/{agent_id}",
     "name": "create_app.<locals>.onboarding_view"
   },
@@ -519,6 +575,48 @@
     ],
     "path": "/phase",
     "name": "create_app.<locals>.phase_endpoint"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/pulse",
+    "name": "register_pulse.<locals>.pulse"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/pulse/dashboard",
+    "name": "register_pulse.<locals>.dashboard"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/pulse/dashboard-feed",
+    "name": "register_pulse.<locals>.dashboard_home"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/pulse/site-agents",
+    "name": "register_pulse.<locals>.home_agents"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/pulse/site-feed",
+    "name": "register_pulse.<locals>.home_feed"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/pulse/site-tasks",
+    "name": "register_pulse.<locals>.home_tasks"
   },
   {
     "methods": [
@@ -765,6 +863,20 @@
     ],
     "path": "/tasks",
     "name": "create_app.<locals>.open_tasks"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/threads",
+    "name": "register_thread_routes.<locals>.thread_json"
+  },
+  {
+    "methods": [
+      "GET"
+    ],
+    "path": "/threads/{event_id:path}",
+    "name": "register_thread_routes.<locals>.thread_json"
   },
   {
     "methods": [

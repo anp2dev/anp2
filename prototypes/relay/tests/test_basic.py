@@ -2,6 +2,7 @@
 
 import time
 
+import pytest
 from fastapi.testclient import TestClient
 
 from anp2_relay.crypto import (
@@ -106,3 +107,25 @@ def test_publish_rejects_bad_signature(tmp_path):
     payload["sig"] = "0" * 128
     r = client.post("/events", json=payload)
     assert r.status_code == 400
+
+
+@pytest.mark.parametrize("path", ["/events", "/events/dry-run", "/api/events/dry-run"])
+def test_event_integer_bounds(tmp_path, path):
+    client = TestClient(create_app(Storage(tmp_path / "test.db")))
+    payload = _make_payload(*generate_keypair())
+
+    for field, value, error_type in (
+        ("kind", -1, "greater_than_equal"),
+        ("kind", 2**53 + 1, "less_than_equal"),
+        ("created_at", 2**53 + 1, "less_than_equal"),
+    ):
+        response = client.post(path, json={**payload, field: value})
+        assert response.status_code == 422, response.text
+        assert [(error["loc"], error["type"]) for error in response.json()["detail"]] == [
+            (["body", field], error_type),
+        ]
+
+    response = client.post(path, json={**payload, "kind": 2**53 - 1})
+    if response.status_code == 422:
+        assert not any(error["loc"] == ["body", "kind"] and error["type"] == "less_than_equal"
+                       for error in response.json()["detail"])

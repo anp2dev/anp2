@@ -4,6 +4,7 @@
 import argparse
 from datetime import datetime, timezone
 import hashlib
+from http.client import HTTPException
 import ipaddress
 import json
 import os
@@ -16,7 +17,7 @@ import sys
 import tempfile
 from typing import Optional
 from urllib.parse import urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -25,23 +26,35 @@ LIVE_OPENAPI = ORIGIN + "/api/openapi.json"
 OPENAPI = ".well-known/openapi.json"
 CAPABILITIES = "relay-capabilities.txt"
 CHANGES = "relay-changes.json"
+LLMS_FULL = "llms-full.txt"
 MARKDOWN_ANCHORS = {
     "llms.txt": "## Governance",
     "skill.md": "## 8. Read the network",
 }
-FILES = (OPENAPI, *MARKDOWN_ANCHORS, CAPABILITIES, CHANGES)
+FILES = (OPENAPI, *MARKDOWN_ANCHORS, CAPABILITIES, CHANGES, LLMS_FULL)
 START = "<!-- AUTO:relay-endpoints:start -->"
 END = "<!-- AUTO:relay-endpoints:end -->"
 METHODS = ("get", "head", "post", "put", "patch", "delete", "options", "trace")
 AREAS = ("Read", "Write", "Tasks", "Log keeping", "Dashboard data")
 # Words split so the repository's own leak audit does not flag this list.
-FORBIDDEN = re.compile(r"\b(?:human|operator|" + "foun" + "der|" + "anpo" + r"ria)\b", re.IGNORECASE)
+RETIRED_BRAND = "anpo" + "ria"
+FORBIDDEN = re.compile(r"\b(?:human|operator|" + "foun" + "der|" + RETIRED_BRAND + r")\b", re.IGNORECASE)
 JAPANESE = re.compile(
     "[\u3005\u3006\u303b\u3040-\u30ff\u31f0-\u31ff\u3400-\u4dbf\u4e00-\u9fff"
     "\uf900-\ufaff\uff66-\uff9f\U0001b000-\U0001b16f\U00020000-\U000323af]"
 )
 CURATED_FIELDS = {"summary", "description", "example", "examples", "externalDocs"}
 INFO_URL = ORIGIN + "/" + OPENAPI
+LLMS_FULL_MARKER = re.compile(
+    r"^ {0,3}(?P<fence>`{3,}|~{3,})(?P<info>[^\r\n]*)\r?$"
+    r"|^(?P<separator>---\r?\n\r?\n)?"
+    r"(?:## [^\r\n]+\r?\nSource: (?P<url>\S+)[ \t]*\r?\n\r?\n"
+    r"|(?P<writing>## Writing(?:[ \t][^\r\n]*)?)\r?$)", re.MULTILINE,
+)
+JSON_FENCE = re.compile(
+    r"(?P<opening>(?P<fence>(?P<mark>[`~])(?P=mark){2,})(?:json)?[ \t]*\r?\n)"
+    r".*?(?P<closing>\r?\n(?P=fence)(?P=mark)*[ \t]*(?:\r?\n)*)\Z", re.DOTALL,
+)
 
 # Give the concierge short action descriptions for the most common workflows.
 CAPABILITY_ACTIONS = {
@@ -64,9 +77,17 @@ CAPABILITY_ACTIONS = {
 }
 
 
+class SameOriginRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not newurl.startswith(ORIGIN + "/"):
+            fp.close()
+            raise ValueError(f"redirect leaves {ORIGIN}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def fetch(url: str) -> bytes:
     request = Request(url, headers={"Accept-Encoding": "identity", "Cache-Control": "no-cache"})
-    with urlopen(request, timeout=25) as response:
+    with build_opener(SameOriginRedirect()).open(request, timeout=25) as response:
         return response.read()
 
 
@@ -200,8 +221,100 @@ def recent_changes(root: Path) -> list:
     for line in output.split("\n"):
         if line:
             commit, date, summary = line.split(" ", 2)
+            try:
+                validate_text(summary, "commit subject")
+            except ValueError:
+                print(f"relay changes: skipped {commit}: subject fails the text check", file=sys.stderr)
+                continue
             changes.append({"date": date, "commit": commit, "summary": summary})
     return changes
+
+
+def llms_full_sections(text: str) -> tuple[list, int]:
+    """Return document spans and the start of the trailing Writing section."""
+    headers = []
+    writing = None
+    fence = ""
+    for match in LLMS_FULL_MARKER.finditer(text):
+        marker = match["fence"]
+        if marker:
+            info = match["info"]
+            if fence:
+                if marker.startswith(fence) and not info.strip():
+                    fence = ""
+            elif marker.startswith("~") or "`" not in info:
+                fence = marker
+        elif not fence:
+            if match["writing"]:
+                writing = match
+            elif match["separator"] or not headers:
+                headers.append(match)
+
+    if writing is None:
+        raise ValueError(f"{LLMS_FULL}: missing Writing section")
+    headers = [header for header in headers if header.start() < writing.start()]
+    if not headers:
+        raise ValueError(f"{LLMS_FULL}: missing Source sections")
+
+    sections = []
+    for header, boundary in zip(headers, [*headers[1:], writing]):
+        start, end = header.end(), boundary.start()
+        # The rule belongs to the next header. The last document may lead
+        # directly into Writing, with only the intervening blank line.
+        spacing = re.search(r"\r?\n\Z", text[start:end])
+        if spacing is None:
+            raise ValueError(f"{LLMS_FULL}: missing spacing before section boundary")
+        sections.append((header["url"], start, start + spacing.start()))
+    return sections, writing.start("writing")
+
+
+def refresh_llms_full(content: bytes) -> bytes:
+    text = content.decode("utf-8")
+    sections, writing = llms_full_sections(text)
+    parts = []
+    cursor = 0
+    for url, start, end in sections:
+        old = text[start:end]
+        try:
+            if not url.startswith(ORIGIN + "/"):
+                raise ValueError(f"expected a Source URL under {ORIGIN}/")
+            document = fetch(url).decode("utf-8")
+            if not document.strip():
+                raise ValueError("empty response")
+            if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", document):
+                raise ValueError("response contains non-text bytes")
+            wrapper = JSON_FENCE.fullmatch(old) if urlsplit(url).path.endswith(".json") else None
+            if wrapper:
+                document = wrapper["opening"] + re.sub(r"\r?\n\Z", "", document) + wrapper["closing"]
+            elif document.removesuffix("\n").removesuffix("\r") == old.removesuffix("\n").removesuffix("\r"):
+                document = old
+            elif not document.endswith("\n"):
+                document += "\r\n" if text.startswith("\r\n", end) else "\n"
+        except (OSError, ValueError, HTTPException) as error:
+            print(f"{LLMS_FULL}: kept {url}: {error}", file=sys.stderr)
+            document = old
+        parts.extend((text[cursor:start], document))
+        cursor = end
+    parts.append(text[cursor:])
+
+    result = "".join(parts)
+    if result != text:
+        date = datetime.now(timezone.utc).date().isoformat()
+        parts[0], count = re.subn(r"(?m)^Refreshed [0-9]{4}-[0-9]{2}-[0-9]{2} UTC\.(?=\r?$)",
+                                  f"Refreshed {date} UTC.", parts[0])
+        if count != 1:
+            raise ValueError(f"{LLMS_FULL}: expected one Refreshed date in the header")
+        result = "".join(parts)
+        new_sections, new_writing = llms_full_sections(result)
+        if [url for url, _, _ in new_sections] != [url for url, _, _ in sections]:
+            raise ValueError(f"{LLMS_FULL}: Source URLs changed")
+        if result[new_writing:] != text[writing:]:
+            raise ValueError(f"{LLMS_FULL}: Writing section changed")
+
+    match = JAPANESE.search(result) or re.search(r"\b" + RETIRED_BRAND + r"\b", result, re.IGNORECASE)
+    if match:
+        raise ValueError(f"{LLMS_FULL}: disallowed text {match.group()!r}")
+    return result.encode("utf-8")
 
 
 def endpoint_area(method: str, route: str) -> str:
@@ -333,7 +446,8 @@ def checksum(content: Optional[bytes]) -> Optional[str]:
 
 def deploy_content(path: str, previous: Optional[bytes], wanted: bytes, live: Optional[bytes],
                    baseline: dict, block: str) -> bytes:
-    if live == wanted:
+    # A live file equal to the repository copy holds no edits that could be lost.
+    if live == wanted or (live is not None and live == previous):
         return wanted
     last_live = baseline.get("live_sha256", checksum(previous))
     drifted = checksum(live) != last_live
@@ -443,7 +557,7 @@ def deploy(root: Path, local: dict, outputs: dict, block: str) -> None:
         raise ValueError("\n".join(failures))
 
 
-def main(argv=None) -> int:
+def main(argv=None, *, alert=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="report local changes without writing files")
@@ -452,7 +566,7 @@ def main(argv=None) -> int:
     try:
         site = ROOT / "site"
         local = {path: read_optional(site / path) for path in FILES}
-        for path in (OPENAPI, *MARKDOWN_ANCHORS):
+        for path in (OPENAPI, *MARKDOWN_ANCHORS, LLMS_FULL):
             if local[path] is None:
                 raise ValueError(f"missing required discovery file site/{path}")
         try:
@@ -464,10 +578,19 @@ def main(argv=None) -> int:
         generated_again, block = build_outputs(outputs, live, changes)
         if generated_again != outputs:
             raise ValueError("generating the public surface a second time changed the output")
+        bundle_error = None
+        try:
+            outputs[LLMS_FULL] = refresh_llms_full(local[LLMS_FULL])
+        except ValueError as error:
+            # Report this after the other files have been updated.
+            bundle_error = error
+            outputs[LLMS_FULL] = local[LLMS_FULL]
         changed = [path for path in FILES if local[path] != outputs[path]]
         for path in changed:
             print(f"{'Would update' if args.check else 'Update'} site/{path}")
         if args.check:
+            if bundle_error:
+                raise bundle_error
             return int(bool(changed))
         if args.deploy:
             deploy(ROOT, local, outputs, block)
@@ -475,13 +598,23 @@ def main(argv=None) -> int:
             if read_optional(site / path) != local[path]:
                 raise ValueError(f"site/{path} changed during refresh")
             write_atomic(site / path, outputs[path])
+        if bundle_error:
+            raise bundle_error
         if not changed:
             print("Local public surface is current.")
         return 0
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"refresh_public_surface: {error}", file=sys.stderr)
+        if args.deploy and alert is not None:
+            try:
+                alert("warning", "ANP2 public surface refresh failed",
+                      "refresh_public_surface.py --deploy exited 2. See the refresh log for details.")
+            except Exception:
+                print("Public surface failure notification could not be delivered.", file=sys.stderr)
         return 2
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    from anp2_cloudflare_usage import notify
+
+    sys.exit(main(alert=notify))

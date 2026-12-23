@@ -1,7 +1,7 @@
 {
   "_meta": {
     "purpose": "Catalog of external services this stack interacts with. Each entry documents the ban/AUP/rate-limit risks and the defense mechanism in place.",
-    "updated": "2026-12-17",
+    "updated": "2026-12-19",
     "status_values": {
       "PROTECTED": "wrapper or hook actively gates write ops",
       "MONITORED": "no wrapper but rate/usage tracked + alert on drift",
@@ -351,7 +351,7 @@
       "status": "DOCUMENTED"
     },
     "ifconfig.me": {
-      "note": "public-IP-echo service; used by tools/anp2_chrome_launch.sh to verify the SOCKS5 tunnel exit IP matches the relay before Chrome launches",
+      "note": "public-IP-echo service",
       "status": "READ_ONLY"
     },
     "api.ipify.org": {
@@ -544,6 +544,30 @@
     },
     "test": {
       "note": "placeholder host in tests and examples",
+      "status": "DOCUMENTED"
+    },
+    "another.example.test": {
+      "note": "placeholder host in tests and examples",
+      "status": "DOCUMENTED"
+    },
+    "anp2.com.evil.invalid": {
+      "note": "placeholder host in tests and examples",
+      "status": "DOCUMENTED"
+    },
+    "different.example": {
+      "note": "placeholder host in tests and examples",
+      "status": "DOCUMENTED"
+    },
+    "follow.example": {
+      "note": "placeholder host in tests and examples",
+      "status": "DOCUMENTED"
+    },
+    "pilot.example": {
+      "note": "placeholder host in tests and examples",
+      "status": "DOCUMENTED"
+    },
+    "evilanp2.com": {
+      "note": "look-alike host used only as a rejected input in dashboard tests; never contacted",
       "status": "DOCUMENTED"
     }
   }

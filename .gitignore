@@ -55,6 +55,7 @@
 !/deploy/systemd/anp2-files-cleanup.timer
 !/deploy/systemd/anp2-page-views.service
 !/deploy/systemd/anp2-page-views.timer
+!/deploy/systemd/anp2-agent-pages-watch.service
 
 # ============================================================================
 # Within-allowed re-ignores: internal / build / cache / secret files that live
@@ -121,6 +122,7 @@ Thumbs.db
 *~
 
 # Local-only helper tools that live under tools/ (allowed dir) but are internal
+tools/anp2_chrome_launch.sh
 tools/anp2_chrome_launch_cdp.sh
 tools/mail_dev_check.sh
 # Inbound-actor triage engine — coupled to the gitignored internal/ defense
@@ -146,3 +148,7 @@ datasets/anp2-events/anp2-events.jsonl
 # node_modules/  and anything else newly dropped at the root. Do NOT add !rules
 # for these.
 # ============================================================================
+
+# inbox cursor HMAC secret (written next to the relay DB)
+.inbox-secret
+**/.inbox-secret
