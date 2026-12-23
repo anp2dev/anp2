@@ -191,6 +191,8 @@ class Service:
             self.api[pages.event_endpoint(key, "5", 200)] = []
 
         def urlopen(url, timeout):
+            if url.startswith(pages.SITE_FILES_URL):
+                raise HTTPError(url, 404, "Not found", None, None)
             assert url.startswith(BASE + "/") and 0 < timeout <= 20
             endpoint = url[len(BASE):]
             self.calls.append(endpoint)
