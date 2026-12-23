@@ -106,7 +106,7 @@ def test_taskreq_discovered_by_events_and_stream(relay, reserved):
 
     async def receive(topic):
         relay.bus.attach_loop(asyncio.get_running_loop())
-        endpoint = next(r.endpoint for r in relay.app.routes if r.path == "/stream")
+        endpoint = next(r.endpoint for r in relay.app.routes if getattr(r, "path", None) == "/stream")
         response = await endpoint(SimpleNamespace(is_disconnected=AsyncMock(return_value=False)), t=topic)
         stream = response.body_iterator
         assert await anext(stream) == ": connected\n\n"

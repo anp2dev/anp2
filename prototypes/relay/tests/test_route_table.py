@@ -16,10 +16,20 @@ SNAPSHOT = Path(__file__).with_name("route_table.json")
 UPDATE_COMMAND = "python tests/test_route_table.py --update"
 
 
+def flat_routes(routes):
+    """Newer FastAPI keeps an included router as one entry; list its routes either way."""
+    for route in routes:
+        included = getattr(route, "original_router", None)
+        if included is None:
+            yield route
+        else:
+            yield from flat_routes(included.routes)
+
+
 def snapshot_routes(app):
     docs_paths = {app.openapi_url, app.docs_url, app.redoc_url, app.swagger_ui_oauth2_redirect_url}
     routes = []
-    for route in app.routes:
+    for route in flat_routes(app.routes):
         if isinstance(route, WebSocketRoute):
             methods = ["WEBSOCKET"]
         elif isinstance(route, Route):
@@ -66,6 +76,16 @@ def classify(old, new):
 
 def _route_label(route):
     return f"{' '.join(route['methods'])} {route['path']}"
+
+
+def test_openapi_follows_room_availability(tmp_path):
+    app = server.create_app(Storage(tmp_path / "events.db"))
+    rooms = app.state.managed_rooms
+    for enabled in (not rooms.enabled, rooms.enabled):
+        rooms.enabled = enabled
+        paths = app.openapi()["paths"]
+        assert "/events" in paths
+        assert ("/rooms/join" in paths) == enabled
 
 
 def test_route_table_matches_snapshot(tmp_path):

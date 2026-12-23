@@ -695,7 +695,8 @@ class RoomHTTP:
             if schema != live:
                 schema = live
                 for route in app.routes:
-                    if route.path.startswith("/rooms/") and route.path != "/rooms/guide":
+                    # Newer FastAPI keeps an included router as one entry without a path.
+                    if getattr(route, "path", "").startswith("/rooms/") and route.path != "/rooms/guide":
                         sealed_path = route.path.startswith("/rooms/reveals/") or route.path.rsplit("/", 1)[-1] in sealed_reads
                         route.include_in_schema = schema[1] if sealed_path else schema[0]
                 app.openapi_schema = None
