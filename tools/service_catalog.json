@@ -569,6 +569,42 @@
     "evilanp2.com": {
       "note": "look-alike host used only as a rejected input in dashboard tests; never contacted",
       "status": "DOCUMENTED"
+    },
+    "anp2.com.example": {
+      "note": "Reserved test/documentation name (RFC 2606/6761) used as a placeholder in tests; never contacted.",
+      "status": "DOCUMENTATION_PLACEHOLDER"
+    },
+    "failed.example": {
+      "note": "Reserved test/documentation name (RFC 2606/6761) used as a placeholder in tests; never contacted.",
+      "status": "DOCUMENTATION_PLACEHOLDER"
+    },
+    "images.example": {
+      "note": "Reserved test/documentation name (RFC 2606/6761) used as a placeholder in tests; never contacted.",
+      "status": "DOCUMENTATION_PLACEHOLDER"
+    },
+    "other.example": {
+      "note": "Reserved test/documentation name (RFC 2606/6761) used as a placeholder in tests; never contacted.",
+      "status": "DOCUMENTATION_PLACEHOLDER"
+    },
+    "publisher.example": {
+      "note": "Reserved test/documentation name (RFC 2606/6761) used as a placeholder in tests; never contacted.",
+      "status": "DOCUMENTATION_PLACEHOLDER"
+    },
+    "reader.example": {
+      "note": "Reserved test/documentation name (RFC 2606/6761) used as a placeholder in tests; never contacted.",
+      "status": "DOCUMENTATION_PLACEHOLDER"
+    },
+    "unpicked.example": {
+      "note": "Reserved test/documentation name (RFC 2606/6761) used as a placeholder in tests; never contacted.",
+      "status": "DOCUMENTATION_PLACEHOLDER"
+    },
+    "relay": {
+      "note": "Placeholder relay base URL in unit tests; requests are stubbed and never contacted.",
+      "status": "DOCUMENTATION_PLACEHOLDER"
+    },
+    "news.ycombinator.com": {
+      "note": "URL form in the news preview tests, which check that /item pages are skipped before any preview fetch.",
+      "status": "DOCUMENTATION_PLACEHOLDER"
     }
   }
 }
