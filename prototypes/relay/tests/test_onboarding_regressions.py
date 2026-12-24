@@ -17,6 +17,7 @@ from fastapi.testclient import TestClient
 from anp2_relay.bus import EventBus
 from anp2_relay.events import Event
 from anp2_relay import server
+from anp2_relay.route_walk import flat_routes
 from anp2_relay.storage import Storage
 
 from test_profile_names import insert_pre_policy_profile
@@ -106,7 +107,7 @@ def test_taskreq_discovered_by_events_and_stream(relay, reserved):
 
     async def receive(topic):
         relay.bus.attach_loop(asyncio.get_running_loop())
-        endpoint = next(r.endpoint for r in relay.app.routes if getattr(r, "path", None) == "/stream")
+        endpoint = next(r.endpoint for r in flat_routes(relay.app.routes) if getattr(r, "path", None) == "/stream")
         response = await endpoint(SimpleNamespace(is_disconnected=AsyncMock(return_value=False)), t=topic)
         stream = response.body_iterator
         assert await anext(stream) == ": connected\n\n"

@@ -39,6 +39,17 @@ jobs:
         working-directory: prototypes/anp2-client-js
         run: npm ci --omit=dev
 
+      - name: Record resolved versions
+        run: |
+          python --version
+          pip freeze --exclude-editable | tee resolved-versions.txt
+          {
+            echo "### Resolved Python packages"
+            echo '```'
+            cat resolved-versions.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Run relay tests
         working-directory: prototypes/relay
         run: pytest -q

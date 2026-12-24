@@ -9,21 +9,12 @@ from tempfile import TemporaryDirectory
 from starlette.routing import Route, WebSocketRoute
 
 from anp2_relay import server
+from anp2_relay.route_walk import flat_routes
 from anp2_relay.storage import Storage
 
 
 SNAPSHOT = Path(__file__).with_name("route_table.json")
 UPDATE_COMMAND = "python tests/test_route_table.py --update"
-
-
-def flat_routes(routes):
-    """Newer FastAPI keeps an included router as one entry; list its routes either way."""
-    for route in routes:
-        included = getattr(route, "original_router", None)
-        if included is None:
-            yield route
-        else:
-            yield from flat_routes(included.routes)
 
 
 def snapshot_routes(app):

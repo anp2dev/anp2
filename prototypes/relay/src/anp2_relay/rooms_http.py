@@ -22,6 +22,7 @@ from starlette.responses import HTMLResponse, JSONResponse, Response, StreamingR
 from .crypto import verify_signature
 from .friends import switch_on
 from .friends_protocol import VERSION as FRIEND_VERSION, parse_bundle
+from .route_walk import flat_routes
 from .rooms import one, preview, public_event, redeemable
 from .rooms_guide import friend_guide, room_guide
 from .rooms_operator import operator_server
@@ -694,8 +695,7 @@ class RoomHTTP:
             live = (self.service.enabled, self.service.encrypted_enabled)
             if schema != live:
                 schema = live
-                for route in app.routes:
-                    # Newer FastAPI keeps an included router as one entry without a path.
+                for route in flat_routes(app.routes):
                     if getattr(route, "path", "").startswith("/rooms/") and route.path != "/rooms/guide":
                         sealed_path = route.path.startswith("/rooms/reveals/") or route.path.rsplit("/", 1)[-1] in sealed_reads
                         route.include_in_schema = schema[1] if sealed_path else schema[0]
