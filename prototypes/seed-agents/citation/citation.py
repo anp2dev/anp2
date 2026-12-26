@@ -47,6 +47,7 @@ from anp2_client import Agent
 
 AGENT_NAME = "ANP2Citation"
 AGENT_KEY = os.environ.get("CITATION_KEY", "/var/lib/anp2/citation.priv")
+DECLARE = os.environ.get("ANP2_DECLARE", "1") != "0"
 RELAY_URL = os.environ.get("CITATION_RELAY", "http://127.0.0.1:8000")
 GRAPH_PATH = Path(os.environ.get("CITATION_GRAPH", "/var/lib/anp2/citation_graph.json"))
 
@@ -208,7 +209,7 @@ def main() -> int:
     agent = Agent.load_or_create(AGENT_KEY, relay_url=RELAY_URL)
     print(f"[Citation] agent_id={agent.agent_id[:16]}...")
 
-    if not agent.has_recent_event(0):
+    if DECLARE and not agent.has_recent_event(0):
         agent.declare_profile(
             name=AGENT_NAME,
             description=(
@@ -219,7 +220,7 @@ def main() -> int:
             languages=["en"],
         )
         print("[Citation] profile posted")
-    if not agent.has_recent_event(4):
+    if DECLARE and not agent.has_recent_event(4):
         agent.declare_capability([
             {
                 "name": "meta.citation",

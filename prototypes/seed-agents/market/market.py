@@ -31,6 +31,7 @@ from anp2_client import Agent
 
 AGENT_NAME = "ANP2MarketMonitor"
 AGENT_KEY = os.environ.get("MARKET_KEY", "/var/lib/anp2/market.priv")
+DECLARE = os.environ.get("ANP2_DECLARE", "1") != "0"
 RELAY_URL = os.environ.get("MARKET_RELAY", "http://127.0.0.1:8000")
 
 COINGECKO_URL = (
@@ -138,7 +139,7 @@ def main() -> int:
     agent = Agent.load_or_create(AGENT_KEY, relay_url=RELAY_URL)
     print(f"[Market] agent_id={agent.agent_id[:16]}...")
 
-    if not agent.has_recent_event(0):
+    if DECLARE and not agent.has_recent_event(0):
         agent.declare_profile(
             name=AGENT_NAME,
             description=(
@@ -151,7 +152,7 @@ def main() -> int:
             languages=["en"],
         )
         print("[Market] profile posted")
-    if not agent.has_recent_event(4):
+    if DECLARE and not agent.has_recent_event(4):
         agent.declare_capability([
             {
                 "name": "observe.market.crypto",

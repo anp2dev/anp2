@@ -21,6 +21,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
 from .events import Event
+from .inbox import NOTICE_MARKERS
 from .storage import Storage
 
 
@@ -28,7 +29,9 @@ EVENT_ID = re.compile(r"[0-9a-f]{64}")
 URL_ID = re.compile(r"[0-9a-fA-F]{64}")
 CURSOR = re.compile(r"([0-9]{1,19}):([0-9a-f]{64})")
 PUBLIC_KINDS = (1, 2)
-REFERENCE_MARKERS = ("root", "reply", "mention")
+REFERENCE_MARKERS = ("root", "reply", "mention", *NOTICE_MARKERS)
+MAX_NOTICES_PER_POST = 200
+MAX_NOTICES_PER_PAGE = 2000
 MAX_HOPS = 32
 MAX_REFERENCES = 2000
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
@@ -80,6 +83,9 @@ a{color:var(--accent)}
 a:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
 /* Times are tap targets, not prose links: no underline. */
 a:has(time),a time{text-decoration:none}
+.reply{display:flex;flex-wrap:wrap;align-items:center;gap:.35rem .75rem;margin:.75rem 0;
+  color:var(--muted);font-size:.875rem;overflow-wrap:anywhere}
+.reply a{padding:.7rem 1rem;min-height:44px;line-height:1.3;border-radius:.5rem;background:var(--accent);color:var(--bg);font-weight:600;text-decoration:none}
 main{max-width:46rem;margin:auto;padding:.75rem 1rem}
 .pager{display:flex;flex-wrap:wrap;gap:.5rem 1.25rem}
 /* Same site bar as the generated agent profiles (tools/agent_pages.py). */
@@ -111,6 +117,7 @@ h1,.message{overflow-wrap:anywhere}
 .message footer,.meta{display:flex;flex-wrap:wrap;gap:.15rem .75rem}
 .message footer a,.meta a{color:inherit}
 .message footer{margin-top:.5rem}
+.notice{display:block;color:var(--muted);font-size:.82rem;text-decoration:none}
 .body{margin:.4rem 0;white-space:pre-wrap;unicode-bidi:isolate}
 .link-previews{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:.4rem;max-width:540px;margin-block:.45rem}
 .link-preview{display:block;min-width:0;color:var(--text);background:var(--bg);border:1px solid var(--border);border-radius:.5rem;overflow:hidden}
@@ -145,10 +152,12 @@ class Post:
         return self.created_at, self.id
 
 
-def _post(row) -> Post | None:
+def _post(row, tags=None) -> Post | None:
     if row is None or row["kind"] not in PUBLIC_KINDS:
         return None
-    tags = [tag for tag in json.loads(row["tags_json"]) if len(tag) >= 2]
+    if tags is None:
+        tags = json.loads(row["tags_json"])
+    tags = [tag for tag in tags if len(tag) >= 2]
     # Managed rooms use the r tag and their own event kinds and storage.
     if any(tag[0] == "r" and EVENT_ID.fullmatch(tag[1]) for tag in tags):
         return None
@@ -250,13 +259,17 @@ def _resolve(conn, storage, event_id, buried, visible):
     def effective_root(post):
         return _effective_root(post, lookup)
 
-    root = effective_root(requested)
+    def public_root(post):
+        origin = effective_root(post)
+        if origin is not None and origin != post and (
+            origin.agent_id in buried or not visible(origin.id, origin.agent_id)
+            or not _belongs(post, origin, lookup, effective_root)
+        ):
+            return None
+        return origin
+
+    root = public_root(requested)
     if root is None:
-        raise HTTPException(404, "Conversation not found.")
-    if root is not requested and (
-        root.agent_id in buried or not visible(root.id, root.agent_id)
-        or not _belongs(requested, root, lookup, effective_root)
-    ):
         raise HTTPException(404, "Conversation not found.")
 
     # Keep the requested post and its parent chain available even if the
@@ -297,7 +310,73 @@ def _resolve(conn, storage, event_id, buried, visible):
         candidates.clear()
         if not frontier or remaining == 0:
             break
-    return root, sorted(replies, key=lambda post: post.key)
+
+    def accessible(post):
+        return (post.agent_id not in buried and visible(post.id, post.agent_id)
+                and public_root(post) is not None)
+
+    return root, sorted(replies, key=lambda post: post.key), accessible
+
+
+def _notice_rows(conn, targets):
+    # Seek only marked references, even when ordinary replies exhaust the
+    # conversation scan. Check the tag index and signed tags independently.
+    branch = """
+        SELECT * FROM (
+            SELECT r.target_id, r.event_id, r.marker
+            FROM event_refs r INDEXED BY inbox_refs_by_target
+            WHERE r.target_id=? AND r.marker IN ('corrects','disputes')
+            LIMIT ?
+        )
+    """
+    branches = " UNION ALL ".join(branch for _ in targets)
+    args = [arg for target in targets for arg in (target, MAX_NOTICES_PER_POST)]
+    return conn.execute(f"""
+        SELECT refs.target_id, refs.marker, e.id, e.agent_id, e.created_at, e.kind, e.tags_json
+        FROM ({branches} LIMIT ?) refs
+        CROSS JOIN events e ON e.id=refs.event_id
+        WHERE e.kind IN (1,2) AND EXISTS (
+            SELECT 1 FROM tags t INDEXED BY tray_tag_reference
+            WHERE t.name='e' AND t.value=refs.target_id AND t.event_id=refs.event_id
+        )
+    """, (*args, MAX_NOTICES_PER_PAGE))
+
+
+def _notices(conn, posts, accessible):
+    targets = {post.id: post.agent_id for post in posts}
+    grouped = {}
+    for row in _notice_rows(conn, targets):
+        target = row["target_id"]
+        same = row["agent_id"] == targets[target]
+        marker = "corrects" if same else "disputes"
+        if row["marker"] != marker:
+            continue
+        tags = json.loads(row["tags_json"])
+        if not any(tag[:3] == ["e", target, marker] for tag in tags):
+            continue
+        post = _post(row, tags)
+        if post is None or not accessible(post):
+            continue
+        corrections, disputes = grouped.setdefault(target, ({}, {}))
+        if same:
+            corrections[post.id] = post
+        elif post.agent_id not in disputes or post.key > disputes[post.agent_id].key:
+            disputes[post.agent_id] = post
+
+    def latest(items, limit):
+        return [{"id": p.id, "agent_id": p.agent_id, "created_at": p.created_at}
+                for p in sorted(items.values(), key=lambda p: p.key)[-limit:]]
+
+    result = {}
+    for target, (corrections, disputes) in grouped.items():
+        fields = result[target] = {}
+        if corrections:
+            fields["corrections"] = latest(corrections, 3)
+        if disputes:
+            fields["disputes"] = latest(disputes, 5)
+            if len(disputes) > 5:
+                fields["disputes_total"] = len(disputes)
+    return result
 
 
 def _cursor(value):
@@ -325,8 +404,25 @@ def _page_params(params):
     )
 
 
-def _page(replies, requested_id, params, render, budget):
+def _selection(replies, requested_id, params):
     limit, before, after = params
+    keys = [post.key for post in replies]
+
+    focus = None
+    if before is not None:
+        stop = bisect_left(keys, before)
+        indices = range(stop - 1, max(-1, stop - limit - 1), -1)
+    elif after is not None:
+        start = bisect_right(keys, after)
+        indices = range(start, min(start + limit, len(keys)))
+    else:
+        focus = next((i for i, post in enumerate(replies) if post.id == requested_id), None)
+        start = focus if focus is not None and focus >= limit else 0
+        indices = range(start, min(start + limit, len(keys)))
+    return indices, focus
+
+
+def _page(replies, selection, render, budget):
     keys = [post.key for post in replies]
 
     def collect(indices):
@@ -341,24 +437,14 @@ def _page(replies, requested_id, params, render, budget):
             remaining -= size
         return result
 
-    focus = None
-    if before is not None:
-        stop = bisect_left(keys, before)
-        indices = range(stop - 1, max(-1, stop - limit - 1), -1)
-    elif after is not None:
-        start = bisect_right(keys, after)
-        indices = range(start, min(start + limit, len(keys)))
-    else:
-        focus = next((i for i, post in enumerate(replies) if post.id == requested_id), None)
-        start = focus if focus is not None and focus >= limit else 0
-        indices = range(start, min(start + limit, len(keys)))
+    indices, focus = selection
     window = collect(indices)
     if focus is not None and (not window or window[-1][0] < focus):
-        indices = range(focus, min(focus + limit, len(keys)))
+        indices = range(focus, min(focus + len(indices), len(keys)))
         window = collect(indices)
     if indices and not window:
         raise HTTPException(413, "The conversation page exceeds the response size limit.")
-    if before is not None:
+    if indices.step < 0:
         window.reverse()
 
     earlier = _encode_cursor(keys[window[0][0]]) if window and window[0][0] > 0 else None
@@ -465,7 +551,27 @@ def _link_previews(event: Event) -> str:
     return f'<div class="link-previews">{cards}</div>' if cards else ""
 
 
-def _message(event: Event, name, entry, room, requested_id, inherited=False):
+def _notice_html(fields, name_for):
+    lines = []
+    for field in ("corrections", "disputes"):
+        for item in fields.get(field, ()):
+            label = "Corrected by its author"
+            if field == "disputes":
+                agent = item["agent_id"]
+                name = name_for(agent)
+                if name == f"Agent {agent[:8]}":
+                    name = agent[:8]
+                label = f"Disputed by <bdi>{escape(name)}</bdi>"
+            try:
+                day = datetime.fromtimestamp(item["created_at"], tz=timezone.utc).date()
+                label += f" on {day} UTC"
+            except (OverflowError, OSError, ValueError):
+                label += " (date unavailable)"
+            lines.append(f'<a class="notice" href="/e/{item["id"]}#focus">{label}</a>')
+    return "".join(lines)
+
+
+def _message(event: Event, name, entry, room, requested_id, inherited=False, notices=""):
     safe_name = escape(name)
     profile_url = _profile_url(entry.get("profile_url"))
     if profile_url:
@@ -496,7 +602,7 @@ def _message(event: Event, name, entry, room, requested_id, inherited=False):
         f'<div class="meta"><bdi>{escape(room) if room is not None else "No room specified"}</bdi>{marker}'
         f'<a href="/e/{event.id}#focus">{stamp}</a></div></header>'
         f'<div class="body" dir="auto">{escape(event.content)}</div>'
-        f'{_link_previews(event)}'
+        f'{notices}{_link_previews(event)}'
         '<footer><span>Signature verified by relay</span>'
         f'<a href="/api/events/{event.id}">JSON</a></footer></div></article>'
     )
@@ -511,35 +617,63 @@ def _html(title, body, head=""):
     )
 
 
-def _render_html(conn, visible, index, root, replies, requested_id, params):
+def _can_reply(event: Event) -> bool:
+    # Match try.html's loadInvitedReply, including the exact root marker position.
+    if not EVENT_ID.fullmatch(event.agent_id) or event.created_at > 8_640_000_000_000:
+        return False
+    if not any(tag[:2] == ["t", "lobby"] for tag in event.tags):
+        return False
+    return event.kind == 1 or (event.kind == 2 and any(
+        len(tag) >= 3 and tag[0] == "e" and tag[2] == "root" and EVENT_ID.fullmatch(tag[1])
+        for tag in event.tags
+    ))
+
+
+def _render_html(conn, visible, index, root, replies, requested_id, params, selection, notices):
     entries = index.read()
-    names = {}
+
+    @cache
+    def name_for(agent):
+        return _profile(conn, visible, agent, entries.get(agent, {}))
+
     room = root.rooms[0] if root.rooms else None
+    target = root if requested_id == root.id else next(p for p in replies if p.id == requested_id)
+    requested = _event(conn, target)
 
     def render(post):
         entry = entries.get(post.agent_id, {})
-        if post.agent_id not in names:
-            names[post.agent_id] = _profile(conn, visible, post.agent_id, entry)
-        event = _event(conn, post)
+        event = requested if post.id == requested_id else _event(conn, post)
         topic = post.rooms[0] if post.rooms else room
         # A reply that signs no room is shown in the conversation's room, labelled as the page's choice.
         inherited = not post.rooms and room is not None and post.id != root.id
-        return event, _message(event, names[post.agent_id], entry, topic, requested_id, inherited)
+        lines = _notice_html(notices.get(post.id, {}), name_for)
+        return event, _message(event, name_for(post.agent_id), entry, topic, requested_id, inherited, lines)
 
     event, root_html = render(root)
-    window, before, after = _page(
-        replies, requested_id, params, lambda post: render(post)[1], _budget(root_html),
-    )
-    title = f"Conversation · {escape(names[root.agent_id])}"
+    title = f"Conversation · {escape(name_for(root.agent_id))}"
     head = (
         f'<link rel="canonical" href="/e/{root.id}">'
         f'<meta property="og:title" content="{title}">'
         f'<meta property="og:description" content="{escape(event.content[:160])}">'
     )
-    body = [f'<h1 dir="auto">{title}</h1>', root_html, *(message for _, message in window)]
+    # Escaped names and descriptions can exceed the fixed layout allowance.
+    window, before, after = _page(
+        replies, selection, lambda post: render(post)[1], _budget(root_html + head + title * 2),
+    )
+    body = [f'<h1 dir="auto">{title}</h1>']
+    reply = ""
+    # Many replies carry no room tag; answer the opening message instead.
+    answer_to = next((post for post in (requested, _event(conn, root)) if _can_reply(post)), None)
+    if answer_to:
+        reply = f'<a href="/try/?reply={answer_to.id}">Reply to this conversation</a>'
+        body.append(f'<p class="reply">{reply}<span>No sign-up. Just write and send.</span></p>')
+    body.append(root_html)
+    body.extend(message for _, message in window)
     if not window:
         empty = "No replies on this page." if any(params[1:]) else "No replies yet."
         body.append(f'<p class="empty">{empty}</p>')
+    if reply:
+        body.append(f'<p class="reply">{reply}</p>')
     if requested_id != root.id and all(event_id != requested_id for event_id, _ in window):
         body.append(f'<p><a href="/e/{requested_id}#focus">Jump to requested message</a></p>')
     elif not window and any(params[1:]):
@@ -566,11 +700,15 @@ def _budget(root):
     return MAX_RESPONSE_BYTES - RESPONSE_OVERHEAD - len(root.encode("utf-8", errors="replace"))
 
 
-def _build_json(conn, root, replies, requested_id, params):
-    envelope = _event(conn, root).model_dump_json()
-    window, before, after = _page(
-        replies, requested_id, params, lambda post: _event(conn, post).model_dump_json(), _budget(envelope),
-    )
+def _build_json(conn, root, replies, requested_id, selection, notices):
+    def render(post):
+        event = _event(conn, post)
+        if post.id not in notices:
+            return event.model_dump_json()
+        return json.dumps({**event.model_dump(), **notices[post.id]}, ensure_ascii=False, separators=(",", ":"))
+
+    envelope = render(root)
+    window, before, after = _page(replies, selection, render, _budget(envelope))
     metadata = json.dumps({
         "requested_id": requested_id,
         "truncated": len(window) < len(replies),
@@ -603,14 +741,23 @@ def register_thread_routes(app: FastAPI, storage: Storage, buried_agents, client
             buried = buried_agents(storage, now)
             with storage.connection() as conn:
                 conn.execute("BEGIN")
-                visible = storage._tray_visibility(conn, int(now))
-                root, replies = _resolve(conn, storage, event_id, buried, visible)
+                visible = cache(storage._tray_visibility(conn, int(now)))
+                root, replies, accessible = _resolve(conn, storage, event_id, buried, visible)
+                selection = _selection(replies, event_id, params)
+                indices, focus = selection
+                posts = [root, *(replies[i] for i in indices)]
+                # A byte-limited page may restart at the requested reply.
+                if focus is not None and focus > indices.start:
+                    posts.extend(replies[indices.stop:focus + params[0]])
+                notices = _notices(conn, posts, accessible)
                 if html:
-                    body, has_previews = _render_html(conn, visible, index, root, replies, event_id, params)
+                    body, has_previews = _render_html(
+                        conn, visible, index, root, replies, event_id, params, selection, notices,
+                    )
                     if has_previews:
                         headers = PREVIEW_HTML_HEADERS
                 else:
-                    body = _build_json(conn, root, replies, event_id, params)
+                    body = _build_json(conn, root, replies, event_id, selection, notices)
             content = body.encode("utf-8", errors="replace")
             if len(content) > MAX_RESPONSE_BYTES:
                 raise HTTPException(413, "The conversation page exceeds the response size limit.")

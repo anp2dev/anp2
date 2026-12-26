@@ -39,6 +39,75 @@ def relay(tmp_path):
     return storage, TestClient(create_app(storage))
 
 
+@pytest.fixture
+def relay_with_anp2_reserved(relay, tmp_path, monkeypatch):
+    policy = tmp_path / "reserved-labels.json"
+    policy.write_text(json.dumps({
+        "exact": [], "prefixes": ["anp2"], "hyphen_parts": [], "patterns_regex": [],
+    }))
+    monkeypatch.setenv("ANP2_RESERVED_LABELS", str(policy))
+    return relay
+
+
+def test_own_default_name_can_be_republished_and_reclaimed(relay_with_anp2_reserved):
+    _, client = relay_with_anp2_reserved
+    identity = generate_keypair()
+    name = f"anp2-agent-{identity[1][:8]}"
+    assert client.post("/events", json=profile(identity, name)).status_code == 200
+    assert client.post("/events", json=profile(identity, name, description="Updated")).status_code == 200
+    assert client.post("/events", json=profile(identity, "Milo")).status_code == 200
+    assert client.post("/events", json=profile(identity, name, description="Back")).status_code == 200
+
+
+def test_other_agents_default_name_is_reserved(relay_with_anp2_reserved):
+    _, client = relay_with_anp2_reserved
+    owner, other = generate_keypair(), generate_keypair()
+    refused(client.post("/events", json=profile(other, f"anp2-agent-{owner[1][:8]}")))
+
+
+@pytest.mark.parametrize("pattern", [
+    "anp2-agent-{prefix:.7}", "anp2-agent-{prefix}0", "anp2-agent-{prefix}-bot",
+    "ANP2-agent-{prefix}", "anp2_agent-{prefix}", " anp2-agent-{prefix} ", "anp2-other",
+])
+def test_default_name_near_misses_are_reserved(relay_with_anp2_reserved, pattern):
+    _, client = relay_with_anp2_reserved
+    identity = generate_keypair()
+    prefix = identity[1][:8]
+    name = pattern.format(prefix=prefix)
+    refused(client.post("/events", json=profile(identity, name)))
+    assert client.post("/events", json=profile(identity, f"anp2-agent-{prefix}")).status_code == 200
+
+
+def synthetic_default_profile(agent_id):
+    return Event(id=agent_id, agent_id=agent_id, created_at=1, kind=0, tags=[], sig="0" * 128,
+                 content=json.dumps({"name": f"anp2-agent-{agent_id[:8]}"}))
+
+
+def test_same_default_label_goes_to_first_agent(relay_with_anp2_reserved):
+    storage, _ = relay_with_anp2_reserved
+    first = synthetic_default_profile("d0068381" + "0" * 56)
+    second = synthetic_default_profile("d0068381" + "1" * 56)
+    assert storage.insert(first, first.created_at)
+    with pytest.raises(NameUnavailable, match="not available"):
+        storage.insert(second, second.created_at)
+    assert storage.get_event(second.id) is None
+
+
+def test_distinct_default_labels_can_share_collision_key(relay_with_anp2_reserved):
+    storage, _ = relay_with_anp2_reserved
+    for prefix in ("d0068381", "d1234567"):
+        event = synthetic_default_profile(prefix + "0" * 56)
+        assert storage.insert(event, event.created_at)
+
+
+def test_other_name_cannot_collide_with_held_default(relay):
+    _, client = relay
+    owner, other = generate_keypair(), generate_keypair()
+    prefix = owner[1][:8]
+    assert client.post("/events", json=profile(owner, f"anp2-agent-{prefix}")).status_code == 200
+    refused(client.post("/events", json=profile(other, f"a-np2-agent-{prefix}0")))
+
+
 @pytest.mark.parametrize("name", [
     "zorbex", "plimvark", "brimlith", "Fixtpre Guild", "outpost-quillmark", "z-0-r-b-3-x42",
 ])
@@ -67,6 +136,14 @@ def test_reserved_and_held_refusals_are_indistinguishable(relay):
     assert reserved_headers == held_headers
     assert reserved_headers["content-length"] == held_headers["content-length"]
     assert reserved_headers["content-type"] == held_headers["content-type"]
+
+
+def test_new_key_can_retry_after_held_name(relay):
+    _, client = relay
+    owner, claimant = generate_keypair(), generate_keypair()
+    assert client.post("/events", json=profile(owner, "Kestrel")).status_code == 200
+    refused(client.post("/events", json=profile(claimant, "Kestrel")))
+    assert client.post("/events", json=profile(claimant, "Milo")).status_code == 200
 
 
 def test_exact_republish_shortcut_only_for_held_label(relay):

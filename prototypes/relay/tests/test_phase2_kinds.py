@@ -21,6 +21,7 @@ Covers:
 """
 
 import json
+import random
 import time
 from types import SimpleNamespace
 
@@ -124,17 +125,17 @@ def test_kind_9_revoke_only_own_event(tmp_path):
     target = _payload(priv_a, pub_a, kind=1, content="hi")
     c.post("/events", json=target).raise_for_status()
     tid = target["id"]
-    # B tries to revoke A's event — 400
+    # B tries to revoke A's event → 400
     bad = _payload(priv_b, pub_b, kind=9,
                    content=json.dumps({"reason": "x"}),
                    tags=[["e", tid]])
     assert c.post("/events", json=bad).status_code == 400
-    # A revokes own — 200
+    # A revokes own → 200
     ok = _payload(priv_a, pub_a, kind=9,
                   content=json.dumps({"reason": "x"}),
                   tags=[["e", tid]])
     assert c.post("/events", json=ok).status_code == 200
-    # /events/<tid> — 410 Gone
+    # /events/<tid> → 410 Gone
     assert c.get(f"/events/{tid}").status_code == 410
 
 
@@ -196,6 +197,65 @@ def test_kind_8_latest_action_and_name_order_in_both_directions(tmp_path):
     assert c.get(following).json() == [entry(beta, "Beta", to_beta), entry(zeta, "zeta", renewed)]
     assert c.get(f"/agents/{zeta[1]}/followers").json() == [entry(alice, "Orbit", renewed)]
     assert c.get("/agents/invalid/followers").status_code == 400
+
+
+def test_kind_8_outgoing_matches_original_query(tmp_path):
+    storage = Storage(tmp_path / "follows.db")
+    rng = random.Random(8)
+    agents = [f"{value:064x}" for value in range(160, 180)]
+    sequence = iter(range(1, 1000))
+
+    with storage.connection() as conn, conn:
+        def insert(author, kind, when, content, tags):
+            number = next(sequence)
+            event_id = f"{1000 - number:064x}"
+            conn.execute("INSERT INTO events VALUES (?,?,?,?,?,?,?,?)",
+                         (event_id, author, when, kind, "[]", content, "", number))
+            conn.executemany("INSERT INTO tags VALUES (?,?,?)", [(event_id, *tag) for tag in tags])
+
+        for _ in range(400):
+            author, target = rng.choices(agents, k=2)
+            action = rng.choice(['{"action":"follow"}', '{"action":"unfollow"}', '{}', '[]', 'bad'])
+            case = rng.choice([target, target.upper()])
+            insert(author, 8, rng.randrange(5), action, [("p", case), ("t", target)])
+
+        for author in agents:
+            insert(author, 0, 2, json.dumps({"name": author[-2:]}), [])
+            insert(author, 0, 1, '{"name":"Old"}', [])
+        author, removed, kept = agents[:3]
+        insert(author, 8, 10, '{}', [("p", removed)])
+        insert(author, 8, 10, '{"action":"unfollow"}', [("p", removed.upper())])
+        insert(author, 8, 10, '{}', [("p", kept), ("p", kept.upper()), ("p", author.upper())])
+
+        for agent in agents:
+            rows = conn.execute("""
+                WITH latest AS (
+                    SELECT lower(t.value) AS peer, t.value AS target, e.created_at, e.id AS event_id, e.content,
+                           ROW_NUMBER() OVER (PARTITION BY lower(t.value)
+                                              ORDER BY e.created_at DESC, e.rowid DESC) AS position
+                    FROM events e JOIN tags t ON t.event_id = e.id
+                    WHERE e.kind = 8 AND t.name = 'p' AND e.agent_id = ?
+                      AND t.value COLLATE NOCASE <> e.agent_id
+                )
+                SELECT latest.*,
+                       (SELECT content FROM events p WHERE p.kind = 0 AND p.agent_id = latest.peer
+                        ORDER BY p.created_at DESC, p.id DESC LIMIT 1) AS profile
+                FROM latest WHERE position = 1
+                ORDER BY created_at DESC, event_id DESC
+            """, (agent,))
+            expected = []
+            for row in rows:
+                try:
+                    payload = json.loads(row["content"])
+                except ValueError:
+                    continue
+                if isinstance(payload, dict) and payload.get("action", "follow") == "follow":
+                    expected.append(dict(row))
+            actual = storage._active_follows(agent, incoming=False)
+            assert [dict(row) for row in actual] == expected
+            if agent == author:
+                assert actual[0]["target"] == kept.upper()
+                assert {author, removed}.isdisjoint(row["peer"] for row in actual)
 
 
 @pytest.mark.parametrize("content,tags", [
@@ -289,7 +349,7 @@ def test_kind_16_17_funding(tmp_path):
     d = r.json()
     assert d["received_count"] == 1
     assert d["received_unique_donors"] == 1
-    # unverified by default (—13.3.2)
+    # unverified by default (§13.3.2)
     assert d["received_verified_count"] == 0
     assert d["received_unverified_count"] == 1
 
@@ -369,7 +429,7 @@ def test_a2a_tasks_list_and_cancel(tmp_path):
     r2 = c.post("/a2a", json={"jsonrpc": "2.0", "method": "tasks/cancel",
                                "params": {"id": "nonexistent"}, "id": 1})
     assert r2.status_code == 200
-    # task not found — error
+    # task not found → error
     assert "error" in r2.json()
 
 

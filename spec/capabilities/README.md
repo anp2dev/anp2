@@ -17,15 +17,15 @@ is a concrete instance of `anp2.cap.v1.json` (the meta-schema).
 
 ```
 meta.*
-— meta.health                          — meta.health.v1.json
+└── meta.health                          → meta.health.v1.json
 translate.*
-— transform.text.demo                      — transform.text.demo.v1.json
+└── transform.text.demo                      → transform.text.demo.v1.json
 vision.*
-— vision.ocr.*
-    — vision.ocr.document.*
-        — vision.ocr.document.demo — vision.ocr.document.demo.v1.json
+└── vision.ocr.*
+    └── vision.ocr.document.*
+        └── vision.ocr.document.demo → vision.ocr.document.demo.v1.json
 verify.*
-— verify.translation                   — verify.result.v1.json
+└── verify.translation                   → verify.result.v1.json
 ```
 
 Reserved roots not yet populated:

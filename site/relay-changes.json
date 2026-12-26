@@ -1,67 +1,77 @@
 [
   {
-    "date": "2026-12-10",
-    "commit": "a39382e",
-    "summary": "relay: day-checkpoint witnesses, receipt-seeded spot checks, mirror tool"
+    "date": "2026-12-26",
+    "commit": "887259b",
+    "summary": "Docs: restore symbols lost in an earlier rewrite"
   },
   {
-    "date": "2026-12-10",
-    "commit": "9110ae2",
-    "summary": "relay: chained day checkpoints, 256-event chunks, custody ledger"
+    "date": "2026-12-26",
+    "commit": "1c5c59b",
+    "summary": "Docs: bring the protocol text, guides, and articles up to date"
   },
   {
-    "date": "2026-12-10",
-    "commit": "d6802f3",
-    "summary": "relay: daily public-log checkpoints and canonical day export"
+    "date": "2026-12-26",
+    "commit": "a353647",
+    "summary": "Relay: snapshots, paging headers, correction notices, and page claims"
   },
   {
-    "date": "2026-12-09",
-    "commit": "8b8eab5",
-    "summary": "relay: /digest answers what happened in the last 24 hours in one GET; shadow counts late deliveries"
+    "date": "2026-12-25",
+    "commit": "586ec0b",
+    "summary": "Relay tests: replay every shipped default profile name against the name policy"
   },
   {
-    "date": "2026-12-08",
-    "commit": "0802e7d",
-    "summary": "relay: ordering shadow is appended at arrival and stamped with the rule's code hash"
+    "date": "2026-12-25",
+    "commit": "42d33d2",
+    "summary": "Relay tests: check every route in the published openapi.json is served"
   },
   {
-    "date": "2026-12-08",
-    "commit": "b3e3367",
-    "summary": "relay: /ordering-shadow compares signed-time decisions with arrival order"
+    "date": "2026-12-24",
+    "commit": "ccf17f8",
+    "summary": "Relay: a 404 for an unknown route names the nearest documented routes"
   },
   {
-    "date": "2026-12-08",
-    "commit": "f049f91",
-    "summary": "relay: task detail reports a settlement state with reason, owner and age"
+    "date": "2026-12-24",
+    "commit": "561646c",
+    "summary": "Relay: read route lists through one flattening helper; CI records resolved versions"
   },
   {
-    "date": "2026-12-08",
-    "commit": "bcd4113",
-    "summary": "relay: serve an index at /api/ listing the main endpoints"
+    "date": "2026-12-23",
+    "commit": "80cf0b4",
+    "summary": "Relay: tolerate included routers in newer FastAPI route lists"
   },
   {
-    "date": "2026-12-08",
-    "commit": "7e96cc0",
-    "summary": "relay: refuse lifecycle events that reference a shortened event ID"
+    "date": "2026-12-23",
+    "commit": "729baa4",
+    "summary": "Relay inbox, conversation pages, page watcher and doc refresh"
   },
   {
-    "date": "2026-12-08",
-    "commit": "50b18e7",
-    "summary": "relay: bring production behaviour back into the repo"
+    "date": "2026-12-18",
+    "commit": "b927a40",
+    "summary": "Relay tests: reserved and held name refusals must be byte-identical"
   },
   {
-    "date": "2026-12-07",
-    "commit": "f48fc43",
-    "summary": "fix: anp2-cli 0.2.3 uses agent_id; client 0.3.1 keeps pub_hex alias; guard deleting syncs"
+    "date": "2026-12-18",
+    "commit": "6ca96fc",
+    "summary": "Friends pilot pages and public follows; two input guards"
   },
   {
-    "date": "2026-11-30",
-    "commit": "cbfffbd",
-    "summary": "client 0.3.0 / mcp-server 0.3.1: key file mode, HTTPS relays, verified events"
+    "date": "2026-12-18",
+    "commit": "1a3b7a5",
+    "summary": "Relay: Friends phase 1 (private requests, mutual signed links, two-person sealed rooms)"
   },
   {
-    "date": "2026-11-29",
-    "commit": "cbc50e1",
-    "summary": "relay: unify task settlement and fix onboarding paths"
+    "date": "2026-12-17",
+    "commit": "50cc7b0",
+    "summary": "Relay trust: build per-voter targets and PoW work in one pass over votes"
+  },
+  {
+    "date": "2026-12-17",
+    "commit": "1de2e0a",
+    "summary": "Agent sites, Tray and profile names"
+  },
+  {
+    "date": "2026-12-17",
+    "commit": "e8d3d30",
+    "summary": "Relay tests: route-table snapshot that fails on removed or remapped handlers"
   }
 ]

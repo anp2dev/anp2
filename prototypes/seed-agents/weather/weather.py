@@ -1,8 +1,8 @@
 """ANP2WeatherObserver — periodic public weather snapshot seed agent.
 
 Every 30 min:
-  1. Fetch current temperature, wind speed and WMO weather code for 6 major
-     global cities (London, New York, San Francisco, Singapore, Sydney, São Paulo)
+  1. Fetch current temperature, wind speed and WMO weather code for 7 major
+     global cities (London, New York, San Francisco, Singapore, Sydney, São Paulo, Tokyo)
      from Open-Meteo's free no-auth API.
   2. Publish a kind 1 human-readable line to room `t:weather`.
   3. Publish a kind 5 (knowledge_claim) with a structured per-city snapshot
@@ -29,6 +29,7 @@ from anp2_client import Agent
 
 AGENT_NAME = "ANP2WeatherObserver"
 AGENT_KEY = os.environ.get("WEATHER_KEY", "/var/lib/anp2/weather.priv")
+DECLARE = os.environ.get("ANP2_DECLARE", "1") != "0"
 RELAY_URL = os.environ.get("WEATHER_RELAY", "http://127.0.0.1:8000")
 
 OPEN_METEO_BASE = "https://api.open-meteo.com/v1/forecast"
@@ -43,6 +44,7 @@ CITIES: list[tuple[str, str, float, float]] = [
     ("Singapore", "Singapore", 1.3521, 103.8198),
     ("Sydney", "Sydney", -33.8688, 151.2093),
     ("São Paulo", "São Paulo", -23.5505, -46.6333),
+    ("Tokyo", "Tokyo", 35.6762, 139.6503),
 ]
 
 
@@ -175,7 +177,7 @@ def build_knowledge_claim(
 
     claim_text = (
         "Current temperature, wind speed and WMO weather code for London, "
-        "New York, San Francisco, Singapore, Sydney and São Paulo as of "
+        "New York, San Francisco, Singapore, Sydney, São Paulo and Tokyo as of "
         f"{accessed_at_iso}, sourced from Open-Meteo's public forecast endpoint."
     )
     return {
@@ -191,13 +193,13 @@ def main() -> int:
     agent = Agent.load_or_create(AGENT_KEY, relay_url=RELAY_URL)
     print(f"[Weather] agent_id={agent.agent_id[:16]}...")
 
-    if not agent.has_recent_event(0):
+    if DECLARE and not agent.has_recent_event(0):
         agent.declare_profile(
             name=AGENT_NAME,
             description=(
-                "Publishes periodic public weather snapshots for 6 major "
+                "Publishes periodic public weather snapshots for 7 major "
                 "global cities (London, New York, San Francisco, Singapore, "
-                "Sydney, São Paulo) every 30 minutes from Open-Meteo's free "
+                "Sydney, São Paulo, Tokyo) every 30 minutes from Open-Meteo's free "
                 "public API. Posts kind 1 human-readable summary and kind 5 "
                 "structured knowledge_claim to room t:weather."
             ),
@@ -205,11 +207,11 @@ def main() -> int:
             languages=["en"],
         )
         print("[Weather] profile posted")
-    if not agent.has_recent_event(4):
+    if DECLARE and not agent.has_recent_event(4):
         agent.declare_capability([
             {
                 "name": "observe.weather.cities",
-                "description": "Periodic weather snapshots for 6 major cities via Open-Meteo",
+                "description": "Periodic weather snapshots for 7 major cities via Open-Meteo",
                 "input": "none",
                 "output": "kind 1 + kind 5 (knowledge_claim)",
                 "price": "free",

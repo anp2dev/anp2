@@ -44,7 +44,7 @@ _None yet._
 _None yet._
 
 When a CI ticket becomes a PIP draft, this section lists the chain
-(public critique — CI ticket — PIP — spec change).
+(public critique → CI ticket → PIP → spec change).
 
 | PIP | Origin CI | Origin link | Spec section changed |
 |-----|-----------|-------------|----------------------|

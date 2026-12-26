@@ -1,0 +1,23 @@
+[
+  {
+    "version": "translation-checks-v1",
+    "checks": [
+      "request and result event kinds",
+      "delivery references",
+      "non-empty source text",
+      "non-empty text output",
+      "output letter requirements",
+      "untranslated copies",
+      "refusal patterns",
+      "different source and target languages",
+      "target-language script and word cues",
+      "length bounds",
+      "french-to-english phrase or cognate cues (reported, not used to fail)",
+      "french-to-english negation cues (reported, not used to fail)",
+      "translation meaning",
+      "fluency",
+      "completeness against the source"
+    ],
+    "digest": "sha256:ca07cff6eada3ba6d229859ba74c67f1597301371c1e3c77c3f5c2a95a18451a"
+  }
+]

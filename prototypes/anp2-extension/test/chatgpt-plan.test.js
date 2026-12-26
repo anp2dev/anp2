@@ -117,7 +117,8 @@ test("callback survives worker restart and stores credentials only after signed 
       refresh_token: "initial-refresh", expires_in: 3600, scope,
     });
   };
-  await client(chromeImpl, fakeFetch).signIn();
+  await client(chromeImpl, fakeFetch).signIn({ firstReplies: true });
+  assert.equal(local.data.planBackgroundConsent, undefined, "the pending attempt is not consent");
   authorize = new URL(updated[0].url);
   const stableHost = authorize.searchParams.get("ext_agent_host_id");
   assert.match(stableHost, /^urn:uuid:[a-f0-9-]{36}$/);
@@ -135,8 +136,13 @@ test("callback survives worker restart and stores credentials only after signed 
   assert.match(connectionId, /^[a-f0-9-]{36}$/);
   assert.deepEqual(savedPlan, record({ ext_agent_host_id: stableHost, id_token: token({ nonce: authorize.searchParams.get("nonce") }) }));
   assert.equal(local.data.activeAi, "chatgpt-plan");
+  assert.equal(local.data.firstGreeting.ai, "chatgpt-plan");
+  assert.equal(local.data.firstGreeting.retryAt, 0);
+  const connected = local.writes.find((write) => write.chatgptPlan);
+  assert.equal(connected.planBackgroundConsent, true);
+  assert.deepEqual(connected.autopilot.rooms, ["lobby"]);
   const identity = local.data.identity;
-  await recreated.signIn();
+  await recreated.signIn({ firstReplies: true });
   const reauth = new URL(updated[1].url);
   assert.equal(reauth.searchParams.get("client_id"), clientId);
   assert.equal(reauth.searchParams.get("id_token_hint"), local.data.chatgptPlan.id_token);
@@ -144,6 +150,7 @@ test("callback survives worker restart and stores credentials only after signed 
   await recreated.signOut();
   assert.equal(local.data.chatgptPlan, null);
   assert.equal(local.data.activeAi, null);
+  assert.equal(local.data.firstGreeting.cancelled, true);
   assert.deepEqual(local.data.identity, identity);
   assert.deepEqual(local.data.claudePlanConnection, { id: "claude" });
   assert.equal(local.data.apiKey, "sk-test");
@@ -157,9 +164,31 @@ test("callback survives worker restart and stores credentials only after signed 
   await recreated.handleCallback({ ...event, tabId: updated[2].id,
     url: `${callback}?state=${authorize.searchParams.get("state")}&code=returned-code&client_id=${clientId}` });
   assert.equal(local.data.activeAi, "claude-plan");
+  assert.equal(local.data.firstGreeting.retryAt, null);
   assert.deepEqual(local.data.identity, identity);
   assert.ok(local.data.chatgptPlan.access_token);
   assert.equal(local.data.apiKey, "sk-test");
+  assert.equal(local.data.planBackgroundConsent, false);
+});
+
+test("ChatGPT saves an off choice through OAuth and reauth cannot turn it on", async () => {
+  const { chromeImpl, local, updated } = fakeChrome({ firstRepliesEnabled: false });
+  let authorize;
+  const fetch = async (url) => url === jwksUrl ? Response.json({ keys: [jwk] }) : Response.json({
+    id_token: token({ nonce: authorize.searchParams.get("nonce") }), access_token: "initial-access",
+    refresh_token: "initial-refresh", expires_in: 3600, scope,
+  });
+  for (const firstReplies of [false, true]) {
+    await client(chromeImpl, fetch).signIn({ firstReplies });
+    const { id, url } = updated.at(-1);
+    authorize = new URL(url);
+    await client(chromeImpl, fetch).handleCallback({ tabId: id, frameId: 0,
+      url: `${callback}?state=${authorize.searchParams.get("state")}&code=returned-code&client_id=${clientId}` });
+    assert.ok(local.data.chatgptPlan);
+    assert.equal(local.data.planBackgroundConsent, false);
+    assert.deepEqual(local.data.autopilot.rooms, []);
+    assert.equal(local.data.firstGreeting.retryAt, firstReplies ? null : 0);
+  }
 });
 
 test("leaving sign-in closes the pending tab and keeps an existing ChatGPT plan", async () => {
@@ -182,10 +211,12 @@ test("leaving sign-in closes the pending tab and keeps an existing ChatGPT plan"
 test("state mismatch ends the attempt before contacting the token endpoint", async () => {
   const { chromeImpl, local, closed } = fakeChrome();
   const plan = client(chromeImpl, () => assert.fail("must not exchange the code"));
-  await plan.signIn();
+  await plan.signIn({ firstReplies: true });
   await plan.handleCallback({ tabId: 1, frameId: 0, url: `${callback}?state=wrong&code=returned-code&client_id=${clientId}` });
   assert.deepEqual(local.data.planSignIn, { code: "invalid_callback" });
   assert.equal(local.data.chatgptPlan, undefined);
+  assert.equal(local.data.planBackgroundConsent, undefined);
+  assert.equal(local.data.autopilot, undefined);
   assert.deepEqual(closed, [1]);
 });
 
@@ -195,11 +226,13 @@ test("a signed token with a mismatched nonce does not activate a plan", async ()
     id_token: token({ nonce: "wrong-nonce" }), access_token: "initial-access", refresh_token: "initial-refresh",
     expires_in: 3600, scope,
   }));
-  await plan.signIn();
+  await plan.signIn({ firstReplies: true });
   const state = new URL(updated[0].url).searchParams.get("state");
   await plan.handleCallback({ tabId: 1, frameId: 0, url: `${callback}?state=${state}&code=returned-code&client_id=${clientId}` });
   assert.deepEqual(local.data.planSignIn, { code: "invalid_identity" });
   assert.equal(local.data.chatgptPlan, undefined);
+  assert.equal(local.data.planBackgroundConsent, undefined);
+  assert.equal(local.data.firstGreeting, undefined);
 });
 
 test("a valid sign-in without direct permission needs explicit reconsent and cannot make inference calls", async () => {

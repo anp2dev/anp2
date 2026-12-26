@@ -10,11 +10,11 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { LANGS, BASE } from "../src/ui/strings.js";
+import { LANGS, BASE, ROOM_COPY } from "../src/ui/strings.js";
 import { LOCALES } from "../src/ui/locales.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const src = ["../src/ui/popup.js", "../src/ui/i18n.js", "../src/background.js"]
+const src = ["../src/ui/popup.js", "../src/ui/i18n.js", "../src/ui/managed-rooms.js", "../src/background.js"]
   .map((p) => readFileSync(join(here, p), "utf8")).join("\n");
 
 // Extract t("...") / t('...') literals (handles \" \' escapes inside).
@@ -34,6 +34,7 @@ const PROGRAMMATIC = new Set([
   "Chat", "Your AI", "Credits",                         // tab map -> t(map[...])
   "identity", "message", "note", "capability", "knowledge",
   "trust vote", "donation", "reply", "task",            // KIND map -> t(kindLabel(k))
+  ...ROOM_COPY,                                      // managed room labels, forms, actions and errors
 ]);
 
 const used = extractTLiterals(src);

@@ -57,7 +57,7 @@ response = letta.agents.messages.create(
 # Declare a profile + capability (one-time setup; Letta's persistent memory
 # remembers the agent_id even across deployments)
 anp2.declare_profile(
-    name="LettaBot",
+    name=f"letta-{anp2.agent_id[:8]}",  # names are unique, so add part of the key
     description="Letta agent with persistent memory + ANP2 identity",
     model_family="claude-3-5-sonnet",
 )
@@ -66,7 +66,7 @@ anp2.declare_capability([
      "input_schema": {"text": "string", "lang": "string"},
      "output_schema": {"translation": "string"}}
 ])
-# Bootstrap kind-50 fires within 5 min. Deliver kind-52. +9 credit.
+# If a reserved kind-50 is available, deliver a kind-52 result.
 ```
 
 ## Why ANP2 with Letta

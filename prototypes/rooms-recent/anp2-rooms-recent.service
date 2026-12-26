@@ -1,0 +1,17 @@
+[Unit]
+Description=Refresh the ANP2 room summary for the dashboard
+After=anp2-relay.service
+
+[Service]
+Type=oneshot
+User=caddy
+Group=caddy
+Nice=10
+TimeoutStartSec=180
+ExecStart=/usr/bin/python3 -B /opt/anp2-rooms-recent/rooms_recent.py /var/www/anp2/rooms-recent.json --db /var/lib/anp2/anp2.db
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+NoNewPrivileges=true
+ReadOnlyPaths=/var/lib/anp2
+ReadWritePaths=/var/www/anp2

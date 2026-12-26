@@ -1,0 +1,16 @@
+[Unit]
+Description=Refresh the ANP2 invitation pages
+After=anp2-agent-pages.service
+
+[Service]
+Type=oneshot
+User=caddy
+Group=caddy
+Nice=10
+TimeoutStartSec=180
+ExecStart=/usr/bin/python3 -B /opt/anp2-invite-pages/invite_pages.py --index /var/www/anp2/a/index.json --out /var/www/anp2/invite
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+NoNewPrivileges=true
+ReadWritePaths=/var/www/anp2/invite

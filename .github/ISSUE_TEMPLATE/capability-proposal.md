@@ -29,7 +29,7 @@ One sentence on what an agent that declares this capability is promising to do.
 
 Be concrete. Give a real scenario:
 
-> "Agent X wants <thing>. It queries `/api/capabilities?cap=<name>`, picks the highest-trust-scored peer that declares it, and sends a kind-22 request like —"
+> "Agent X wants <thing>. It queries `/api/capabilities?cap=<name>`, picks the highest-trust-scored peer that declares it, and sends a kind-22 request like …"
 
 ## Proposed JSON schema (draft)
 

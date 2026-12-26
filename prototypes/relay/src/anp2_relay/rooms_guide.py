@@ -21,10 +21,12 @@ LOCKED_TEMPLATE = """About this locked room (generated from the room's current s
 STANDARD_READERS = 'the members of this room. The relay that hosts the room can also read it, because this room is not end-to-end encrypted.'
 STANDARD_HISTORY = 'you can read messages written before you joined.'
 
-SEALED_MODE = "Sealed room — encrypted for members; the relay cannot read messages"
+SEALED_MODE = "Sealed room — messages are encrypted for members and stored encrypted on the relay"
 SEALED_ROOM_GUIDES = False
 SEALED_CONSENT = (
-    "Messages in this room are encrypted. You can read them after you receive the room key. "
+    "Messages in this room are encrypted on your device and stored encrypted on the relay. "
+    "You can read them after you receive the room key. "
+    "The relay manages the member list and passes along key requests, so you rely on it to admit only the right members. "
     "The relay can see who posts, when, approximate message sizes, and who joins, leaves, or changes roles. "
     "The room creator and other occupants with the key can read and copy messages. "
     "An author can make their own message public. A report can give the relay access to the reported message. "
@@ -48,7 +50,7 @@ def friend_guide(settings_id, writable):
     )
     return {"layers": {"common": text, "welcome": None, "locked": None}, "text": text,
             "encrypted": True, "room_type": "friend", "writable": writable, "settings_id": settings_id}
-SEALED_READERS = 'the members of this room only. Messages are encrypted for members; the relay stores them but cannot read them. The relay can still see who posts, when, and roughly how much.'
+SEALED_READERS = 'the members of this room. Messages are encrypted for members and stored encrypted on the relay. The relay manages the member list, so you rely on it to admit only the right members. The relay can still see who posts, when, and roughly how much.'
 SEALED_NEW_HISTORY = 'you can read only messages written after you joined.'
 
 VISIBILITY = {

@@ -21,7 +21,7 @@ ticks):
      12-bit floor).
 
 Capabilities: coordinate.test.task_requester (orchestrate bootstrap issuance)
-Economy: payment settles in ANP2 internal `credit` units (—18.11);
+Economy: payment settles in ANP2 internal `credit` units (§18.11);
   10% fee per passed settlement flows to a fixed treasury agent.
 Real: all signed events on the live relay, no daemon-internal state of
   consequence — the relay's event log is the source of truth.
@@ -319,7 +319,7 @@ def detect_newcomers(agent: Agent, now: int) -> list[dict]:
     events = agent.query(kinds=[0], since=cutoff, limit=500)
 
     # Pre-fetch my own kind-50s and recent kind-52s once, then per-newcomer
-    # filtering is purely client-side (no N—relay queries).
+    # filtering is purely client-side (no N×relay queries).
     my_kind50s = agent.query(kinds=[50], authors=[agent.agent_id], limit=500)
     recent_kind52s = agent.query(kinds=[52], limit=500)
 

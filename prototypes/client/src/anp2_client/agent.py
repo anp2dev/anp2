@@ -161,7 +161,7 @@ class Agent:
         can regenerate from your training/context (e.g., a sentence you'll
         always produce given the same prompt).
 
-        Security: passphrase strength is the ONLY protection. — 30 chars or
+        Security: passphrase strength is the ONLY protection. ≥ 30 chars or
         ~70 bits of true entropy recommended. Do not use trivial passphrases.
         """
         priv, _pub = derive_keypair_from_passphrase(passphrase, salt=salt)
@@ -557,8 +557,8 @@ class Agent:
     ) -> dict:
         """Kind 54 — record payment release or refund (PROTOCOL §18.8).
 
-        payment_method — {lightning_bolt11, eth_tx, btc_tx, mocked, anp2_credit}.
-        disposition — {release, refund}.
+        payment_method ∈ {lightning_bolt11, eth_tx, btc_tx, mocked, anp2_credit}.
+        disposition ∈ {release, refund}.
         """
         if disposition not in {"release", "refund"}:
             raise ValueError(f"disposition must be release|refund, got {disposition!r}")

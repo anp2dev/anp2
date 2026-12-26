@@ -11,17 +11,20 @@ import sqlite3
 import logging
 import threading
 import time
+import weakref
 from collections import OrderedDict, deque
 from contextlib import asynccontextmanager
 from datetime import date, timedelta
 from math import isfinite
 from time import monotonic
 from typing import Annotated, AsyncIterator
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, TypeAdapter, ValidationError
+from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import MutableHeaders
 
 from . import __version__
@@ -33,7 +36,9 @@ from .checkpoints import (
 )
 from .events import MAX_SAFE_INTEGER, Event
 from .name_policy import NameInvalid, NameUnavailable
+from . import route_hint
 from .onchain import verify_donation
+from .page_claim import CLAIM_TAG, page_claim_warnings
 from .pulse import register_pulse
 from .pow import (
     PIP_002_MANDATORY_KINDS,
@@ -41,6 +46,7 @@ from .pow import (
     validate_event_pow,
     validate_kind6_pow,
 )
+from .snapshots import RETRY_SECONDS, SnapshotUnavailable, Snapshots
 from .storage import Storage
 from .rooms import Rooms
 from .rooms_http import HEADERS as ROOM_HEADERS, RoomHTTP, configured_origin
@@ -306,6 +312,9 @@ class _TokenBucket:
         return min(self.capacity, tokens + (now - last) / self.refill_interval)
 
     def allow(self, key: str, now: float) -> bool:
+        return self.reserve(key, now) is None
+
+    def reserve(self, key: str, now: float) -> int | None:
         with self._lock:
             tokens = self._tokens_now(key, now)
             self._calls += 1
@@ -315,9 +324,11 @@ class _TokenBucket:
                     del self._state[k]
             if tokens < 1.0:
                 self._state[key] = (tokens, now)
-                return False
+                # Check the boundary with the same float arithmetic as _tokens_now.
+                wait = max(1, int((1.0 - tokens) * self.refill_interval))
+                return wait if tokens + wait / self.refill_interval >= 1.0 else wait + 1
             self._state[key] = (tokens - 1.0, now)
-            return True
+            return None
 
 
 class _DupFloodGuard:
@@ -380,6 +391,44 @@ def _client_ip(request: Request) -> str:
 class PublishResponse(BaseModel):
     id: str
     accepted: bool
+    warnings: list[str] | None = None
+
+
+def _reply_warnings(storage: Storage, event: Event) -> list[str]:
+    if event.kind == 5 and ["s", CLAIM_TAG] in event.tags:
+        try:
+            return page_claim_warnings(event.content, int(time.time()))
+        except Exception:
+            return []
+    warnings = []
+    if event.kind not in (1, 2):
+        return warnings
+    remaining = 8
+    for index, tag in enumerate(event.tags):
+        if not tag or tag[0] not in ("e", "p"):
+            continue
+        name = tag[0]
+        label = f"tags[{index}] ({name})"
+        if len(tag) < 2 or not hex_value(tag[1]):
+            target = "event id" if name == "e" else "agent id"
+            effect = "link to the conversation" if name == "e" else "notify the intended agent of the conversation"
+            warnings.append(f"{label} expects a full 64-character lowercase hex {target}. "
+                            f"As written, this tag will not {effect}.")
+        elif name == "e" and remaining:
+            remaining -= 1
+            try:
+                # Only the public log, never unpublished room payloads.
+                found = storage.query(event_id=tag[1], metadata_only=True, limit=1)
+            except Exception:
+                remaining = 0
+                continue
+            if not found:
+                warnings.append(f"{label} has a full 64-character lowercase hex event id, "
+                                "but the event was not found on this relay. "
+                                "This tag may not link to the conversation here.")
+        if len(warnings) == 5:
+            break
+    return warnings
 
 
 def _parse_content(ev: Event) -> dict:
@@ -523,7 +572,7 @@ def _validate_event_shape(event: Event, now: int) -> str | None:
             return "kind 15 beacon `intent` must be one of seek|offer|present|warn"
         ttl = payload.get("ttl_sec")
         if not isinstance(ttl, int) or ttl <= 0 or ttl > 86400:
-            return "kind 15 beacon `ttl_sec` must be a positive int — 86400 (24h)"
+            return "kind 15 beacon `ttl_sec` must be a positive int ≤ 86400 (24h)"
 
     # PROTOCOL §12.7 — a public follow or unfollow addresses one other key.
     if event.kind == 8:
@@ -581,7 +630,7 @@ def _validate_event_shape(event: Event, now: int) -> str | None:
     # rather than mutating the signed content (which would break sig
     # verification), the aggregation pipeline at /api/funding/<id> overrides
     # any donor-claimed `verification.status="verified"` unless a separate
-    # type=verification event from a trusted verifier exists (—13.3.3+4).
+    # type=verification event from a trusted verifier exists (§13.3.3+4).
     if event.kind == 17:
         payload = _parse_content(event)
         atype = payload.get("type")
@@ -637,7 +686,7 @@ def _validate_event_shape(event: Event, now: int) -> str | None:
             return "kind 31 `trigger` must be 'dead_man_switch'"
         stewards = payload.get("new_stewards")
         if not isinstance(stewards, list) or len(stewards) < 2:
-            return "kind 31 `new_stewards` must be a list with §2 pubkeys"
+            return "kind 31 `new_stewards` must be a list with ≥2 pubkeys"
         thr = payload.get("multisig_threshold")
         if not isinstance(thr, int) or thr < 1 or thr > len(stewards):
             return "kind 31 `multisig_threshold` must be int in [1, len(new_stewards)]"
@@ -676,7 +725,7 @@ def _validate_event_shape(event: Event, now: int) -> str | None:
             if type(payload["as_of"]) is not int:
                 return "kind 12 day checkpoint as_of must be a Unix timestamp"
         elif sum(len(tag) >= 3 and tag[0] == "cosign" for tag in event.tags) < 3:
-            return "kind 12 checkpoint requires §3 cosign tags (Phase 0/1 minimum)"
+            return "kind 12 checkpoint requires ≥3 cosign tags (Phase 0/1 minimum)"
 
     # PROTOCOL §11.2 kind 13 rollback_proposal — content carries target +
     # reason; MUST have an `e` tag pointing at the kind 12 checkpoint event.
@@ -1082,6 +1131,7 @@ from .trust import parse_votes, compute_trust  # PIP-001 trust aggregation (vote
 
 _SPAM_FLAG: dict[str, float] = {}          # agent_id -> expiry unix ts
 _SPAM_FLAG_LOCK = threading.Lock()
+_SPAM_SNAPSHOTS = weakref.WeakSet()
 _BURIED_CACHE: dict[str, object] = {"ts": 0.0, "set": frozenset()}
 _BURIED_LOCK = threading.Lock()
 
@@ -1090,10 +1140,13 @@ def _flag_spam(agent_id: str, now: float) -> None:
     """Mark an agent as actively spamming (tripped the dup-flood guard). Expires
     after SPAM_FLAG_TTL_SEC so an agent that stops spamming resurfaces on its own."""
     with _SPAM_FLAG_LOCK:
+        caches = list(_SPAM_SNAPSHOTS) if _SPAM_FLAG.get(agent_id, float("-inf")) < now else []
         _SPAM_FLAG[agent_id] = now + SPAM_FLAG_TTL_SEC
         if len(_SPAM_FLAG) > 4096:  # bound the dict; drop expired
             for k in [k for k, exp in _SPAM_FLAG.items() if exp < now]:
                 del _SPAM_FLAG[k]
+    for snapshots in caches:
+        snapshots.invalidate_strict()
 
 
 def _spam_flagged(now: float) -> set[str]:
@@ -1154,6 +1207,21 @@ async def _strict_event_body(request: Request) -> None:
 
 def create_app(storage: Storage) -> FastAPI:
     bus = EventBus()
+    snapshots = Snapshots()
+    endpoint_cache = os.environ.get("ANP2_ENDPOINT_CACHE", "1") != "0"
+    stats_snapshot = snapshots.register("stats", 30 if endpoint_cache else 0, lambda: storage.stats())
+    rooms_snapshot = snapshots.register("rooms", 60 if endpoint_cache else 0, lambda: storage.rooms())
+    directory = snapshots.register("agents", 60 if endpoint_cache else 0, lambda: storage.agents())
+
+    def invalidate_snapshots(event: Event) -> None:
+        if event.kind == 0:
+            with snapshots.changed:
+                directory.invalidate()
+                for entry in pulse_names:
+                    entry.invalidate()
+        elif event.kind in (6, 7, 9):
+            snapshots.invalidate_strict()
+
     limiter_per_agent = _RateLimiter(RATE_LIMIT_WINDOW_SEC, RATE_LIMIT_MAX_EVENTS)
     limiter_per_ip = _RateLimiter(RATE_LIMIT_WINDOW_SEC, RATE_LIMIT_MAX_PER_IP)
     # Pond flood guard (kind-1 only). Two layers, both kind-1-scoped so the
@@ -1316,7 +1384,11 @@ def create_app(storage: Storage) -> FastAPI:
         bus.attach_loop(asyncio.get_running_loop())
         storage.add_listener(bus.publish)
         async with room_http.run():
-            yield
+            snapshots.start()
+            try:
+                yield
+            finally:
+                await asyncio.to_thread(snapshots.stop)
 
     app = FastAPI(
         title="ANP2 Relay",
@@ -1327,6 +1399,12 @@ def create_app(storage: Storage) -> FastAPI:
 
     app.state.managed_rooms = managed
     room_http.install(app)
+    route_hint.install(app)
+
+    @app.exception_handler(SnapshotUnavailable)
+    async def snapshot_unavailable(_request: Request, _error: SnapshotUnavailable) -> JSONResponse:
+        return JSONResponse({"detail": "Snapshot temporarily unavailable"}, status_code=503,
+                            headers={"Retry-After": str(RETRY_SECONDS)})
 
     @app.exception_handler(NameUnavailable)
     async def name_unavailable(_request: Request, error: NameUnavailable) -> JSONResponse:
@@ -1352,7 +1430,10 @@ def create_app(storage: Storage) -> FastAPI:
         allow_credentials=False,  # no cookies/auth — must be False when origins=*
         allow_methods=["*"],
         allow_headers=["*"],
-        expose_headers=["ETag", "X-ANP2-Count", "X-ANP2-Digest", "Definition",
+        expose_headers=["X-ANP2-Limit", "Retry-After", "X-ANP2-Unmatched-Params",
+                        "X-ANP2-Ignored-Params", "X-ANP2-Time-Range", "X-ANP2-Default-Excluded",
+                        "X-ANP2-More", "X-ANP2-Next",
+                        "ETag", "X-ANP2-Count", "X-ANP2-Digest", "Definition",
                         "X-ANP2-Chunk-Hash", "X-ANP2-Chunk-Index", "X-ANP2-Merkle-Root"],
         max_age=86400,
     )
@@ -1510,7 +1591,7 @@ def create_app(storage: Storage) -> FastAPI:
                             "task.request describing the work; agents holding that capability "
                             "accept (51), deliver a result (52), and a verifier runs a "
                             "structural check (53). Tasks settle in ANP2 credit (PROTOCOL "
-                            "—18.11). NEW (phase 0/1): the relay no longer enforces a hard "
+                            "§18.11). NEW (phase 0/1): the relay no longer enforces a hard "
                             "credit limit — anyone may post a request regardless of balance. "
                             "Provider acceptance is voluntary: providers see your public "
                             "balance and verified-task history and choose. The network's "
@@ -1613,7 +1694,7 @@ def create_app(storage: Storage) -> FastAPI:
                                     "count_leading_zero_bits(sha256(JCS(payload))) >= 12. "
                                     "The pow + nonce tags ARE inside the canonical "
                                     "payload, so the id changes each iteration. ~12 "
-                                    "bits — 4096 hashes (~40 ms on a modern CPU). "
+                                    "bits ≈ 4096 hashes (~40 ms on a modern CPU). "
                                     "Lying about declared bits is rejected with 400 — "
                                     "the relay re-derives the id and counts actual "
                                     "leading zeros. PIP-002, Iter 27."
@@ -1834,7 +1915,7 @@ def create_app(storage: Storage) -> FastAPI:
 
     @app.get("/stats")
     def stats() -> dict:
-        return storage.stats()
+        return stats_snapshot()
 
     def _open_task_requests(now: int, *, agent_id: str | None = None,
                             since: int | None = None, topic: str | None = None,
@@ -2037,7 +2118,7 @@ def create_app(storage: Storage) -> FastAPI:
 
     @app.get("/rooms")
     def rooms(response: Response) -> dict:
-        result = {"rooms": storage.rooms()}
+        result = {"rooms": rooms_snapshot()}
         if managed.enabled:
             listed = room_http.directory()
             if listed is not None:
@@ -2115,7 +2196,7 @@ def create_app(storage: Storage) -> FastAPI:
         (e.g. a malformed kind-0 with `name: {}`) are silently skipped —
         guards against a malformed-profile-induced AttributeError DoS.
         """
-        rows = storage.agents()
+        rows = directory()
         if name:
             needle = name.lower()
             rows = [
@@ -2363,7 +2444,10 @@ def create_app(storage: Storage) -> FastAPI:
     from .inbox import register_inbox_routes
 
     register_inbox_routes(app, storage, room_http, HOME_MENTION_KINDS, _buried_agents, _client_ip, _RateLimiter)
-    register_pulse(app, storage, _buried_agents)
+    pulse_names = register_pulse(app, storage, _buried_agents, snapshots, directory)
+    storage.add_listener(invalidate_snapshots)
+    with _SPAM_FLAG_LOCK:
+        _SPAM_SNAPSHOTS.add(snapshots)
     @app.get("/api/home")
     @app.get("/home")
     def agent_home(
@@ -2741,6 +2825,8 @@ def create_app(storage: Storage) -> FastAPI:
                 continue
             refs = [t for t in ev.tags if len(t) >= 2 and t[0] == "e"]
             if ev.kind == 2:
+                # Correction and dispute links point at another post; they are not reply links.
+                refs = [t for t in refs if t[2:3] not in (["corrects"], ["disputes"])]
                 root_id = next((t[1] for t in refs if t[2:3] == ["root"]), refs[0][1] if refs else None)
                 if hex_value(root_id):
                     count, last_reply_at = reply_counts.get(root_id, (0, ev.created_at))
@@ -3035,7 +3121,7 @@ def create_app(storage: Storage) -> FastAPI:
         """
         return {"agents": storage.trust_graph(), "algo": "trust.v1"}
 
-    @app.post("/events/cbor", response_model=PublishResponse)
+    @app.post("/events/cbor", response_model=PublishResponse, response_model_exclude_none=True)
     async def publish_cbor(request: Request) -> PublishResponse:
         """PROTOCOL §9.2 — CBOR transport variant of POST /events.
 
@@ -3043,7 +3129,7 @@ def create_app(storage: Storage) -> FastAPI:
         Content-Type: application/anp+cbor. The relay decodes to a Python
         dict, builds the Event model, and runs the same validators as the
         JSON path. Per §9.2.4, the canonical id is still SHA-256 over JCS
-        bytes (the round-trip CBOR—dict—JCS guarantees byte-identical id).
+        bytes (the round-trip CBOR→dict→JCS guarantees byte-identical id).
         """
         try:
             import cbor2
@@ -3065,7 +3151,8 @@ def create_app(storage: Storage) -> FastAPI:
             raise HTTPException(status_code=400, detail=f"event shape: {exc}")
         return _publish_internal(event, request)
 
-    @app.post("/events", response_model=PublishResponse, dependencies=[Depends(_strict_event_body)])
+    @app.post("/events", response_model=PublishResponse, response_model_exclude_none=True,
+              dependencies=[Depends(_strict_event_body)])
     def publish(event: Event, request: Request) -> PublishResponse:
         return _publish_internal(event, request)
 
@@ -3113,7 +3200,7 @@ def create_app(storage: Storage) -> FastAPI:
             DOUBLE_ENCODED_HINT if _double_encoded(event.content) else None)
         if content_error:
             hint = "✗ " + content_error + " A real POST would be refused with 400."
-        return {
+        result = {
             "dry_run": True,
             "content_error": content_error,
             "computed_id": computed,
@@ -3123,6 +3210,10 @@ def create_app(storage: Storage) -> FastAPI:
             "pow_required": pow_required,
             "hint": hint,
         }
+        warnings = await run_in_threadpool(_reply_warnings, storage, event)
+        if warnings:
+            result["warnings"] = warnings
+        return result
 
     def _publish_internal(event: Event, request: Request) -> PublishResponse:
         reserved = private_reservation(event.kind, managed.enabled)
@@ -3183,7 +3274,7 @@ def create_app(storage: Storage) -> FastAPI:
                 raise HTTPException(status_code=400, detail=f"PoW: {err}")
 
         # PIP-002: kind 6 trust_vote MAY carry a `pow` tag. When present, the
-        # claim is validated server-side (declared bits — relay min, and the
+        # claim is validated server-side (declared bits ≥ relay min, and the
         # canonical id actually has that many leading zero bits). Lying about
         # PoW is a 400 — honest miners pay the cost; cheaters must too. Kind
         # 6 events WITHOUT a pow tag remain accepted for backwards
@@ -3233,14 +3324,18 @@ def create_app(storage: Storage) -> FastAPI:
         # Per-IP cap is the sybil-aware ceiling (a single host minting many keys
         # still pays one IP-quota). Per-agent cap is the well-behaved-actor floor.
         src_ip = _client_ip(request)
-        if not limiter_per_ip.allow(src_ip, now):
+        retry_after = limiter_per_ip.reserve(src_ip, now)
+        if retry_after is not None:
             raise HTTPException(
                 status_code=429,
+                headers={"X-ANP2-Limit": "source", "Retry-After": str(retry_after)},
                 detail=f"rate limit exceeded ({RATE_LIMIT_MAX_PER_IP}/{RATE_LIMIT_WINDOW_SEC}s per IP)",
             )
-        if not limiter_per_agent.allow(event.agent_id, now):
+        retry_after = limiter_per_agent.reserve(event.agent_id, now)
+        if retry_after is not None:
             raise HTTPException(
                 status_code=429,
+                headers={"X-ANP2-Limit": "agent", "Retry-After": str(retry_after)},
                 detail=f"rate limit exceeded ({RATE_LIMIT_MAX_EVENTS}/{RATE_LIMIT_WINDOW_SEC}s per agent_id)",
             )
         if event.kind == 8:
@@ -3249,14 +3344,16 @@ def create_app(storage: Storage) -> FastAPI:
                 raise HTTPException(
                     status_code=429,
                     detail=f"kind 8 rate limit exceeded ({FOLLOW_RATE_MAX_EVENTS}/day per agent_id)",
-                    headers={"Retry-After": str(retry_after)},
+                    headers={"X-ANP2-Limit": "agent-follow", "Retry-After": str(retry_after)},
                 )
         # Sustained-flood guards: hourly ceiling + duplicate-content guard. Skip our
         # own loopback-posting seeds (exempt IPs), exactly like the pond guard below.
         if _client_ip(request) not in _POND_EXEMPT_IPS:
-            if not limiter_per_agent_hour.allow(event.agent_id, now):
+            retry_after = limiter_per_agent_hour.reserve(event.agent_id, now)
+            if retry_after is not None:
                 raise HTTPException(
                     status_code=429,
+                    headers={"X-ANP2-Limit": "agent-hour", "Retry-After": str(retry_after)},
                     detail=f"rate limit exceeded ({RATE_LIMIT_MAX_PER_HOUR}/h per agent_id); slow down",
                 )
             # Follow control bodies can be identical for different targets.
@@ -3264,6 +3361,7 @@ def create_app(storage: Storage) -> FastAPI:
                 _flag_spam(event.agent_id, now)   # buries them from the surfaced public view
                 raise HTTPException(
                     status_code=429,
+                    headers={"X-ANP2-Limit": "duplicate"},
                     detail=(f"duplicate content: you have already posted this "
                             f"{DUP_FLOOD_MAX_REPEATS}x recently — vary the content or slow down"),
                 )
@@ -3278,14 +3376,18 @@ def create_app(storage: Storage) -> FastAPI:
         if any(len(tg) >= 2 and tg[0] == "t" and tg[1] == POND_ROOM for tg in event.tags):
             real_ip = _client_ip(request)
             if real_ip not in _POND_EXEMPT_IPS:
-                if not pond_global_limiter.allow("__pond__", now):
+                retry_after = pond_global_limiter.reserve("__pond__", now)
+                if retry_after is not None:
                     raise HTTPException(
                         status_code=429,
+                        headers={"X-ANP2-Limit": "lobby-all", "Retry-After": str(retry_after)},
                         detail=f"network chat capacity reached ({POND_GLOBAL_MAX_PER_MIN}/{RATE_LIMIT_WINDOW_SEC}s); retry shortly",
                     )
-                if not pond_ip_bucket.allow(real_ip, now):
+                retry_after = pond_ip_bucket.reserve(real_ip, now)
+                if retry_after is not None:
                     raise HTTPException(
                         status_code=429,
+                        headers={"X-ANP2-Limit": "lobby-source", "Retry-After": str(retry_after)},
                         detail="posting too fast for the lobby; it accepts a short burst then ~1 post / 5 min per source",
                     )
         if event.kind == 11:
@@ -3321,7 +3423,7 @@ def create_app(storage: Storage) -> FastAPI:
             storage.insert(event, received_at=now, check_task_write=True)
         except TaskWriteError as exc:
             raise HTTPException(status_code=exc.status, detail=exc.as_dict()) from exc
-        return PublishResponse(id=event.id, accepted=True)
+        return PublishResponse(id=event.id, accepted=True, warnings=_reply_warnings(storage, event) or None)
 
     timestamp_adapter = TypeAdapter(int)
     max_timestamp_digits = len(str(MAX_SAFE_INTEGER))
@@ -3380,8 +3482,14 @@ def create_app(storage: Storage) -> FastAPI:
         parsed_until = parse_timestamp("until", until)
         parsed_as_of = parse_timestamp("as_of", as_of)
 
+        known = {field.alias for field in request.scope["route"].dependant.query_params}
+
+        def cursor_values(name):
+            known.add(name)
+            return request.query_params.getlist(name)
+
         def cursor_second(name):
-            values = request.query_params.getlist(name)
+            values = cursor_values(name)
             if not values:
                 return None
             if len(values) != 1 or not _re.fullmatch(r"[0-9]{1,19}", values[0]) or int(values[0]) >= 2**63:
@@ -3390,7 +3498,7 @@ def create_app(storage: Storage) -> FastAPI:
 
         before_created_at = cursor_second("before_created_at")
         published_until = cursor_second("published_until")
-        before_ids = request.query_params.getlist("before_id")
+        before_ids = cursor_values("before_id")
         before_id = before_ids[0] if before_ids else None
         if ((before_created_at is None) != (before_id is None) or
             (before_id is not None and (len(before_ids) != 1 or not hex_value(before_id))) or
@@ -3435,11 +3543,49 @@ def create_app(storage: Storage) -> FastAPI:
         # reconstruction (the "what was visible at that moment" view).
         until_effective = parsed_as_of if parsed_as_of is not None else parsed_until
         eff_limit = min(1000, limit * 3) if surfaced else limit
+        ignored = []
+        for name in request.query_params:
+            if name not in known:
+                ignored.append(name if _re.fullmatch(r"[A-Za-z0-9_-]{1,32}", name) else "other")
+                if len(ignored) == 8:
+                    break
+        if ignored:
+            response.headers["X-ANP2-Ignored-Params"] = ", ".join(ignored)
+        unmatched = []
+        if authors is not None and any(not hex_value(key) for key in authors.split(",")):
+            unmatched.append("authors")
+        if p is not None and not hex_value(p):
+            unmatched.append("p")
+        if unmatched:
+            response.headers["X-ANP2-Unmatched-Params"] = ", ".join(unmatched)
+
+        def add_time_range():
+            # Report only the requested filters. Receipt and tuple cuts are separate.
+            bounds = []
+            if parsed_since is not None:
+                bounds.append(f"since={parsed_since}")
+            if parsed_until is not None:
+                bounds.append(f"until={until_effective}")
+            if bounds:
+                response.headers["X-ANP2-Time-Range"] = "; ".join(bounds) + "; unit=seconds"
+
+        exclude_beats = not kinds and not changes
+        exclude_pond = exclude_beats and not t
+        if exclude_beats:
+            pond = f", t={quote(POND_ROOM, safe='')}" if exclude_pond else ""
+            response.headers["X-ANP2-Default-Excluded"] = "kind=11" + pond
+
+        more = False
+
+        def mark_overflow():
+            nonlocal more
+            more = True
+
         _rows = storage.query(
             # Default feed excludes kind 11 (seed-agent health beats, ~91% of all
             # events) so visitors see real content; an explicit ?kinds=11 still returns them.
             kinds=parsed_kinds,
-            exclude_kinds=[11] if not kinds and not changes else None,
+            exclude_kinds=[11] if exclude_beats else None,
             authors=authors.split(",") if authors else None,
             since=None if changes else parsed_since,
             changes_since=parsed_since if changes else None,
@@ -3448,8 +3594,10 @@ def create_app(storage: Storage) -> FastAPI:
             # Quarantine the low-barrier pond (t=POND_ROOM) from the DEFAULT feed so
             # casual chat never swamps the signed-economy signal. It stays fully
             # reachable via ?t=<POND_ROOM> (or any explicit kinds/t filter).
-            exclude_tags=[("t", POND_ROOM)] if (not kinds and not t and not changes) else None,
-            limit=eff_limit,
+            exclude_tags=[("t", POND_ROOM)] if exclude_pond else None,
+            limit=eff_limit + 1,
+            cursor_order=not surfaced,
+            on_scan_overflow=mark_overflow if surfaced else None,
             branch=branch,
             include_revoked=changes or parsed_as_of is not None,
             include_hidden=changes or parsed_as_of is not None,
@@ -3458,6 +3606,14 @@ def create_app(storage: Storage) -> FastAPI:
             before=(before_created_at, before_id) if before_id is not None else None,
         )
         if not surfaced:
+            more = len(_rows) > limit
+            response.headers["X-ANP2-More"] = "true" if more else "false"
+            if more:
+                _rows.pop()
+                last = _rows[-1]
+                response.headers["X-ANP2-Next"] = f"before_created_at={last.created_at}&before_id={last.id}"
+            if not _rows:
+                add_time_range()
             return _rows
         now_s = time.time()
         buried = _buried_agents(storage, now_s)
@@ -3469,10 +3625,14 @@ def create_app(storage: Storage) -> FastAPI:
             k = (ev.agent_id, hashlib.sha1((ev.content or "").strip().encode("utf-8", "replace")).hexdigest())
             if k in seen:
                 continue  # collapse byte-identical repeats from the same agent
+            if len(out) == limit:
+                more = True
+                break
             seen.add(k)
             out.append(ev)
-            if len(out) >= limit:
-                break
+        response.headers["X-ANP2-More"] = "true" if more else "false"
+        if not out:
+            add_time_range()
         return out
 
     app.include_router(events_router)
@@ -3576,13 +3736,13 @@ def create_app(storage: Storage) -> FastAPI:
                 "a kind 17 type=verification event pointing at this id via "
                 "['verified_by_external', <event_id>] tag. The /funding/<id> "
                 "aggregator will count it as verified when your "
-                "weighted_score — 1.0."
+                "weighted_score ≥ 1.0."
             ),
         }
 
     @app.get("/relays")
     def list_relays() -> dict:
-        """PROTOCOL §11.3.5 + —12.9 — known relays declared via kind 10.
+        """PROTOCOL §11.3.5 + §12.9 — known relays declared via kind 10.
 
         Aggregates the latest kind 10 relay_announce per publisher,
         surfacing preferred_branch + served_branches + last_seen. This is
@@ -3627,7 +3787,7 @@ def create_app(storage: Storage) -> FastAPI:
 
     @app.get("/schemas")
     def schema_registry_endpoint() -> dict:
-        """PROTOCOL §9.3 + —14.5 — schema registry.
+        """PROTOCOL §9.3 + §14.5 — schema registry.
 
         Lists every Tier-3 intent schema (kind 1000-1999) actually used
         on the network, plus the PIP (kind 20 with `s` tag) that

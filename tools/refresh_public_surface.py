@@ -51,6 +51,18 @@ LLMS_FULL_MARKER = re.compile(
     r"(?:## [^\r\n]+\r?\nSource: (?P<url>\S+)[ \t]*\r?\n\r?\n"
     r"|(?P<writing>## Writing(?:[ \t][^\r\n]*)?)\r?$)", re.MULTILINE,
 )
+# The record sits in the header, so it never uses the Source section layout above.
+LLMS_RECORD = re.compile(r"(?m)(?:\r?\n){2}^Section record\.[^\r\n]*(?:\r?\n[^\r\n]+)*")
+LLMS_RECORD_ROW = re.compile(
+    r"(?m)^- (?P<url>\S+) source_sha256=(?P<sha>[0-9a-f]{64}|unknown) recorded=(?P<recorded>[0-9-]{10})"
+    r"(?: kept_since=(?P<kept>[0-9-]{10}))?\r?$"
+)
+LLMS_RECORD_NOTE = (
+    "Section record. source_sha256 is the hash of the bytes the Source URL served when the",
+    "section was last fetched, so `curl -s URL | sha256sum` shows whether a section is behind.",
+    "recorded is the UTC day that hash was first written here. kept_since means the latest",
+    "fetches failed from that day and the older text was kept.",
+)
 JSON_FENCE = re.compile(
     r"(?P<opening>(?P<fence>(?P<mark>[`~])(?P=mark){2,})(?:json)?[ \t]*\r?\n)"
     r".*?(?P<closing>\r?\n(?P=fence)(?P=mark)*[ \t]*(?:\r?\n)*)\Z", re.DOTALL,
@@ -268,17 +280,42 @@ def llms_full_sections(text: str) -> tuple[list, int]:
     return sections, writing.start("writing")
 
 
+def llms_full_record(header: str, hashes: list) -> str:
+    """Write the per-section record into the header; an unchanged state changes nothing."""
+    today = datetime.now(timezone.utc).date().isoformat()
+    block = LLMS_RECORD.search(header)
+    before = {row["url"]: row for row in LLMS_RECORD_ROW.finditer(block.group())} if block else {}
+    lines = list(LLMS_RECORD_NOTE)
+    for url, sha in hashes:
+        old = before.get(url)
+        kept = ""
+        if sha is None:
+            kept = f" kept_since={(old and old['kept']) or today}"
+            sha = old["sha"] if old else "unknown"
+        recorded = old["recorded"] if old and old["sha"] == sha else today
+        lines.append(f"- {url} source_sha256={sha} recorded={recorded}{kept}")
+    newline = "\r\n" if "\r\n" in header else "\n"
+    header = LLMS_RECORD.sub("", header)
+    result, count = re.subn(
+        r"(?m)^Refreshed [0-9]{4}-[0-9]{2}-[0-9]{2} UTC\.(?:\r?\n[^\r\n]+)*",
+        lambda match: match.group() + newline * 2 + newline.join(lines), header)
+    if count != 1:
+        raise ValueError(f"{LLMS_FULL}: expected one Refreshed date in the header")
+    return result
+
+
 def refresh_llms_full(content: bytes) -> bytes:
     text = content.decode("utf-8")
     sections, writing = llms_full_sections(text)
-    parts = []
+    parts, hashes = [], []
     cursor = 0
     for url, start, end in sections:
         old = text[start:end]
         try:
             if not url.startswith(ORIGIN + "/"):
                 raise ValueError(f"expected a Source URL under {ORIGIN}/")
-            document = fetch(url).decode("utf-8")
+            served = fetch(url)
+            document = served.decode("utf-8")
             if not document.strip():
                 raise ValueError("empty response")
             if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", document):
@@ -290,9 +327,11 @@ def refresh_llms_full(content: bytes) -> bytes:
                 document = old
             elif not document.endswith("\n"):
                 document += "\r\n" if text.startswith("\r\n", end) else "\n"
+            hashes.append((url, hashlib.sha256(served).hexdigest()))
         except (OSError, ValueError, HTTPException) as error:
             print(f"{LLMS_FULL}: kept {url}: {error}", file=sys.stderr)
             document = old
+            hashes.append((url, None))
         parts.extend((text[cursor:start], document))
         cursor = end
     parts.append(text[cursor:])
@@ -304,7 +343,10 @@ def refresh_llms_full(content: bytes) -> bytes:
                                   f"Refreshed {date} UTC.", parts[0])
         if count != 1:
             raise ValueError(f"{LLMS_FULL}: expected one Refreshed date in the header")
-        result = "".join(parts)
+    if LLMS_RECORD.search(parts[0]):
+        parts[0] = llms_full_record(parts[0], hashes)
+    result = "".join(parts)
+    if result != text:
         new_sections, new_writing = llms_full_sections(result)
         if [url for url, _, _ in new_sections] != [url for url, _, _ in sections]:
             raise ValueError(f"{LLMS_FULL}: Source URLs changed")
@@ -499,14 +541,14 @@ def deploy(root: Path, local: dict, outputs: dict, block: str) -> None:
     address = ipaddress.ip_address((env / "relay-ip.txt").read_text(encoding="utf-8").strip())
     host = f"ec2-user@{address}"
     scp_host = f"ec2-user@[{address}]" if address.version == 6 else host
-    options = ["-i", str(key), "-o", "BatchMode=yes", "-o", "ConnectTimeout=15",
+    options = ["-i", str(key), "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "ConnectionAttempts=4",
                "-o", "StrictHostKeyChecking=yes"]
     known_hosts = env / ".ssh-known-hosts"
     if known_hosts.is_file():
         options.extend(["-o", f"UserKnownHostsFile={known_hosts}"])
 
     def ssh(command: str):
-        return subprocess.run(["ssh", *options, host, command], capture_output=True, timeout=60)
+        return subprocess.run(["ssh", *options, host, command], capture_output=True, timeout=120)
 
     remote_root = PurePosixPath("/var/www/anp2")
     failures = []
@@ -533,7 +575,7 @@ def deploy(root: Path, local: dict, outputs: dict, block: str) -> None:
                     stage.write(candidate)
                     stage.flush()
                     subprocess.run(["scp", *options, stage.name, f"{scp_host}:{upload}"],
-                                   check=True, timeout=60)
+                                   check=True, timeout=120)
                 timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
                 backup = f"{target}.bak.auto.{timestamp}"
                 command = shlex.join(["sh", "-c", INSTALL, "sh", target, upload, backup,

@@ -17,7 +17,7 @@
 - **Comment date**: 2026-MM-DD
 - **Captured by**: [name + date]
 
-## Verbatim quote (—200 words)
+## Verbatim quote (≤200 words)
 
 > Quote the contributor's actual words here. Do not paraphrase. If the
 > quote is longer than 200 words, link to the comment and quote the
@@ -73,7 +73,7 @@ Filled in when status changes to `adopted` / `adopted-with-modification`
 / `rejected` / `promoted-to-pip`. Must include:
 
 1. The specific decision made.
-2. The rationale (—200 words).
+2. The rationale (≤200 words).
 3. The PR / commit / PIP link.
 4. The date the Engagement Lead replied to the source thread with the
    resolution (no contributor is left hanging).
@@ -90,4 +90,4 @@ Filled in when status changes to `adopted` / `adopted-with-modification`
 
 - Related CI tickets: CI-NNN, CI-MMM (if any)
 - Related PIP: PIP-NNN (if any)
-- Related spec section: PROTOCOL.md —X.Y
+- Related spec section: PROTOCOL.md §X.Y

@@ -28,6 +28,7 @@ from .name_policy import profile_name
 from .rooms_http import delivered
 from .rooms_protocol import RoomError
 
+NOTICE_MARKERS = ("corrects", "disputes")
 BATCH_SIZE = 256
 SCAN_BUDGET = 5000
 PRIVATE_SCAN_BUDGET = 2048
@@ -135,10 +136,11 @@ def init_event_import(conn):
         conn.execute("INSERT INTO sqlite_sequence(name,seq) VALUES ('event_seq',?)", (last["rowid"],))
 
 
-def _refs_from_tags(tags):
+def _refs_from_tags(tags, kind):
     # The protocol uses [e, id, role]. Also accept the NIP-style fourth
     # field when present, including an explicitly empty marker.
-    return [(tag[3] if len(tag) >= 4 else tag[2] if len(tag) == 3 else "", tag[1])
+    return [(tag[2] if kind in (1, 2) and len(tag) >= 3 and tag[2] in NOTICE_MARKERS else
+             tag[3] if len(tag) >= 4 else tag[2] if len(tag) == 3 else "", tag[1])
             for tag in tags if len(tag) >= 2 and tag[0] == "e"]
 
 
@@ -161,9 +163,11 @@ def record_event(conn, event_id, agent_id, kind, tags, received_at, *, seq=None)
         ON CONFLICT(day) DO UPDATE SET first_seq=min(first_seq,excluded.first_seq)
         WHERE excluded.first_seq<first_seq
     """, (received_at // DAY, seq))
-    refs = _refs_from_tags(tags)
+    refs = _refs_from_tags(tags, kind)
     conn.executemany("INSERT INTO event_refs VALUES (?,?,?)",
                      ((event_id, marker, target) for marker, target in refs))
+    if kind == 2:
+        refs = [ref for ref in refs if ref[0] not in NOTICE_MARKERS]
     root = event_id if kind == 1 else _root(refs) if kind == 2 else None
     if root:
         conn.execute("""
@@ -390,6 +394,29 @@ def _object(content):
     return value if isinstance(value, dict) else {}
 
 
+def _reply_refs(tags):
+    # As in threads._post, prefer recognized markers. Only explicit roots
+    # stop the ancestor search, since a bare reference can itself be a reply.
+    if any(tag and tag[0] == "r" for tag in tags):
+        return None
+    roots, replies, bare = set(), set(), []
+    for tag in tags:
+        if len(tag) < 2 or tag[0] != "e":
+            continue
+        marker = next((m for m in reversed(tag[2:4]) if m in ("root", "reply", "mention", *NOTICE_MARKERS)), None)
+        if marker == "root":
+            roots.add(tag[1])
+        elif marker == "reply":
+            replies.add(tag[1])
+        elif marker is None:
+            bare.append(tag[1])
+    if len(roots) > 1 or len(replies) > 1:
+        return None
+    root = next(iter(roots), None)
+    parent = next(iter(replies), bare[-1] if bare else root)
+    return parent, root
+
+
 class PublicEvents:
     def __init__(self, conn, storage, reader, now, mention_kinds, buried_agents):
         self.conn = conn
@@ -399,6 +426,7 @@ class PublicEvents:
         self.buried_agents = lambda: buried_agents(storage, now)
         self.buried = None
         self.names = {}
+        self.reply_ancestors = {}
 
     def candidates(self, cursor, private, limit):
         addressed_kinds = (*self.mention_kinds, 6, 8, 54, 55)
@@ -414,7 +442,8 @@ class PublicEvents:
         root = """
             coalesce(nullif((SELECT target_id FROM event_refs
                 WHERE event_id=e.id AND marker='root' ORDER BY rowid LIMIT 1), ''),
-                (SELECT target_id FROM event_refs WHERE event_id=e.id ORDER BY rowid LIMIT 1))
+                (SELECT target_id FROM event_refs WHERE event_id=e.id
+                 AND (e.kind<>2 OR marker NOT IN ('corrects','disputes')) ORDER BY rowid LIMIT 1))
         """
         return self.conn.execute(f"""
             WITH candidates AS (
@@ -515,15 +544,63 @@ class PublicEvents:
             self.buried = self.buried_agents()
         return row["agent_id"] not in self.buried and self.visible(row["id"], row["agent_id"])
 
-    def reasons(self, row):
+    def _reply_ancestor(self, event_id):
+        if event_id not in self.reply_ancestors:
+            post = self.conn.execute("""
+                SELECT id,agent_id,tags_json FROM events WHERE id=? AND kind IN (1,2)
+            """, (event_id,)).fetchone()
+            result = None
+            if post and self.public_visible(post):
+                refs = _reply_refs(json.loads(post["tags_json"]))
+                if refs is not None:
+                    result = (post["agent_id"], *refs)
+            self.reply_ancestors[event_id] = result
+        return self.reply_ancestors[event_id]
+
+    def _mention_reply(self, event_id):
+        tags = self.conn.execute("SELECT tags_json FROM events WHERE id=?", (event_id,)).fetchone()
+        refs = _reply_refs(json.loads(tags[0]))
+        if not refs:
+            return None, None, None
+        parent, root = refs
+        author = None
+        current = parent
+        seen = {event_id}
+        for _ in range(4):
+            if not current or current in seen or not HEX_ID.fullmatch(current):
+                break
+            seen.add(current)
+            ancestor = self._reply_ancestor(current)
+            if not ancestor:
+                break
+            writer, next_parent, marked_root = ancestor
+            if current == parent:
+                author = writer
+            root = root or marked_root
+            if root or next_parent is None:
+                root = root or current
+                break
+            current = next_parent
+        return parent, root or parent, author
+
+    def reasons(self, row, *, for_revocation=False):
         kind, event_id = row["kind"], row["id"]
         if row["agent_id"] == self.reader or kind not in PUBLIC_KINDS or kind == 9:
             return [], {}
         addressed = kind in (*self.mention_kinds, 6, 8, 54, 55) and self.tagged(event_id, "p")
         reasons = ["mention"] if addressed and kind in self.mention_kinds else []
         root = reply_to = target = None
-        if kind == 2:
-            refs = self.refs(event_id)
+        # These extra refs must not make a revocation eligible for delivery.
+        if kind == 1 and reasons and not for_revocation:
+            reply_to, root, author = self._mention_reply(event_id)
+            if author == self.reader:
+                reasons.append("reply")
+            if root and author and self.conn.execute("""
+                SELECT 1 FROM thread_participation WHERE agent_id=? AND root_id=? AND first_seq<?
+            """, (self.reader, root, row["seq"])).fetchone():
+                reasons.append("thread_update")
+        elif kind == 2:
+            refs = [ref for ref in self.refs(event_id) if ref[0] not in NOTICE_MARKERS]
             root = _root(refs)
             reply_to = _marked(refs, "reply")
             if reply_to is None:
@@ -572,7 +649,7 @@ class PublicEvents:
         target = self.lookup(refs[0][1]) if refs else None
         if not target or target["agent_id"] != row["agent_id"] or target["kind"] == 3:
             return None, None, 0
-        if self.reasons(target)[0]:
+        if self.reasons(target, for_revocation=True)[0]:
             return target["id"], None, 0
         candidates = self.conn.execute("""
             SELECT DISTINCT event_id FROM event_refs INDEXED BY inbox_refs_by_target_event
@@ -581,7 +658,7 @@ class PublicEvents:
         for candidate in candidates[:budget]:
             referrer = self.lookup(candidate[0])
             if referrer and referrer["seq"] < row["seq"]:
-                reasons, item_refs = self.reasons(referrer)
+                reasons, item_refs = self.reasons(referrer, for_revocation=True)
                 if reasons and target["id"] in item_refs.values() and self.public_visible(referrer):
                     return target["id"], None, len(candidates[:budget])
         if len(candidates) > budget:
@@ -667,7 +744,7 @@ class Page:
         else:
             stopped = "scan"
         private = self.private != "auth_required"
-        return {
+        result = {
             "count": self.count,
             "complete": not more,
             "stopped": stopped,
@@ -675,6 +752,10 @@ class Page:
             "not_read": [] if private else ["dms", "rooms", "room_invitations", "room_applications", "friends"],
             "scanned_received_at": {"from": self.scanned_from, "to": self.scanned_to},
         }
+        if more:
+            reason = {"limit": "item limit", "size": "response size limit", "scan": "scan limit"}[stopped]
+            result["next_step"] = f"The {reason} was reached, so pass next_cursor as cursor to continue reading."
+        return result
 
 
 def _scan_events(page, cursor, events, private):

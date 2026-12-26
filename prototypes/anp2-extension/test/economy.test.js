@@ -24,8 +24,9 @@ test("hire: kind-50 task request is well-formed, signed, verifiable", async () =
 });
 
 test("task receipts show signed own deliveries and match verdicts by delivery id within a shared task", async () => {
-  const [provider, requester, verifier] = await Promise.all([
+  const [provider, requester, verifier, older] = await Promise.all([
     deriveKeypairFromApiKey("receipt-provider"), deriveKeypairFromApiKey("receipt-requester"), deriveKeypairFromApiKey("receipt-verifier"),
+    deriveKeypairFromApiKey("receipt-older-provider"),
   ]);
   const request = await signed(requester, buildTaskRequest({ capability: "test.receipt", rewardAmount: 19 }));
   const accept = await signed(provider, buildAccept(request.id));
@@ -52,32 +53,52 @@ test("task receipts show signed own deliveries and match verdicts by delivery id
     queries.push(pathname);
     if (pathname === "/api/events") {
       assert.equal(searchParams.get("kinds"), "52");
-      assert.equal(searchParams.get("authors"), provider.publicKeyHex);
+      assert.equal(searchParams.get("authors"), [provider.publicKeyHex, older.publicKeyHex].join(","));
       return Response.json([pending, foreign, failed, forged, passed]);
     }
     if (pathname === `/api/task/${request.id}`) return Response.json({ status: "verified", request, accepts: [accept],
       winning_accept_id: accept.id, results: [passed, pending], consensus: { verdict: "passed" },
       events: [request, accept, passed, failed, pending, pass, fail, selfVerdict, invalidVerdict] });
-    if (pathname === `/api/agents/${provider.publicKeyHex}/credit`) return Response.json({ balance: 41 });
+    if (pathname === "/api/home") {
+      if (searchParams.get("agent_id") === older.publicKeyHex) {
+        return Response.json({ your_account: { balance: 17 }, recent_deliveries: [] });
+      }
+      assert.equal(searchParams.get("agent_id"), provider.publicKeyHex);
+      return Response.json({ your_account: { balance: 41 }, recent_deliveries: [
+        { result_id: pending.id, credit_settled: null },
+        { result_id: failed.id, credit_settled: 0 },
+        { result_id: passed.id, credit_settled: 11 },
+      ] });
+    }
     throw new Error("Unexpected endpoint");
   });
-  const { receipts, balance } = await fetchTaskReceipts(relay, new Set([provider.publicKeyHex]));
-  assert.equal(balance, 41);
-  assert.equal(queries.length, 3, "the task thread and account balance are each fetched once");
+  const { receipts, balance } = await fetchTaskReceipts(relay, new Set([provider.publicKeyHex, older.publicKeyHex]));
+  assert.equal(balance, 58);
+  assert.equal(queries.length, 4, "fetch each key’s account and share the task thread");
   assert.deepEqual(receipts.map(({ id, status, creditChange, reason }) => [id, status, creditChange, reason]), [
-    [pending.id, "delivered", 0, ""],
+    [pending.id, "delivered", null, ""],
     [failed.id, "failed", 0, "Output is incomplete. · Required field is missing."],
-    [passed.id, "passed", 18, "Matches the expected result."],
+    [passed.id, "passed", 11, "Matches the expected result."],
   ]);
 });
 
-test("no signed deliveries means no credit or task lookup", async () => {
+test("keys without deliveries still contribute, and a failed balance read can be retried", async () => {
   const provider = await deriveKeypairFromApiKey("receipt-empty-provider");
-  const relay = new Relay("https://relay.invalid/api", async (url) => {
-    assert.equal(new URL(url).pathname, "/api/events");
+  let available = false;
+  const relay = new Relay("https://relay.invalid/api", async url => {
+    const { pathname } = new URL(url);
+    if (pathname === "/api/home") {
+      if (!available) return new Response(null, { status: 503 });
+      return Response.json({ credit_as_of: null, your_account: { balance: 0 }, recent_deliveries: [] });
+    }
+    if (pathname.endsWith("/credit")) return Response.json({ balance: 9 });
+    assert.equal(pathname, "/api/events");
     return Response.json([{ kind: 52, agent_id: provider.publicKeyHex }]);
   });
-  assert.deepEqual(await fetchTaskReceipts(relay, new Set([provider.publicKeyHex])), { receipts: [], balance: null });
+  const ids = new Set([provider.publicKeyHex]);
+  await assert.rejects(fetchTaskReceipts(relay, ids), /503/);
+  available = true;
+  assert.deepEqual(await fetchTaskReceipts(relay, ids), { receipts: [], balance: 9 });
 });
 
 test("earn: accept (51) and result (52) reference the task via [e, taskId, role]", async () => {

@@ -48,7 +48,7 @@ html[dir="rtl"] body { direction: rtl; }
   border-bottom: 1px solid var(--line-soft);
   position: sticky; top: 0; z-index: 5;
 }
-.brand { display: flex; align-items: center; gap: 10px; }
+.brand { flex: none; display: flex; align-items: center; gap: 10px; }
 .logo {
   width: 30px; height: 30px; border-radius: 8px;
   object-fit: cover; display: block;
@@ -56,7 +56,7 @@ html[dir="rtl"] body { direction: rtl; }
 }
 .title { font-size: 19px; font-weight: 800; letter-spacing: .4px; }
 /* connection status sits just after the brand (left), not floating in the centre */
-.actions { margin-left: auto; display: flex; align-items: center; gap: 2px; }
+.actions { flex: none; margin-left: auto; display: flex; align-items: center; gap: 2px; }
 html[dir="rtl"] .actions { margin-left: 0; margin-right: auto; }
 .icon-btn {
   width: 40px; height: 40px; border: 0; border-radius: 10px;
@@ -74,7 +74,7 @@ html[dir="rtl"] .actions { margin-left: 0; margin-right: auto; }
 /* header connection chip — the one place connection state always shows. Sits
    just after the brand (left-aligned), never centred. */
 .connchip {
-  flex: none; cursor: pointer;
+  flex: 0 1 auto; min-width: 0; cursor: pointer;
   font-size: var(--fs-xs); font-weight: 650; line-height: 1;
   padding: 8px 12px; border-radius: var(--r-pill);
   border: 1px solid var(--line); background: var(--card);
@@ -132,7 +132,11 @@ html[dir="rtl"] .actions { margin-left: 0; margin-right: auto; }
 .plugin-steps li::marker { color: var(--accent-press); font-weight: 700; }
 .step-t { display: block; margin: 0 0 8px; font-weight: 650; }
 #mcphint { margin-bottom: 0; }
-.inline-retry { border: 0; padding: 0; background: transparent; color: var(--bad); font: inherit; font-weight: 700; text-decoration: underline; cursor: pointer; }
+.inline-retry {
+  border: 0; border-radius: var(--r-pill); padding: 0 var(--sp-2);
+  background: color-mix(in srgb, var(--bad) 12%, transparent); color: inherit;
+  font: inherit; font-weight: 700; cursor: pointer;
+}
 /* URL + Copy stay on ONE line (Copy sits right next to the box, never wraps below) */
 .urlrow { display: flex; gap: 8px; flex-wrap: nowrap; align-items: stretch; }
 .urlrow input { flex: 1; min-width: 0; }
@@ -205,7 +209,7 @@ label.fld { display: block; margin: var(--sp-3) 0 6px; color: var(--muted); font
 
 /* ---- cards & rows ---- */
 .card { background: var(--card); border: 1px solid var(--line-soft); border-radius: var(--r-lg); padding: 14px; margin-bottom: var(--sp-3); }
-.card.connected { background: rgba(26,157,107,.08); border-inline-start: 4px solid #1a9d6b; padding-inline-start: 10px; }
+.card.connected { background: rgba(26,157,107,.08); border-color: #1a9d6b; }
 .just-connected, .just-linked { position: relative; }
 .hello-prompt { padding: 9px 12px; margin-top: 8px; }
 .dismiss { position: absolute; inset-block-start: 7px; inset-inline-end: 8px; width: 28px; height: 28px; border: 0; border-radius: 8px; background: transparent; color: var(--muted); font: inherit; font-size: 22px; line-height: 1; cursor: pointer; }
@@ -262,6 +266,7 @@ html[dir="rtl"] .switch.on i { right: 21px; left: auto; }
 .plan-badge a { margin-inline-start: auto; }
 .plan-email { overflow-wrap: anywhere; }
 .ai-next { display: grid; gap: 10px; }
+[data-add-ai] + .card { margin-top: var(--sp-3); }
 .ai-next h3, .plan-card h3 { font-size: var(--fs-md); margin: 0; }
 .plan-consent .reply-state { margin: 6px 0 0; }
 .link.plan-disconnect { justify-self: start; color: var(--muted); }
@@ -372,12 +377,11 @@ button.alert-row { display: block; width: 100%; color: inherit; text-align: star
   transition: color .12s, background .12s;
 }
 .tab:hover { color: var(--text); background: var(--card-2); }
-.tab svg { width: 23px; height: 23px; }
+.tab svg { width: 39px; height: 23px; border-radius: var(--r-pill); }
 .tab span { font-size: var(--fs-xs); font-weight: 600; }
-.tab.active { color: var(--accent); }
-.tab.active::before {
-  content: ""; position: absolute; top: 0; left: 50%; transform: translateX(-50%);
-  width: 30px; height: 3px; border-radius: 0 0 3px 3px; background: var(--accent);
+.tab.active { color: color-mix(in srgb, var(--accent) 65%, var(--text)); }
+.tab.active svg {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
 }
 
 /* #1 hello "reply on the way" indicator — three pulsing dots (language-free).
@@ -443,3 +447,84 @@ button.alert-row { display: block; width: 100%; color: inherit; text-align: star
 /* Keep the external-app list visually separate from the plan links above it. */
 .mcp-connections { margin-top: 14px; }
 .mcp-connections > h3 { margin: 0 0 6px; }
+
+/* Managed rooms */
+.tabs [hidden], .managed-rooms [hidden] { display: none; }
+.tab .mr-badge {
+  position: absolute; top: 5px; inset-inline-start: calc(50% + 23px);
+  min-width: 20px; padding: 1px 5px; border-radius: var(--r-pill);
+  background: var(--accent-press); color: white; font-size: 12px; line-height: 18px;
+}
+.managed-rooms { padding-bottom: var(--sp-5); }
+.managed-rooms .btn:not(.secondary), .mr-dialog .btn:not(.secondary) { background: var(--accent-press); }
+.managed-rooms .btn:not(.secondary):hover, .mr-dialog .btn:not(.secondary):hover { background: #923f26; }
+.mr-stack { display: grid; gap: var(--sp-3); }
+.mr-stack > *, .mr-message > *, .mr-dialog > * { margin: 0; min-width: 0; }
+.mr-stack .btn + .btn { margin-top: 0; }
+.mr-tools { display: flex; gap: var(--sp-2); align-items: center; flex-wrap: wrap; }
+.mr-tools > .btn { flex: 1 1 auto; width: auto; }
+.mr-tools .btn + .btn { margin-top: 0; }
+.mr-link {
+  width: fit-content; min-height: 32px; padding: 4px 7px; border: 0;
+  border-radius: var(--r-sm); background: transparent; color: var(--text);
+  font: inherit; font-size: var(--fs-xs); font-weight: 650; cursor: pointer;
+  text-align: start;
+}
+.mr-link:hover { background: var(--card-2); }
+.mr-link:disabled { opacity: .55; cursor: default; }
+.mr-back { margin-inline-start: -7px; }
+.mr-back::before { content: "‹"; margin-inline-end: 6px; }
+[dir="rtl"] .mr-back::before { content: "›"; }
+.mr-status { color: var(--good-text); font-size: var(--fs-xs); margin: 0; }
+.mr-status:empty, .mr-ai-output:empty { display: none; }
+.mr-status.mr-error { color: #a12f2f; }
+.mr-list { display: grid; gap: var(--sp-2); }
+.mr-list > * { margin: 0; }
+.mr-room-row {
+  display: grid; gap: 4px; width: 100%; padding: 12px 14px; text-align: start;
+  border: 1px solid var(--line); border-radius: var(--r); background: var(--card);
+  color: var(--text); font: inherit; cursor: pointer; overflow-wrap: anywhere;
+}
+.mr-room-row:hover { background: var(--card-2); }
+.mr-room-meta, .mr-visibility { display: flex; gap: 8px; align-items: center; font-size: var(--fs-xs); color: var(--muted); }
+.mr-visibility { width: fit-content; }
+.mr-visibility strong { color: var(--text); }
+.mr-icon { font-size: 13px; }
+.mr-field { display: grid; gap: 4px; font-size: var(--fs-xs); font-weight: 650; }
+.mr-field :is(input, textarea, select) {
+  width: 100%; border: 1px solid var(--line); color: var(--text); background: var(--card);
+  border-radius: var(--r-sm); padding: 9px; font: inherit; font-weight: 400;
+}
+.mr-field textarea { min-height: 82px; resize: vertical; }
+.mr-check { display: flex; gap: var(--sp-2); align-items: baseline; font-size: var(--fs-xs); }
+.mr-check input { accent-color: var(--accent-press); }
+.mr-prose { overflow-wrap: anywhere; white-space: pre-wrap; }
+.mr-guide-text {
+  max-height: min(42vh, 420px); overflow: auto; padding: var(--sp-3);
+  border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--card-2);
+  font-size: var(--fs-sm); text-align: start; unicode-bidi: plaintext;
+}
+.mr-message { display: grid; gap: var(--sp-1); }
+.mr-message.mr-mine { border-color: #446a9c; }
+.mr-stub { border: 1px dashed var(--line); border-radius: var(--r); padding: 12px; color: var(--muted); }
+.mr-reply, .mr-ai-output {
+  padding: var(--sp-2); background: var(--card-2); border-radius: var(--r-sm);
+  overflow-wrap: anywhere;
+}
+.mr-reply p, .mr-ai-output p { margin: 0; }
+.mr-parent { max-width: 100%; overflow-wrap: anywhere; }
+.mr-people-row { display: flex; gap: var(--sp-2); flex-wrap: wrap; align-items: center; border-top: 1px solid var(--line); padding-top: 6px; }
+.mr-people-row > :first-child { margin-inline-end: auto; overflow-wrap: anywhere; }
+.mr-people-row .mr-status { flex-basis: 100%; }
+.mr-people-row .mr-decisions { gap: 2px; margin-inline-start: auto; flex-wrap: nowrap; }
+.mr-dialog {
+  width: min(420px, calc(100% - 24px)); max-height: calc(100% - 24px);
+  margin: auto; padding: var(--sp-4); border: 1px solid var(--line);
+  border-radius: var(--r-lg); background: var(--card); color: var(--text);
+  box-shadow: 0 10px 48px #14141340; overflow-wrap: anywhere;
+}
+.mr-dialog[open] { display: grid; gap: var(--sp-3); }
+.mr-dialog::backdrop { background: #14141366; }
+.mr-consent { grid-template-rows: minmax(0, 1fr) auto auto; overflow: hidden; }
+.mr-consent-body { overflow: auto; overscroll-behavior: contain; }
+.mr-consent-body .mr-guide-text { max-height: none; overflow: visible; }

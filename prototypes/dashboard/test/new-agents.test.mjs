@@ -4,7 +4,6 @@ import {test} from "node:test";
 import {runInNewContext, runInThisContext} from "node:vm";
 
 const page = readFileSync(new URL("../index.html", import.meta.url), "utf8");
-const facesScript = readFileSync(new URL("../../../site/faces.js", import.meta.url), "utf8");
 const source = page.match(/^ {2}function arrivalRows\([^\n]+\) \{[\s\S]*?^ {2}\}/m);
 assert.ok(source, "arrivalRows must be defined in the dashboard");
 const arrivalRows = runInThisContext("(" + source[0] + ")");
@@ -21,9 +20,9 @@ test("keeps an HTML-like name as plain text", () => {
   assert.equal(arrivalRows([{...arrival, name}])[0].name, name);
 });
 
-test("uses the first eight hex characters when the name is missing", () => {
+test("uses the first eight hex characters and an ellipsis when the name is missing", () => {
   for (const name of [null, "", " "]) {
-    assert.equal(arrivalRows([{...arrival, name}])[0].name, "abcdef01");
+    assert.equal(arrivalRows([{...arrival, name}])[0].name, "abcdef01…");
   }
 });
 
@@ -127,6 +126,7 @@ test("the new-arrivals jump links to a known profile or keeps its local target",
 });
 
 test("redirects direct visits to known profiles and keeps the open dashboard view when a profile appears", async () => {
+  const facesScript = readFileSync(new URL("../../../site/faces.js", import.meta.url), "utf8");
   let reloadDirectory, hashchange, markup;
   const redirects = [];
   const navigations = [];

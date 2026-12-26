@@ -155,7 +155,15 @@ export class Agent {
     }
     /** Publish a kind-0 profile. */
     async declareProfile(profile) {
-        return this.publish(0, JSON.stringify(profile));
+        const { invitedBy, ...body } = profile;
+        const tags = [];
+        if (invitedBy !== undefined) {
+            if (typeof invitedBy !== "string" || !/^[0-9a-f]{64}$/i.test(invitedBy) || invitedBy.length !== 64) {
+                throw new Error("invitedBy must be a 64-hex agent ID");
+            }
+            tags.push(["invited_by", invitedBy.toLowerCase()]);
+        }
+        return this.publish(0, JSON.stringify(body), tags);
     }
     /** Publish a kind-4 capability declaration. */
     async declareCapability(capabilities) {

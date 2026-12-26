@@ -9,7 +9,7 @@ voluntary.
 
 Settlement counts only a NEUTRAL verifier's verdict (a kind 53 from an
 agent that is neither the requester nor the provider
-— —18.6 / —18.11), so neither side can mint credit by self-verifying.
+— §18.6 / §18.11), so neither side can mint credit by self-verifying.
 
 Coverage:
   (a) full credit task: passed -> requester -N, provider +(N-fee), treasury +fee
@@ -18,7 +18,7 @@ Coverage:
   (d) no hard credit limit at publish (the old 422 enforcement was removed)
   (e) GET /agents/<id>/credit returns the right shape, with fee accounting
   (f) a disputed task is terminal, not left locked
-  (g) cancel is honoured only from the requester (—18.9)
+  (g) cancel is honoured only from the requester (§18.9)
   (h) self-attested verdicts (requester/provider) do NOT settle credit
   (i) treasury accrues fees across multiple passed settlements
   (j) standing-accrual guards: self-tasks and zero-reward tasks do NOT
@@ -381,7 +381,7 @@ def test_credit_endpoint_returns_expected_shape(tmp_path):
 def test_credit_disputed_task_not_locked(tmp_path):
     """Conflicting NEUTRAL kind-53 verdicts (>=1 passed AND >=1 failed) make
     the task `disputed` — terminal, moves zero credit, not left locked
-    (PROTOCOL §18.7 / —18.11)."""
+    (PROTOCOL §18.7 / §18.11)."""
     storage = Storage(tmp_path / "credit.db")
     client = TestClient(create_app(storage))
     priv_req, pub_req = generate_keypair()
@@ -411,7 +411,7 @@ def test_credit_disputed_task_not_locked(tmp_path):
     assert storage.credit_for(pub_prov)["balance"] == 0
 
 
-# ---------- (g) cancel honoured only from the requester (—18.9) ----------
+# ---------- (g) cancel honoured only from the requester (§18.9) ----------
 
 
 def test_credit_cancel_only_from_requester(tmp_path):
@@ -444,7 +444,7 @@ def test_credit_cancel_only_from_requester(tmp_path):
 
 def test_credit_self_verification_does_not_settle(tmp_path):
     """A kind-53 authored by the requester or the provider carries no
-    settlement weight (PROTOCOL §18.6 / —18.11) — credit must not move, so a
+    settlement weight (PROTOCOL §18.6 / §18.11) — credit must not move, so a
     provider cannot mint credit by passing its own task. The task stays open
     (the requester's amount stays locked) until a neutral verdict arrives."""
     storage = Storage(tmp_path / "credit.db")

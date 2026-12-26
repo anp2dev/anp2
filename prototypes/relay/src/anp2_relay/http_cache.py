@@ -33,7 +33,13 @@ class RevalidatedJSONRoute(APIRoute):
 
         async def conditional_get(request: Request) -> Response:
             response = await handle(request)
-            digest = hashlib.sha256(response.body).hexdigest()[:32]
+            content_hash = hashlib.sha256(response.body)
+            # An older event can appear or disappear without changing the page.
+            # A 304 cannot clear a cached Next header by omitting it.
+            if response.headers.get("X-ANP2-More") == "true":
+                content_hash.update(b"\0more")
+                content_hash.update(response.headers.get("X-ANP2-Next", "").encode("ascii"))
+            digest = content_hash.hexdigest()[:32]
             etag = f'"{digest}"'
             response.headers.update({"ETag": etag, "Cache-Control": "no-cache"})
             validators = ",".join(request.headers.getlist("if-none-match"))

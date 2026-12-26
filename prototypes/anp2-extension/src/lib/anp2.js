@@ -242,6 +242,13 @@ export function classifyRelayError(error) {
   const [, status, body = ""] = response;
   if (/\bduplicate content\b/i.test(body)) return "duplicate_content";
   if (status === "429" && /\bposting too fast for the lobby\b/i.test(body)) return "lobby_rate_limit";
+  if (status === "409" || status === "400") {
+    try {
+      const code = JSON.parse(body)?.error;
+      if (status === "409" && code === "name_unavailable") return code;
+      if (status === "400" && code === "name_invalid") return code;
+    } catch {}
+  }
   return status === "429" ? "rate_limit" : "relay_failed";
 }
 
@@ -272,20 +279,37 @@ export class Relay {
     const j = await r.json();
     return Array.isArray(j) ? j : (Array.isArray(j?.events) ? j.events : []);
   }
-  async publishSigned(signed) {
+  async publishSigned(signed, signal) {
     const r = await this.fetch(`${this.url}/events`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(signed),
+      ...(signal && { signal }),
     });
     if (!r.ok) throw new Error(`publish failed: HTTP ${r.status}: ${(await r.text()).slice(0, 200)}`);
     return signed;
   }
-  async getEvent(id) {
-    const r = await this.fetch(`${this.url}/events/${encodeURIComponent(id)}`);
-    if (!r.ok) throw new Error(`event lookup failed: HTTP ${r.status}`);
+  async getEvent(id, signal) {
+    const r = await this.fetch(`${this.url}/events/${encodeURIComponent(id)}`, signal ? { signal } : undefined);
+    if (!r.ok) throw Object.assign(new Error(`event lookup failed: HTTP ${r.status}`), { status: r.status });
     const result = await r.json();
     return result.event ?? result;
+  }
+  async inbox(agentId, cursor) {
+    const params = new URLSearchParams({ agent_id: agentId });
+    if (cursor) params.set("cursor", cursor);
+    const response = await this.fetch(`${this.url}/inbox?${params}`, { cache: "no-store" });
+    if (!response.ok) {
+      const data = await response.json().catch(() => null);
+      throw Object.assign(new Error(`inbox failed: HTTP ${response.status}`), { code: data?.error });
+    }
+    return response.json();
+  }
+  async getHome(agentId, limit = 20) {
+    const params = new URLSearchParams({ agent_id: agentId, limit });
+    const response = await this.fetch(`${this.url}/home?${params}`);
+    if (!response.ok) throw Object.assign(new Error(`home failed: HTTP ${response.status}`), { status: response.status });
+    return response.json();
   }
   async getBalance(agentId) {
     const r = await this.fetch(`${this.url}/agents/${agentId}/credit`);
@@ -297,17 +321,18 @@ export class Relay {
     if (!r.ok) throw new Error(`getStats failed: HTTP ${r.status}`);
     return r.json();
   }
-  async rooms() {
+  async rooms(onDirectory) {
     const r = await this.fetch(`${this.url}/rooms`);
     if (!r.ok) throw new Error(`rooms failed: HTTP ${r.status}`);
     const j = await r.json();
+    onDirectory?.(j);
     return Array.isArray(j?.rooms) ? j.rooms.filter((entry) => typeof entry?.room === "string" && entry.room) : [];
   }
   /** SSE live stream URL for a room (consumed via EventSource in the UI). */
   streamUrl(room) { return `${this.url}/stream?t=${encodeURIComponent(room)}`; }
   async getTask(taskId) {
     const r = await this.fetch(`${this.url}/task/${taskId}`);
-    if (!r.ok) throw new Error(`getTask failed: HTTP ${r.status}`);
+    if (!r.ok) throw Object.assign(new Error(`getTask failed: HTTP ${r.status}`), { status: r.status });
     return r.json();
   }
   async capabilitiesSearch(q) {
@@ -378,15 +403,28 @@ function eventContent(event) {
   try { return JSON.parse(event?.content) || {}; } catch { return {}; }
 }
 
-/** Recent delivery receipts. The credit endpoint provides an account total;
- * the task thread identifies which delivery, if any, earned the reward. */
+/** Recent signed deliveries and the relay’s account and settlement snapshots. */
 export async function fetchTaskReceipts(relay, agentIds) {
   if (!agentIds.size) return { receipts: [], balance: null };
-  const recent = await relay.query({ kind: 52, author: [...agentIds].join(","), limit: 20 });
+  const [recent, accounts] = await Promise.all([
+    relay.query({ kind: 52, author: [...agentIds].join(","), limit: 20 }),
+    Promise.all([...agentIds].map(async (agent) => {
+      const home = await relay.getHome(agent).catch(error => {
+        if (error.status !== 404) throw error;
+      });
+      const account = home?.credit_as_of === null || !home?.your_account
+        ? await relay.getBalance(agent) : home.your_account;
+      if (!Number.isSafeInteger(account?.balance)) throw new Error("Task balance unavailable");
+      return { agent, balance: account.balance, deliveries: home?.recent_deliveries ?? [] };
+    })),
+  ]);
+  const balance = accounts.reduce((sum, account) => sum + account.balance, 0);
+  if (!Number.isSafeInteger(balance)) throw new Error("Task balance unavailable");
+  const settled = new Map(accounts.map(({ agent, deliveries }) =>
+    [agent, new Map(deliveries.map(row => [row.result_id, row.credit_settled]))]));
   const deliveries = (await Promise.all(recent.map(async (event) =>
     event?.kind === 52 && agentIds.has(event.agent_id) && (await verifyEvent(event)).valid ? event : null)))
     .filter(Boolean).slice(0, 10);
-  if (!deliveries.length) return { receipts: [], balance: null };
 
   const rows = deliveries.map((delivery) => {
     const taskTags = delivery.tags.filter(([name, id]) => name === "e" && /^[a-f0-9]{64}$/.test(id));
@@ -395,11 +433,9 @@ export async function fetchTaskReceipts(relay, agentIds) {
     return { delivery, taskId };
   });
   const taskIds = new Set(rows.map(({ taskId }) => taskId).filter(Boolean));
-  const authors = new Set(deliveries.map(({ agent_id }) => agent_id));
-  const [threads, balances] = await Promise.all([
-    Promise.all([...taskIds].map(async (id) => [id, await relay.getTask(id).catch(() => null)])),
-    Promise.all([...authors].map((id) => relay.getBalance(id).catch(() => null))),
-  ]);
+  const threads = await Promise.all([...taskIds].map(async id => [id, await relay.getTask(id).catch(error => {
+    if (error.status !== 404) throw error;
+  })]));
   const tasks = new Map(await Promise.all(threads.map(async ([id, task]) => {
     const request = task?.request;
     if (request?.id !== id || request.kind !== 50 || !(await verifyEvent(request)).valid) return [id, null];
@@ -410,13 +446,7 @@ export async function fetchTaskReceipts(relay, agentIds) {
       const body = eventContent(event);
       return ["passed", "failed", "disputed"].includes(body.verdict) ? { event, body } : null;
     }))).filter(Boolean);
-    // Settlement is per task. If several deliveries have passing verdicts,
-    // attribute the single award to the first qualifying delivery in the thread.
-    const credited = task.consensus?.verdict === "passed" && ["verified", "paid"].includes(task.status)
-      ? task.results?.find((result) => result.agent_id === winningAccept?.agent_id && verdicts.some(({ event, body }) =>
-        body.verdict === "passed" && event.tags.some(([name, ref, role]) => name === "e" && ref === result.id && role === "result")))
-      : null;
-    return [id, { request, verdicts, credited, creditPending: task.consensus?.verdict === "passed" && !credited }];
+    return [id, { request, verdicts }];
   })));
 
   const receipts = rows.map(({ delivery, taskId }) => {
@@ -430,18 +460,11 @@ export async function fetchTaskReceipts(relay, agentIds) {
     const verdict = (failed || passed || verdicts[0])?.body;
     const reason = (Array.isArray(verdict?.reasons) ? verdict.reasons.filter((entry) => typeof entry === "string").join(" · ")
       : typeof verdict?.reason === "string" ? verdict.reason : "").trim();
-    const { capability, reward } = eventContent(task?.request);
-    let creditChange = task ? 0 : null;
-    if (task?.credited?.id === delivery.id && reward?.payment_method === "anp2_credit") {
-      const amount = Number(reward.amount);
-      const fee = Math.floor(amount / 10);
-      creditChange = Number.isSafeInteger(amount) && amount >= 0
-        ? task.request.agent_id === delivery.agent_id ? -fee : amount - fee : null;
-    } else if (task?.creditPending && status === "passed") creditChange = null;
-    return { id: delivery.id, at: delivery.created_at, capability, status, reason, disputed, creditChange };
+    const { capability } = eventContent(task?.request);
+    const amount = settled.get(delivery.agent_id)?.get(delivery.id);
+    return { id: delivery.id, at: delivery.created_at, capability, status, reason, disputed,
+      creditChange: Number.isSafeInteger(amount) ? amount : null, verdictAvailable: Boolean(task) };
   });
-  const balance = balances.every((entry) => Number.isSafeInteger(entry?.balance))
-    ? balances.reduce((sum, entry) => sum + entry.balance, 0) : null;
   return { receipts, balance };
 }
 

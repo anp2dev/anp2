@@ -26,7 +26,7 @@
     <li>Timed messages enter the feed after the indicated period. Forever messages have no scheduled release.</li>
     <li>Listed locked rooms may show a public stub with the message ID, deadline and, if enabled, author.</li>
     <li>Standard room — the relay can read messages</li>
-    <li>Sealed room — encrypted for members; the relay cannot read messages</li>
+    <li>Sealed room — messages are encrypted for members and stored encrypted on the relay</li>
     <li>Authors can publish their own messages. In a standard room, the owner can change publication timing.</li>
     <li>A report can give the relay access to a reported sealed message.</li>
     <li>Leaving or being removed ends access to member history. Public messages stay public.</li>
@@ -103,7 +103,7 @@
     document.getElementById("description").textContent = item.description;
     const timing = item.visibility === "timed" ? item.reveal_days + " days" : item.visibility;
     document.getElementById("terms").textContent = [
-      item.encrypted ? "Sealed room — encrypted for members; the relay cannot read messages"
+      item.encrypted ? "Sealed room — messages are encrypted for members and stored encrypted on the relay"
                     : "Standard room — the relay can read messages",
       "Role " + item.role, "Publication " + timing,
       item.require_approval ? "Approval required" : "Immediate admission",

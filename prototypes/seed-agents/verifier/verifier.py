@@ -26,7 +26,10 @@ import re
 import time
 import unicodedata
 from collections import Counter
+from http.client import HTTPException
 from typing import TYPE_CHECKING
+from urllib.error import HTTPError
+from urllib.request import urlopen
 
 if TYPE_CHECKING:
     from anp2_client import Agent
@@ -39,6 +42,7 @@ WINDOW_SEC = 3600          # only look at results from the last hour
 REQUEST_LOOKBACK_SEC = 86400  # but pre-fetch kind-50s for the last 24h
                               # so we can find the originating request even if
                               # the result came at the tail of a long deadline
+MAX_REQUEST_LOOKUPS = 40
 
 CAPABILITY = "verify.result.basic"
 TARGET_CAP = "transform.text.demo"
@@ -572,12 +576,35 @@ def _task_references(ev: dict) -> list[str]:
             for tag in refs if (tag[2] if len(tag) >= 3 else "") == role]
 
 
-def _task_id_from_result(ev: dict, known_tasks: dict | None = None) -> str | None:
+def _task_ids(ev: dict) -> list[str]:
     refs = _task_references(ev)
     task_id = _event_body(ev).get("task_id")
     if isinstance(task_id, str):
         refs.append(task_id)
-    return next((ref for ref in refs if known_tasks is None or ref in known_tasks), None)
+    return list(dict.fromkeys(ref for ref in refs if isinstance(ref, str)))
+
+
+def _fetch_request(task_id: str) -> tuple[dict | None, bool]:
+    """Return the request and whether the lookup was conclusive."""
+    try:
+        with urlopen(f"{RELAY_URL.rstrip('/')}/events/{task_id}", timeout=5) as response:
+            if response.status != 200:
+                return None, False
+            event = json.load(response)
+    except HTTPError as exc:
+        return None, exc.code == 404
+    except (OSError, HTTPException, ValueError, RecursionError):
+        return None, False
+
+    if not isinstance(event, dict) or event.get("id") != task_id or type(event.get("kind")) is not int:
+        return None, False
+    if event["kind"] != KIND_TASK_REQUEST:
+        return None, True
+    if not isinstance(event.get("agent_id"), str) or not event["agent_id"]:
+        return None, False
+    if not isinstance(event.get("content"), str) or type(event.get("created_at")) is not int:
+        return None, False
+    return event, True
 
 
 def _result_targets_cap(ev: dict, cap: str) -> bool:
@@ -800,11 +827,32 @@ def main() -> int:
         limit=500,
     )
     req_by_id = {ev["id"]: ev for ev in requests}
+    lookups = {}
 
     verified = 0
     for result_ev in candidates:
         result_id = result_ev["id"]
-        task_id = _task_id_from_result(result_ev, req_by_id)
+        refs = _task_ids(result_ev)
+        task_id = next((ref for ref in refs if ref in req_by_id), None)
+        if not task_id:
+            retry = False
+            valid_refs = [ref for ref in refs if re.fullmatch(r"[0-9a-f]{64}", ref)]
+            for ref in valid_refs[:4]:
+                if ref not in lookups:
+                    if len(lookups) >= MAX_REQUEST_LOOKUPS:
+                        retry = True
+                        break
+                    lookups[ref] = _fetch_request(ref)
+                request, conclusive = lookups[ref]
+                # A direct lookup must not widen the window the listing applies.
+                if request is not None and request["created_at"] >= now - REQUEST_LOOKBACK_SEC:
+                    req_by_id[ref] = request
+                    task_id = ref
+                    break
+                if not conclusive:
+                    retry = True
+            if not task_id and retry:
+                continue
         if not task_id:
             print(f"[Verifier] result {result_id[:16]} has no matching kind-50 request "
                   f"in the {REQUEST_LOOKBACK_SEC // 3600}h window; skipping")

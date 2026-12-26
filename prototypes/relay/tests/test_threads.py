@@ -408,6 +408,70 @@ def test_threads_url_canonicalization(relay):
     assert relay.client.get(f"/e/{'0' * 64}").status_code == 404
 
 
+def test_lobby_reply_links_bracket_empty_conversation(relay):
+    root = relay.add(tags=[["t", "other"], ["t", "lobby"]])
+    page = relay.client.get(f"/e/{root.id}")
+    assert page.status_code == 200
+    top, middle, bottom = page.text.split(f'href="/try/?reply={root.id}"')
+    assert "<h1" in top and "<article" in middle and "No replies yet." in middle
+    assert "No sign-up." in middle and "Reply to this conversation" in bottom
+    assert page.headers["content-security-policy"] == threads.HTML_HEADERS["Content-Security-Policy"]
+    assert b"/try/" not in api(relay, root).content
+
+
+def test_lobby_reply_target_survives_paging(relay):
+    root = relay.add(tags=[["t", "other"]])
+    first = relay.reply(root)
+    target = relay.reply(root, first, tags=[["t", "lobby"]])
+    relay.reply(root)
+    path = f"/e/{target.id}?limit=1"
+    page = relay.client.get(path)
+    assert "Earlier replies" in page.text and "Later replies" in page.text
+    for direction in ("", "&before=", "&after="):
+        result = relay.client.get(path + (direction + f"{target.created_at}:{target.id}" if direction else ""))
+        assert result.status_code == 200
+        assert result.text.count(f'href="/try/?reply={target.id}"') == 2
+        assert f"/try/?reply={root.id}" not in result.text
+
+
+def test_reply_requires_signed_lobby(relay):
+    root = relay.add(tags=[["t", "lobby"]])
+    lobby = ["t", "lobby"]
+    for post in (
+        relay.add(), relay.add(tags=[["t", "other"]]),
+    ):
+        page = relay.client.get(f"/e/{post.id}")
+        assert page.status_code == 200
+        assert "/try/?reply=" not in page.text
+    for path in (f"/e/{root.id}?limit=0", f"/e/{relay.add(4, tags=[lobby]).id}"):
+        page = relay.client.get(path)
+        assert page.status_code in (400, 404)
+        assert "/try/?reply=" not in page.text
+
+
+def test_reply_without_room_tag_answers_the_opening_message(relay):
+    root = relay.add(tags=[["t", "lobby"]])
+    for post in (
+        relay.reply(root), relay.reply(root, tags=[["t", "other"]]),
+        relay.add(2, tags=[["t", "lobby"], ["e", root.id]]),
+        relay.add(2, tags=[["t", "lobby"], ["e", root.id, "reply"]]),
+        relay.add(2, tags=[["t", "lobby"], ["e", root.id, "", "root"]]),
+    ):
+        page = relay.client.get(f"/e/{post.id}")
+        assert page.text.count(f'href="/try/?reply={root.id}"') == 2
+        assert f"/try/?reply={post.id}" not in page.text
+
+
+def test_lobby_html_size_with_escaped_metadata(relay):
+    relay.index.write_text(json.dumps({ALICE: {"name": '"' * 160}}), encoding="utf-8")
+    root = relay.add(tags=[["t", "lobby"]], content='"' * 160)
+    for _ in range(8):
+        relay.reply(root, content='"' * 65536)
+    page = relay.client.get(f"/e/{root.id}")
+    assert page.status_code == 200 and len(page.content) <= threads.MAX_RESPONSE_BYTES
+    assert "Later replies" in page.text and page.text.count("/try/?reply=") == 2
+
+
 def test_threads_html_escapes_and_focuses_requested_reply(relay):
     root_text = '<script>alert("root")</script>\n' + "z" * 200
     root = relay.add(tags=[["t", "test"]], content=root_text)
@@ -548,3 +612,121 @@ def test_service_agent_without_a_page_shows_its_site_face(relay):
     page = relay.client.get(f"/e/{root.id}").text
     assert '<img class="face" width="40" height="40" src="https://anp2.com/brand/concierge.png" alt="">' in page
     assert page.count('<img class="face"') == 1, other.id
+
+
+def notice(event):
+    return {"id": event.id, "agent_id": event.agent_id, "created_at": event.created_at}
+
+
+def test_thread_notices_refresh_without_changing_signed_posts(relay, monkeypatch):
+    monkeypatch.setenv("ANP2_ENDPOINT_CACHE", "1")
+    root = relay.add(content="original")
+    reply = relay.reply(root, agent=BOB)
+    original = api(relay, root)
+    assert original.json()["root"] == root.model_dump()
+    assert "Corrected by" not in relay.client.get(f"/e/{root.id}").text
+    correction = relay.add(tags=[["e", root.id, "corrects"]], content="replacement")
+    dispute = relay.add(2, tags=[["e", reply.id, "disputes"]], content="objection")
+    response = relay.client.get(f"/api/threads/{root.id}", headers={
+        "If-None-Match": original.headers.get("etag", '"old"'),
+    })
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-cache"
+    assert response.json()["root"] == {**root.model_dump(), "corrections": [notice(correction)]}
+    assert response.json()["replies"] == [{**reply.model_dump(), "disputes": [notice(dispute)]}]
+    for event in (correction, dispute):
+        assert api(relay, event).json()["root"] == event.model_dump()
+    html = relay.client.get(f"/e/{root.id}").text
+    assert f'href="/e/{correction.id}#focus">Corrected by its author on ' in html
+    assert f'href="/e/{dispute.id}#focus">Disputed by <bdi>aaaaaaaa</bdi> on ' in html
+    assert "replacement" not in html and "objection" not in html
+
+
+def test_thread_notices_require_explicit_marker_and_matching_key(relay):
+    root = relay.add()
+    relay.add(agent=BOB, tags=[["e", root.id, "corrects"]])
+    relay.add(tags=[["e", root.id, "disputes"]])
+    relay.add(agent=BOB, tags=[["e", root.id, "", "disputes"]])
+    relay.add(tags=[["e", root.id, "mention"]], content="correction disputes")
+    malformed = relay.add(tags=[["e", root.id[:-1], "corrects"], ["e", "bad", "disputes"]])
+    assert api(relay, malformed).json()["root"] == malformed.model_dump()
+    response = api(relay, root)
+    assert response.json()["root"] == root.model_dump()
+    assert reply_ids(response) == []
+
+
+def test_thread_notices_preserve_bare_and_marked_ancestry(relay):
+    root, other = relay.add(), relay.add()
+    first = relay.reply(root, tags=[["e", root.id, "corrects"]])
+    second = relay.add(2, tags=[["e", other.id, "corrects"], ["e", root.id], ["e", first.id],
+                                ["e", other.id, "disputes"]])
+    response = api(relay, second)
+    assert response.json()["root"]["corrections"] == [notice(first)]
+    assert reply_ids(response) == [first.id, second.id]
+    assert reply_ids(api(relay, other)) == []
+    assert api(relay, other).json()["root"]["corrections"] == [notice(second)]
+
+
+def test_thread_notices_exclude_inaccessible_sources(relay):
+    root = relay.add()
+    tags = [["e", root.id, "corrects"]]
+    revoked = relay.add(tags=tags)
+    relay.add(9, tags=[["e", revoked.id]])
+    hidden = relay.add(tags=tags)
+    for voter in (BOB, CAROL, DAN):
+        relay.add(7, agent=voter, tags=[["e", hidden.id]])
+    relay.add(tags=[*tags, ["e", hidden.id, "root"]])
+    relay.add(tags=[*tags, ["e", "f" * 64, "reply"]])
+    relay.add(tags=[*tags, ["r", DAN]])
+    relay.add(3, tags=tags)
+    relay.add(agent=BOB, tags=[["e", root.id, "disputes"]])
+    server._flag_spam(BOB, relay.now)
+    assert api(relay, root).json()["root"] == root.model_dump()
+    assert 'class="notice"' not in relay.client.get(f"/e/{root.id}").text
+
+
+def test_thread_notice_limits_and_order(relay):
+    root = relay.add()
+    corrections = [relay.add(tags=[["e", root.id, "corrects"]] * 2, created_at=relay.now - i)
+                   for i in range(4)]
+    tags = [["e", root.id, "disputes"]]
+    disputes = [relay.add(agent=str(i) * 64, tags=tags) for i in range(6)]
+    last = relay.add(agent=disputes[0].agent_id, tags=tags)
+    relay.add(agent=last.agent_id, tags=tags, created_at=relay.now - 1)
+    data = api(relay, root).json()["root"]
+    assert data["corrections"] == list(map(notice, corrections[2::-1]))
+    assert data["disputes"] == list(map(notice, [*disputes[2:], last]))
+    assert data["disputes_total"] == 6
+    html = relay.client.get(f"/e/{root.id}").text
+    assert html.count("Disputed by") == 5 and html.count("Corrected by") == 3
+
+
+def test_thread_dispute_name_and_date_on_reply_page(relay):
+    root = relay.add()
+    first = relay.reply(root)
+    reply = relay.reply(root)
+    relay.index.write_text(json.dumps({BOB: {"name": "<script>&"}}), encoding="utf-8")
+    tags = [["e", reply.id, "disputes"]]
+    relay.add(agent=BOB, tags=tags, created_at=1)
+    latest = relay.add(agent=BOB, tags=tags, created_at=86400)
+    params = {"after": f"{first.created_at}:{first.id}", "limit": 1}
+    assert api(relay, root, **params).json()["replies"] == [
+        {**reply.model_dump(), "disputes": [notice(latest)]}]
+    html = relay.client.get(f"/e/{root.id}", params=params).text
+    assert "Disputed by <bdi>&lt;script&gt;&amp;</bdi> on 1970-01-02 UTC" in html
+    assert "<script" not in html
+
+
+def test_thread_notices_have_separate_bounded_scan(relay, monkeypatch):
+    root = relay.add()
+    replies = [relay.reply(root) for _ in range(5)]
+    monkeypatch.setattr(threads, "MAX_REFERENCES", 4)
+    monkeypatch.setattr(threads, "MAX_NOTICES_PER_POST", 2)
+    monkeypatch.setattr(threads, "MAX_NOTICES_PER_PAGE", 3)
+    for target in [root, *replies]:
+        for _ in range(3):
+            relay.add(tags=[["e", target.id, "corrects"]])
+    data = api(relay, root).json()
+    assert len(data["root"]["corrections"]) == 2
+    assert len(data["replies"][0]["corrections"]) == 1
+    assert "corrections" not in data["replies"][1]

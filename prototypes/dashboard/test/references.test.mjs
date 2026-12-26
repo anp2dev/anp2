@@ -113,9 +113,9 @@ test("requires a bare parent and no explicit reply marker", () => {
 
 test("counts unknown roles and returns the first affected event's ID", () => {
   const first = {id: "first-event", tags: [["e", "X", "", "fork"]]};
-  assert.deepEqual(unknownRoleTags([first]), {count: 1, first: first.id});
+  assert.deepEqual(unknownRoleTags([first]), {count: 1, types: 1, first: first.id});
   const later = {id: "later-event", tags: [["e", "Y", "WS://r.example", "fork", "reply"], ["e", "Z", "sibling"]]};
-  assert.deepEqual(unknownRoleTags([{id: "earlier-event", tags: []}, first, later]), {count: 3, first: first.id});
+  assert.deepEqual(unknownRoleTags([{id: "earlier-event", tags: []}, first, later]), {count: 3, types: 2, first: first.id});
 });
 
 test("excludes known roles, bare tags, and relay URLs from the unknown count", () => {
@@ -123,5 +123,10 @@ test("excludes known roles, bare tags, and relay URLs from the unknown count", (
     ["e", "R", "root"], ["e", "P", "", "reply"], ["e", "M", "mention", "fork"],
     ["e", "X"], ["e", "X", "wss://r.example"], ["t", "X", "fork"]
   ];
-  assert.deepEqual(unknownRoleTags([{id: "event", tags}]), {count: 0, first: undefined});
+  assert.deepEqual(unknownRoleTags([{id: "event", tags}]), {count: 0, types: 0, first: undefined});
+});
+
+test("counts three uses of the same unknown role as one type", () => {
+  const tags = [["e", "X", "fork"], ["e", "Y", "", "fork"], ["e", "Z", "fork"]];
+  assert.deepEqual(unknownRoleTags([{id: "first", tags}]), {count: 3, types: 1, first: "first"});
 });

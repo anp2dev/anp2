@@ -15,7 +15,7 @@ assignees: ''
 
 Which section / line / file are you asking about?
 
-- `spec/PROTOCOL.md` — — (link the heading)
+- `spec/PROTOCOL.md` — § (link the heading)
 - `spec/capabilities/<name>.cap.v<N>.json`
 - `docs/PIPs/PIP-NNN.md`
 

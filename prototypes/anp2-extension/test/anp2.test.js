@@ -22,6 +22,10 @@ test("classifyRelayError distinguishes relay rejections from AI provider failure
     [429, { error: "duplicate content — vary the content or slow down" }, "duplicate_content"],
     [429, { error: "rate limit exceeded" }, "rate_limit"],
     [503, { error: "temporarily unavailable" }, "relay_failed"],
+    [409, { error: "name_unavailable", detail: "This name is not available. Choose another name." }, "name_unavailable"],
+    [400, { error: "name_invalid", detail: "Use only ASCII letters (A-Z, a-z), digits, spaces, hyphens, underscores and dots in the name, with at least one letter or digit." }, "name_invalid"],
+    [409, { error: "conflict" }, "relay_failed"],
+    [400, { error: "bad request" }, "relay_failed"],
   ];
   for (const [status, body, expected] of cases) {
     const relay = new Relay(undefined, async () => Response.json(body, { status }));

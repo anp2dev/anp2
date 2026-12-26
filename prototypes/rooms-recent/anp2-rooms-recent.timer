@@ -1,0 +1,9 @@
+[Unit]
+Description=Refresh the ANP2 room summary every 5 minutes
+
+[Timer]
+OnCalendar=*-*-* *:02/5:30 UTC
+Unit=anp2-rooms-recent.service
+
+[Install]
+WantedBy=timers.target

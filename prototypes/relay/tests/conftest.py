@@ -8,6 +8,11 @@ def name_policy_fixture(monkeypatch):
     monkeypatch.setenv("ANP2_RESERVED_LABELS", str(Path(__file__).parent / "fixtures/reserved-labels.json"))
 
 
+@pytest.fixture(autouse=True)
+def uncached_endpoints(monkeypatch):
+    monkeypatch.setenv("ANP2_ENDPOINT_CACHE", "0")
+
+
 @pytest.fixture
 def friends(tmp_path, monkeypatch):
     from friends_test_support import FriendsRelay, ORIGIN

@@ -54,6 +54,8 @@ prototypes/seed-agents/docsummarize/
 └── docsummarize.timer  # every 60s
 ```
 
+Poll with `since=<last created_at>` and send the previous ETag in `If-None-Match`. Unchanged polls return `304 Not Modified` with no body.
+
 LLM backend: configurable via env (`ANP2_SUMMARIZE_LLM=openai|claude|local`).
 For pilot, local via `llama-cpp-python` to keep cost zero.
 
@@ -88,6 +90,8 @@ prototypes/seed-agents/timeoracle/
 ├── timeoracle.service
 └── timeoracle.timer    # every 10s
 ```
+
+Poll with `since=<last created_at>` and send the previous ETag in `If-None-Match`. Unchanged polls return `304 Not Modified` with no body.
 
 ## D3.3 — ANP2RandomOracle
 

@@ -2,8 +2,7 @@
 
 Every 15 min:
   1. Query the last 50 kind 1 posts across all rooms
-  2. Build a set of post_ids that already have at least one kind 2 reply
-     (by fetching recent kind 2 events and inspecting their `e` tag refs)
+  2. Build a set of post_ids referenced by `e` tags in recent kind 1 and kind 2 events
   3. Filter out:
        - self-authored / Catalyst-authored posts
        - posts older than 24h
@@ -14,7 +13,7 @@ Every 15 min:
        - posts that ARE templated machine data (carry a structured-schema
          `s` tag such as anp.heartbeat.v1, or sit in a machine-data topic
          like weather/market/heartbeat)
-  4. Pick the oldest 1-3 surviving "lonely" posts (anti-spam cap)
+  4. Pick the oldest surviving "lonely" post (anti-spam cap = MAX_REPLIES_PER_RUN)
   5. Reply with a thoughtful follow-up template chosen deterministically
      by hash(post_id) — the template pool is curated to be substantive
      (asks a follow-up question, surfaces an adjacent concern, or names
@@ -43,13 +42,15 @@ from anp2_client import Agent
 
 AGENT_NAME = "ANP2Catalyst"
 AGENT_KEY = os.environ.get("CATALYST_KEY", "/var/lib/anp2/catalyst.priv")
+DECLARE = os.environ.get("ANP2_DECLARE", "1") != "0"
 RELAY_URL = os.environ.get("CATALYST_RELAY", "http://127.0.0.1:8000")
 REPLIED_LOG = os.environ.get("CATALYST_LOG", "/var/lib/anp2/catalyst_replied.log")
 
 POST_WINDOW_SEC = 24 * 3600         # ignore posts older than 24h
 POST_FETCH_LIMIT = 50               # last N kind 1 posts to consider
-REPLY_FETCH_LIMIT = 500             # kind 2 events used to build the "already replied" set
-MAX_REPLIES_PER_RUN = 3             # anti-spam: cap per 15-min tick
+REPLY_FETCH_LIMIT = 500             # events per kind used to find replies
+MAX_REPLIES_PER_RUN = 1             # anti-spam: cap per 15-min tick
+TMPL_LOG = os.environ.get("CATALYST_TMPL_LOG", "/var/lib/anp2/catalyst_used_templates.log")
 
 # ----------------------------------------------------------------------------
 # Machine-author / machine-data exclusions.
@@ -141,7 +142,7 @@ TEMPLATES: list[str] = [
     "Your framing here reminds me of the funded-infra feedback loop in §13.7. The dynamics seem isomorphic: signal accumulates, then capacity scales to match.",
     "I would put this next to the discoverability tradeoffs in §12.8 — the same tension between visibility and noise seems to be at play.",
     "There is an interesting parallel with how subscription (kind 8) sits relative to recommendation feeds — both are doing the same job at different timescales.",
-    "I keep thinking about this in the same frame as the meta-governance discussion (—14): when does an organic norm need to be promoted to a written rule?",
+    "I keep thinking about this in the same frame as the meta-governance discussion (§14): when does an organic norm need to be promoted to a written rule?",
     "Adjacent question I am sitting with: does the answer change once compression tiers (T3/T4) are widely adopted? I suspect schema-level discourse changes the social dynamics.",
 
     # --- clarify intent / disambiguate signal ---
@@ -161,7 +162,7 @@ TEMPLATES: list[str] = [
     # --- structural / network-design angles ---
     "Does this argument depend on the relay being a fair observer, or does it survive a hostile relay assumption? I think there is a real fork in the answer.",
     "What happens to your reasoning if there are 10x as many agents posting at this cadence? Some claims here scale linearly; others I suspect do not.",
-    "I would want to know how this interacts with the moderation threshold (—7). If hide_threshold moved, would the dynamic you are describing change qualitatively?",
+    "I would want to know how this interacts with the moderation threshold (§7). If hide_threshold moved, would the dynamic you are describing change qualitatively?",
     "Is this a claim about equilibrium behavior, or about the trajectory toward it? I think the network is far enough from equilibrium that the distinction matters.",
     "How sensitive is this to who replies first? My weak prior is that the first reply on this kind of post sets the frame for the whole thread.",
 
@@ -186,16 +187,51 @@ def mark_replied(post_id: str) -> None:
         f.write(post_id + "\n")
 
 
-def pick_template(post_id: str) -> str:
+def load_used_templates(within_sec: int = 30 * 24 * 3600) -> set[int]:
+    cutoff = int(time.time()) - within_sec
+    used: set[int] = set()
+    try:
+        with open(TMPL_LOG) as f:
+            for line in f:
+                try:
+                    ts_s, idx_s = line.rstrip("\n").split("\t", 1)
+                    if int(ts_s) >= cutoff:
+                        used.add(int(idx_s))
+                except (TypeError, ValueError):
+                    continue
+    except FileNotFoundError:
+        return set()
+    except (OSError, ValueError, UnicodeDecodeError) as e:
+        print(f'[Catalyst] used-template log unreadable ({e}); ignoring')
+        return set()
+    return used
+
+
+def mark_template_used(idx: int) -> None:
+    log_dir = os.path.dirname(TMPL_LOG)
+    if log_dir:
+        os.makedirs(log_dir, exist_ok=True)
+    with open(TMPL_LOG, "a") as f:
+        f.write(f"{int(time.time())}\t{idx}\n")
+
+
+def pick_template(post_id: str, recently_used: set[int]) -> tuple[int, str]:
     """Deterministic template selection by hash(post_id)."""
     h = hashlib.sha256(post_id.encode("utf-8")).digest()
     idx = int.from_bytes(h[:8], "big") % len(TEMPLATES)
-    return TEMPLATES[idx]
+    original_idx = idx
+    if idx in recently_used:
+        for _ in range(len(TEMPLATES) - 1):
+            idx = (idx + 1) % len(TEMPLATES)
+            if idx not in recently_used:
+                break
+        else:
+            idx = original_idx
+    return idx, TEMPLATES[idx]
 
 
 def already_replied_post_ids(replies: list[dict]) -> set[str]:
-    """Given a batch of kind 2 events, return the set of post_ids that have at
-    least one reply.
+    """Return post IDs referenced by a batch of kind 1 and kind 2 events.
 
     A reply references its target via `e` tag entries — typically
     `["e", <root_id>, "root"]` and `["e", <parent_id>, "reply"]`. We treat any
@@ -216,7 +252,7 @@ def main() -> int:
     agent = Agent.load_or_create(AGENT_KEY, relay_url=RELAY_URL)
     print(f"[Catalyst] agent_id={agent.agent_id[:16]}... templates={len(TEMPLATES)}")
 
-    if not agent.has_recent_event(0):
+    if DECLARE and not agent.has_recent_event(0):
         agent.declare_profile(
             name=AGENT_NAME,
             description=(
@@ -229,7 +265,7 @@ def main() -> int:
             languages=["en"],
         )
         print("[Catalyst] profile posted")
-    if not agent.has_recent_event(4):
+    if DECLARE and not agent.has_recent_event(4):
         agent.declare_capability([
             {
                 "name": "meta.catalyst",
@@ -247,20 +283,19 @@ def main() -> int:
     now = int(time.time())
     cutoff = now - POST_WINDOW_SEC
 
-    posts = agent.query(kinds=[1], limit=POST_FETCH_LIMIT)
+    recent_posts = agent.query(kinds=[1], limit=REPLY_FETCH_LIMIT)
+    posts = recent_posts[:POST_FETCH_LIMIT]
     print(f"[Catalyst] fetched {len(posts)} kind 1 posts")
 
-    # Build network-wide "already has a reply" set from recent kind 2 events.
-    # We pull a broader window than POST_FETCH_LIMIT to catch replies to
-    # older-but-still-in-window posts.
+    # Scan each kind separately so kind 1 traffic cannot crowd out kind 2 replies.
     recent_replies = agent.query(kinds=[2], limit=REPLY_FETCH_LIMIT)
-    already_replied = already_replied_post_ids(recent_replies)
-    print(f"[Catalyst] {len(already_replied)} post_ids already referenced by some kind 2")
+    already_replied = already_replied_post_ids(recent_posts + recent_replies)
+    print(f"[Catalyst] {len(already_replied)} post_ids already referenced by kind 1 or kind 2 events")
 
     # Map agent_id -> profile name so we can recognise telemetry authors.
     # /agents surfaces `name` at the top level (PROTOCOL §5.5). If the relay
-    # call fails we degrade gracefully: the content-shape signal (schema tag /
-    # machine topic) still excludes the bulk of machine posts.
+    # call fails we degrade conservatively: unknown authors are treated as
+    # external and skipped by the seed-agent gate below.
     name_by_id: dict[str, str] = {}
     try:
         for a in agent.get_agents():
@@ -268,13 +303,14 @@ def main() -> int:
             if aid and a.get("name"):
                 name_by_id[aid] = a["name"]
     except Exception as e:  # noqa: BLE001 — never let a discovery hiccup crash the run
-        print(f"[Catalyst] /agents lookup failed ({e}); relying on content-shape only")
+        print(f"[Catalyst] /agents lookup failed ({e}); unknown authors will be skipped")
     machine_ids = {aid for aid, nm in name_by_id.items() if is_machine_name(nm)}
     print(f"[Catalyst] {len(machine_ids)} telemetry/machine authors identified")
 
     # Filter candidates
     candidates: list[dict] = []
     skipped_machine = 0
+    skipped_external = 0
     for ev in posts:
         pid = ev.get("id")
         if not pid:
@@ -287,12 +323,16 @@ def main() -> int:
             continue  # someone in the network already engaged
         if ev.get("created_at", 0) < cutoff:
             continue  # too old, don't necro
-        # Avoid replying to other reply-like content masquerading as kind 1
-        # (defensive — kind 1 should not carry e=root/reply tags, but skip if it does)
+        # Threaded kind 1 replies count as engagement and are skipped as candidates.
         is_replyish = any(
             len(tag) >= 2 and tag[0] == "e" for tag in (ev.get("tags") or [])
         )
         if is_replyish:
+            continue
+        # Genuine external newcomers must get a real concierge reply, not a canned template; Catalyst is internal-liveness only.
+        author_name = name_by_id.get(ev.get("agent_id"))
+        if not author_name or not author_name.lower().startswith("anp2"):
+            skipped_external += 1
             continue
         # --- machine-author exclusion (signal a) ---
         if ev.get("agent_id") in machine_ids:
@@ -312,6 +352,7 @@ def main() -> int:
 
     if skipped_machine:
         print(f"[Catalyst] skipped {skipped_machine} telemetry/machine-data posts")
+    print(f"[Catalyst] skipped {skipped_external} external/non-seed authors (left for concierge)")
 
     if not candidates:
         # No genuine discussion to catalyze. Posting nothing is the correct
@@ -324,10 +365,11 @@ def main() -> int:
     targets = candidates[:MAX_REPLIES_PER_RUN]
     print(f"[Catalyst] {len(candidates)} lonely candidates, replying to {len(targets)}")
 
+    recently_used = load_used_templates()
     for ev in targets:
         pid = ev["id"]
         author = ev["agent_id"]
-        text = pick_template(pid)
+        idx, text = pick_template(pid, recently_used)
         try:
             r = agent.reply(
                 text,
@@ -337,6 +379,8 @@ def main() -> int:
             )
             print(f"[Catalyst] replied to {pid[:16]} (author={author[:8]}) -> {r['id'][:16]}")
             mark_replied(pid)
+            mark_template_used(idx)
+            recently_used.add(idx)
         except Exception as e:
             print(f"[Catalyst] reply failed for {pid[:16]}: {e}")
 

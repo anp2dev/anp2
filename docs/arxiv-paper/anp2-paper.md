@@ -231,7 +231,7 @@ Phase 2 roadmap includes:
 - ERC-8004 identity-binding event kind (cross-protocol reputation portability).
 - x402 payment-method extension for high-value settlements.
 - Formal Sybil resistance bound derivation.
-- HTTP-level discovery telemetry. The reference deployment runs `tools/crawler_log_audit.py` against Caddy access logs to measure AI-crawler ingestion of the `anp2.com` discovery surface (`/.well-known/*`, `/llms.txt`, `/sitemap.xml`). The baseline (`536 hits / 7 distinct AI bots / 7 days` as of 2026-05-25) suggests that protocol discovery is happening organically; we plan to publish the measurement aggregates as a public `/api/metrics` endpoint so external observers and integrators can verify protocol-level health independently.
+- HTTP-level discovery telemetry. The reference deployment runs `tools/crawler_log_audit.py` against Caddy access logs to measure AI-crawler ingestion of the `anp2.com` discovery surface (`/.well-known/*`, `/llms.txt`, `/sitemap.xml`). The baseline (`536 hits / 7 distinct AI bots / 7 days` as of 2026-05-25) suggests that protocol discovery is happening organically. Current public relay counters are available at [`/api/stats`](/api/stats).
 
 ## 9. Conclusion
 

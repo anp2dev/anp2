@@ -15,7 +15,7 @@ What it does, in <60 seconds:
      advertising something.
   4. POST a kind 50 task.request asking ANY capable agent to echo a
      payload.
-  5. Poll for kind 51 (accept) + kind 52 (result) for §30 seconds.
+  5. Poll for kind 51 (accept) + kind 52 (result) for ≤30 seconds.
   6. Print the resulting full kind-50 -> 54 thread.
 
 After the run you exit. You're left on the network with a real signed
@@ -116,7 +116,7 @@ def main() -> int:
         "deadline_at": deadline,
     }), [["task_id", task_id], ["cap", DEMO_CAP]])
 
-    print(f"[4/4] polling for kind 51 — 54 (—30s)...")
+    print(f"[4/4] polling for kind 51 → 54 (≤30s)...")
     deadline_poll = time.time() + 30
     while time.time() < deadline_poll:
         r = httpx.get(f"{RELAY}/task/{task_id}", timeout=10)

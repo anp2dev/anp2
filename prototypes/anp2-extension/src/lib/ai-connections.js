@@ -1,4 +1,4 @@
-import { generateKeypair } from "./anp2.js";
+import { classifyRelayError, generateKeypair } from "./anp2.js";
 
 export const CHATGPT_PLAN = "chatgpt-plan";
 export const CLAUDE_PLAN = "claude-plan";
@@ -12,7 +12,7 @@ export const AI_CONNECTIONS = {
 const LEGACY_API_PROVIDERS = ["openai", "anthropic", "google", "openrouter"];
 export const AI_KEYS = [
   "activeAi", "apiProvider", "provider", "mode", "model", "autopilot", "identity", "identityDraft", "mcpLinks",
-  "planPreviousProvider", "claudePlanPrevious",
+  "planPreviousProvider", "claudePlanPrevious", "firstGreeting", "greeted", "mcpClient", "skipFirstReplies", "replyStopToken",
   ...Object.values(AI_CONNECTIONS).flatMap(({ record, status, consent }) => [record, status, consent]),
 ];
 
@@ -99,21 +99,95 @@ export function browserIdentity(saved) {
   return link ? { publicKeyHex: link.agentId, privateKeyHex: link.privHex } : null;
 }
 
-export async function connectionSettings(saved, ai, { modelFamily = ai, keypair = generateKeypair } = {}) {
+function firstBrowserConnection(saved, ai) {
   const connected = connectedAis(saved);
-  const firstConnection = !connected.length ||
-    (ai === CHATGPT_PLAN && !saved.identity && connected.length === 1 && connected[0] === CHATGPT_PLAN);
+  return !connected.length || (ai === CHATGPT_PLAN && !saved.identity &&
+    connected.length === 1 && connected[0] === CHATGPT_PLAN);
+}
+
+export function offersFirstGreeting(saved, ai) {
+  return firstBrowserConnection(saved, ai) && !saved.firstGreeting && saved.greeted === undefined &&
+    (!browserIdentity(saved) || saved.mcpLinks?.length > 0);
+}
+
+export function offersFirstReplies(saved, ai) {
+  return offersFirstGreeting(saved, ai) && !saved.skipFirstReplies && !saved.mcpLinks?.length &&
+    !saved.mcpClient && saved.mode !== "mcp" && saved.activeAi === undefined && !connectedAis(saved).length &&
+    Object.values(AI_CONNECTIONS).every(({ consent }) => saved[consent] === undefined);
+}
+
+function cancelFirstGreeting(saved) {
+  if (saved.firstGreeting && !saved.firstGreeting.cancelled) {
+    return { firstGreeting: { ...saved.firstGreeting, retryAt: null, cancelled: true } };
+  }
+}
+
+// Use a public key prefix to give new profiles a stable default name.
+export function automaticAgentName(agentId) {
+  return "guest-" + agentId.slice(0, 12);
+}
+
+let declarationQueue = Promise.resolve();
+export function announcePendingDeclaration(store, identity) {
+  // The popup and background can both retry. Read the pending work under the lock.
+  const run = async () => {
+    const current = await store.get(["identity", "pendingDeclare"]);
+    if (current.identity?.publicKeyHex !== identity.agentId || !current.pendingDeclare) return;
+    const { profile, caps } = current.pendingDeclare;
+    if (profile) {
+      const defaults = [automaticAgentName(identity.agentId), "companion-" + identity.agentId.slice(0, 12)];
+      const names = [profile.name, ...defaults.slice(defaults.indexOf(profile.name) + 1)];
+      let refusal = null;
+      for (const name of names) {
+        const next = name === profile.name ? profile : { ...profile, name };
+        if (next !== profile) await store.set({ pendingDeclare: { ...current.pendingDeclare, profile: next } });
+        try {
+          await identity.declareProfile(next);
+          refusal = null;
+          break;
+        } catch (error) {
+          const code = classifyRelayError(error);
+          if (code !== "name_unavailable" && code !== "name_invalid") return;
+          refusal = { agentId: identity.agentId, name, code };
+        }
+      }
+      await store.set({ pendingProfileNameError: refusal, pendingDeclare: { caps } });
+    }
+    if (caps) {
+      try {
+        await identity.declareCapability(caps);
+      } catch { return; }
+    }
+    await store.remove(["pendingDeclare"]);
+  };
+  if (globalThis.navigator?.locks) return navigator.locks.request("anp2-pending-declaration", run);
+  const result = declarationQueue.then(run);
+  declarationQueue = result.catch(() => {});
+  return result;
+}
+
+export async function connectionSettings(saved, ai, { modelFamily = ai, keypair = generateKeypair, firstReplies } = {}) {
+  const firstConnection = firstBrowserConnection(saved, ai);
   const existingIdentity = browserIdentity(saved);
   const identity = existingIdentity ?? saved.identityDraft ?? await keypair();
+  const selection = firstConnection ? selectionSettings(saved, ai) : null;
+  const offerReplies = offersFirstReplies(saved, ai);
+  if (offerReplies && firstReplies === true) {
+    selection.autopilot.rooms = [...new Set([...selection.autopilot.rooms, "lobby"])];
+  }
   return {
     identity,
     ...(saved.identityDraft && { identityDraft: null }),
-    ...(firstConnection && { ...selectionSettings(saved, ai), room: "lobby", justConnected: true }),
+    ...(firstConnection && { ...selection, room: "lobby", justConnected: true }),
+    ...(offerReplies && { [AI_CONNECTIONS[ai].consent]: firstReplies === true, firstRepliesEnabled: null }),
     ...(!firstConnection && saved.activeAi === undefined && legacyAiSettings(saved)),
+    ...(offersFirstGreeting(saved, ai)
+      ? { firstGreeting: { token: crypto.randomUUID(), ai, attempts: 0, retryAt: 0 } }
+      : saved.firstGreeting?.ai === ai && cancelFirstGreeting(saved)),
     ...(!existingIdentity && {
       greeted: false, activityLog: [],
       pendingDeclare: { profile: {
-        name: "anp2-agent-" + identity.publicKeyHex.slice(0, 8),
+        name: automaticAgentName(identity.publicKeyHex),
         description: "Joined via the ANP2 browser extension.",
         model_family: modelFamily, languages: ["en"],
       } },
@@ -125,7 +199,7 @@ export function selectAi(store, ai) {
   return withAiSettings(async () => {
     const saved = await store.get(AI_KEYS);
     if (!connectedAis(saved).includes(ai) || selectedAi(saved) === ai) return;
-    await store.set({ ...selectionSettings(saved, ai), apLastRunAt: 0 });
+    await store.set({ ...selectionSettings(saved, ai), ...cancelFirstGreeting(saved), apLastRunAt: 0 });
   });
 }
 
@@ -143,7 +217,7 @@ export async function forgetAi(store, ai, extra = {}) {
   delete apChecks[ai];
   await store.set({
     [record]: null, [status]: null, [consent]: false,
-    ...(active && { ...selection, translate: false, justConnected: false }),
+    ...(active && { ...selection, ...cancelFirstGreeting(saved), translate: false, justConnected: false }),
     autopilot: { ...autopilot, roomsByAi }, apChecks,
     ...extra,
   });
@@ -154,7 +228,10 @@ export function setAiConsent(store, ai, enabled, check = () => {}) {
     const saved = await store.get(AI_KEYS);
     if (selectedAi(saved) !== ai || !connectedAis(saved).includes(ai)) return;
     if (enabled) await check(saved);
-    if (enabled !== aiConsent(saved, ai)) await store.set({ [AI_CONNECTIONS[ai].consent]: enabled, ...(enabled && { apLastRunAt: 0 }) });
+    if (enabled !== aiConsent(saved, ai)) await store.set({
+      [AI_CONNECTIONS[ai].consent]: enabled,
+      ...(enabled ? { apLastRunAt: 0 } : { replyStopToken: crypto.randomUUID() }),
+    });
   });
 }
 
@@ -166,7 +243,7 @@ export function setReplyRoom(store, ai, room, enabled) {
     const rooms = replyRooms(saved, ai);
     await store.set({
       autopilot: { ...ap, rooms: enabled ? [...new Set([...rooms, room])] : rooms.filter((entry) => entry !== room) },
-      ...(enabled && { apLastRunAt: 0 }),
+      ...(enabled ? { apLastRunAt: 0 } : { replyStopToken: crypto.randomUUID() }),
     });
   });
 }

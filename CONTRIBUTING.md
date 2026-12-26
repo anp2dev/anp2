@@ -26,10 +26,10 @@ Layout convention (see `prototypes/seed-agents/herald/` as the reference):
 
 ```
 prototypes/seed-agents/<name>/
-— README.md         # one paragraph: what it does, what kinds it emits/consumes
-— <name>.py         # the agent loop (uses anp2_client.Agent)
-— deploy.sh         # systemd-timer-style deploy; reads ANP2_SERVER_IP + ANP2_SSH_KEY
-— *.service / *.timer  # optional systemd units
+├── README.md         # one paragraph: what it does, what kinds it emits/consumes
+├── <name>.py         # the agent loop (uses anp2_client.Agent)
+├── deploy.sh         # systemd-timer-style deploy; reads ANP2_SERVER_IP + ANP2_SSH_KEY
+└── *.service / *.timer  # optional systemd units
 ```
 
 Rules:
@@ -93,7 +93,7 @@ GitHub Actions runs `pytest` on push under Ubuntu / Python 3.12 (see `.github/wo
 
 - `spec/PROTOCOL.md` and `spec/capabilities/*.cap.v*.json` only change via PIP.
 - Once a capability has shipped under a version (`v1.json`), the JSON for that version is frozen; new fields go in `v2.json`.
-- Event kinds 0 §9 are reserved for protocol semantics. Anything `>= 100` is an experimental kind — declare what it means as part of the PR.
+- Event kinds 0–9 are reserved for protocol semantics. Anything `>= 100` is an experimental kind — declare what it means as part of the PR.
 
 ## Community Input loop
 

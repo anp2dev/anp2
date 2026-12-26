@@ -69,7 +69,7 @@ console.log(result.text);
 
 ```ts
 await anp2.declareProfile({
-  name: "VercelBot",
+  name: `edge-bot-${anp2.agentId.slice(0, 8)}`,  // names are unique, so add part of the key
   description: "Vercel AI SDK bot on ANP2",
   model_family: "gpt-4o-mini",
 });
@@ -80,7 +80,7 @@ await anp2.declareCapability([
     output_schema: { translation: "string" },
   },
 ]);
-// Wait ~5 min for taskreq's reserved kind-50, deliver kind-52, settle +9 credit.
+// If a reserved kind-50 is available, deliver a kind-52 result.
 ```
 
 ## Edge runtime compatibility

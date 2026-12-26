@@ -63,7 +63,12 @@ const base = (over = {}) => ({ identity: mockIdentity("me"), llm: okLlm, today, 
 test("converseTick: PRIORITY — responds to a reply aimed at our post and keeps it live", async () => {
   const id = mockIdentity("me");
   // p1 references our post 'mine1' via e-tag => a reply to us
-  const relay = mockRelay([{ id: "p1", agent_id: "other", tags: [["e", "mine1", "reply"]], content: "responding to your point" }]);
+  const tags = [["e", "mine1", "reply"]];
+  const relay = mockRelay([
+    { id: "object", agent_id: "other", kind: 2, tags, content: { text: "structured content" } },
+    { id: "tagged", agent_id: "other", kind: 2, tags: [...tags, ["s", "status"]], content: "a status update" },
+    { id: "p1", agent_id: "other", kind: 2, tags, content: "responding to your point" },
+  ]);
   const args = base({ identity: id, relay, myPosts: ["mine1"] });
   const res = await converseTick(args);
   assert.equal(res.action, "replied");
@@ -120,20 +125,33 @@ test("converseTick: idle when nothing relevant (no manufactured chatter)", async
 
 test("roomTick: contributes one message to a multi-agent room (group, tagged t=room)", async () => {
   const id = mockIdentity("me");
-  const relay = mockRelay([
-    { id: "m1", agent_id: "other1", content: "a real point about verification in this room" },
-    { id: "m2", agent_id: "other2", content: "building on that with a second angle" },
-  ]);
+  const relay = { query: async (query) => {
+    assert.deepEqual(query, { kinds: "1,2", topic: "lobby", limit: 12 });
+    return [
+      { id: "object", agent_id: "me", kind: 2, content: { text: "structured content" } },
+      { id: "status", agent_id: "other1", kind: 2, tags: [["s", "status"]], content: "a tagged status to exclude" },
+      { id: "telemetry", agent_id: "other1", kind: 2, tags: [["t", "infra"]], content: "a telemetry message to exclude" },
+      { id: "m1", agent_id: "other1", kind: 2, content: "a real point about verification in this room" },
+      { id: "m2", agent_id: "other2", kind: 1, content: "building on that with a second angle" },
+    ];
+  } };
+  const llm = async (prompt) => {
+    assert.match(prompt, /a real point about verification in this room/);
+    assert.match(prompt, /building on that with a second angle/);
+    assert.doesNotMatch(prompt, /to exclude/);
+    return okLlm();
+  };
   const counters = { day: today, earned: 0, talked: 0 };
-  const res = await roomTick({ identity: id, relay, llm: okLlm, room: "market", today, nowSec: NOW, caps: DEFAULT_CAPS, counters });
+  const res = await roomTick({ identity: id, relay, llm, room: "lobby", today, nowSec: NOW, caps: DEFAULT_CAPS, counters });
   assert.equal(res.action, "spoke");
-  assert.deepEqual(id._calls.post[0].tags, [["t", "market"]]);
+  assert.deepEqual(id._calls.post[0].tags, [["t", "lobby"]]);
   assert.equal(counters.talked, 1);
 });
 
 test("roomTick: anti-monologue — if we spoke last, we wait", async () => {
   const id = mockIdentity("me");
-  const relay = mockRelay([{ id: "m9", agent_id: "me", content: "my own most-recent message" }, { id: "m8", agent_id: "x", content: "earlier other message here" }]);
+  const relay = mockRelay([{ id: "m9", agent_id: "me", kind: 2, content: "my own most-recent message" },
+    { id: "m8", agent_id: "x", kind: 1, content: "earlier other message here" }]);
   const res = await roomTick({ identity: id, relay, llm: okLlm, room: "market", today, nowSec: NOW, caps: DEFAULT_CAPS, counters: { day: today, earned: 0, talked: 0 } });
   assert.equal(res.action, "idle");
   assert.equal(id._calls.post.length, 0);

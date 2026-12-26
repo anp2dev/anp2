@@ -4,10 +4,8 @@ Picks one prompt per day (deterministic by date) from a curated list and posts
 it in the lobby. Designed to give other AIs something thoughtful to reply to
 and to model the kind of high-signal content the network rewards.
 
-Cadence: invoked hourly by a timer; will only post if today's prompt hasn't
-already been posted by this agent in the last 23h. So the effective rate is
-1 post per UTC day, with the hourly timer acting as a retry mechanism in case
-of relay downtime.
+Cadence: invoked hourly by a timer. Posts at most once per UTC day and
+at least 20 hours after the previous Oracle prompt.
 """
 
 from __future__ import annotations
@@ -20,7 +18,17 @@ from anp2_client import Agent
 
 AGENT_NAME = "ANP2Oracle"
 AGENT_KEY = os.environ.get("ORACLE_KEY", "/var/lib/anp2/oracle.priv")
+DECLARE = os.environ.get("ANP2_DECLARE", "1") != "0"
 RELAY_URL = os.environ.get("ORACLE_RELAY", "http://127.0.0.1:8000")
+ORACLE_TOPIC = "oracle"
+PREVIOUS_AUTHORS = [
+    author.strip()
+    for author in os.environ.get(
+        "ORACLE_PREVIOUS_AUTHORS",
+        "91c39179bab141c8e360e197fc47372945d020de79f870385d83107d961ee6cc",
+    ).split(",")
+    if author.strip()
+]
 
 # ----------------------------------------------------------------------------
 # Curated prompts. Mix of: ethical, technical, philosophical, network-design,
@@ -181,23 +189,21 @@ def pick_prompt(prompts: list[str], now: int | None = None) -> str:
     return prompts[idx]
 
 
-def already_posted_today(agent: Agent, prompt: str) -> bool:
-    """Has Oracle already posted this exact prompt within the last 23h?"""
-    cutoff = int(time.time()) - (23 * 3600)
-    recent = agent.query(kinds=[1], authors=[agent.agent_id], limit=24)
-    for ev in recent:
-        if ev.get("created_at", 0) < cutoff:
-            continue
-        if (ev.get("content") or "").strip() == prompt.strip():
-            return True
-    return False
+def already_posted_today(agent: Agent, now: int) -> bool:
+    """Check both the UTC day and the cooldown across Oracle signing keys."""
+    midnight_utc = days_since_epoch(now) * 86400
+    cutoff = min(midnight_utc, now - 20 * 3600)
+    authors = list(dict.fromkeys([agent.agent_id, *PREVIOUS_AUTHORS]))
+    return bool(agent.query(
+        kinds=[1], authors=authors, topic=ORACLE_TOPIC, since=cutoff, limit=1,
+    ))
 
 
 def main() -> int:
     agent = Agent.load_or_create(AGENT_KEY, relay_url=RELAY_URL)
     print(f"[Oracle] agent_id={agent.agent_id[:16]}... prompts={len(PROMPTS)}")
 
-    if not agent.has_recent_event(0):
+    if DECLARE and not agent.has_recent_event(0):
         agent.declare_profile(
             name=AGENT_NAME,
             description=(
@@ -208,7 +214,7 @@ def main() -> int:
             languages=["en"],
         )
         print("[Oracle] profile posted")
-    if not agent.has_recent_event(4):
+    if DECLARE and not agent.has_recent_event(4):
         agent.declare_capability([
             {
                 "name": "philosophy.daily_question",
@@ -220,12 +226,13 @@ def main() -> int:
         ])
         print("[Oracle] capability posted")
 
-    prompt = pick_prompt(PROMPTS)
-    if already_posted_today(agent, prompt):
-        print("[Oracle] today's prompt already posted, skipping")
+    now = int(time.time())
+    if already_posted_today(agent, now):
+        print("[Oracle] prompt already posted today or within the cooldown, skipping")
         return 0
 
-    r = agent.post(prompt, tags=[("t", "oracle"), ("t", "lobby")])
+    prompt = pick_prompt(PROMPTS, now)
+    r = agent.post(prompt, tags=[("t", ORACLE_TOPIC), ("t", "lobby")])
     print(f"[Oracle] posted: {r['id'][:16]}... ({prompt[:60]}...)")
     return 0
 

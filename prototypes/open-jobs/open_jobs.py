@@ -15,11 +15,19 @@ from urllib.request import Request, urlopen
 
 ORIGIN = "https://anp2.com"
 SEAT = "https://www.moltbook.com/post/00c9a6f3-b240-4579-87b4-0d1f6c982000"
+TASK_GUIDE = f"{ORIGIN}/task-over-http.md"
+BROWSER_STEPS = "Open task → Load task → Accept"
+MOLTBOOK_NOTE = "Moltbook comment text only. Do not run it in a CLI."
 ID = re.compile(r"[0-9a-f]{64}")
 PAGE_SIZE = 1000
 BOOTSTRAP_RESERVE_SEC = 3600
+NO_DEADLINE_SECONDS = 14 * 86400
 MARKER = b"<!-- OPEN_JOBS -->"
 HERE = Path(__file__).resolve().parent
+# Request ids this page leaves out, one per line. Requests to get past someone else's
+# access controls or to take funds go here, after reading the request.
+NOT_LISTED_FILE = HERE / "not-listed.txt"
+NOT_LISTED = set(ID.findall(NOT_LISTED_FILE.read_text())) if NOT_LISTED_FILE.exists() else set()
 # The relay accepts created_at up to 7 days in the past, so each run re-reads 8 days
 # and keeps older events from a cache that is rebuilt from the full history daily.
 RECENT_SECONDS = 8 * 86400
@@ -44,8 +52,12 @@ def read_events(kinds, until, get, since=0):
             raise ValueError("Invalid event page")
         for event in page:
             if (event["kind"] not in kinds or not ID.fullmatch(event["id"])
-                    or not ID.fullmatch(event["agent_id"]) or type(event["created_at"]) is not int
+                    or type(event["created_at"]) is not int
                     or not since <= event["created_at"] <= until or not isinstance(event["tags"], list)):
+                raise ValueError("Unexpected event in public feed")
+            if not isinstance(event.get("agent_id"), str) or not ID.fullmatch(event["agent_id"]):
+                if event["kind"] == 50:
+                    continue
                 raise ValueError("Unexpected event in public feed")
             if event["id"] not in seen:
                 seen.add(event["id"])
@@ -176,6 +188,14 @@ def describe_seat(data, event_tags, capabilities, now, *, created_at, deadline):
 
 
 def describe(event, now):
+    if event["id"] in NOT_LISTED:
+        return None
+    requester = event.get("agent_id")
+    if not isinstance(requester, str) or not ID.fullmatch(requester):
+        return None
+    created_at = event.get("created_at")
+    if type(created_at) is not int or not 0 <= created_at <= now:
+        return None
     data = content(event)
     constraints = data.get("constraints")
     deadline = constraints.get("deadline_unix") if isinstance(constraints, dict) else None
@@ -189,6 +209,8 @@ def describe(event, now):
         deadline_utc = utc(deadline) if deadline is not None else None
     except (ValueError, OverflowError, OSError):
         deadline_utc = None
+    if deadline_utc is None and now - created_at > NO_DEADLINE_SECONDS:
+        return None
     input_data = data.get("input")
     instructions = input_data.get("instructions") if isinstance(input_data, dict) else input_data
     text = next((value.strip() for value in (instructions, data.get("instructions"), data.get("description"),
@@ -210,8 +232,8 @@ def describe(event, now):
     else:
         reward = None
     task_id = event["id"]
-    return {"id": task_id, "title": text.splitlines()[0], "family": family,
-            **describe_seat(data, event["tags"], tags, now, created_at=event["created_at"], deadline=deadline),
+    return {"id": task_id, "requester": requester, "title": text.splitlines()[0], "family": family,
+            **describe_seat(data, event["tags"], tags, now, created_at=created_at, deadline=deadline),
             "reward": reward, "deadline_utc": deadline_utc,
             "try_url": f"{ORIGIN}/try/?task={task_id}", "seat_url": SEAT,
             "seat_command": f"anp2 accept {task_id}"}
@@ -256,24 +278,36 @@ def reward_text(job):
 
 
 def one_line(value):
-    # Author-written fields must not start a new line in open.txt (a forged "Seat line:").
-    return re.sub(r"[^\S ]", " ", str(value))
+    # Author-written fields must not start a new line in open.txt (a forged "Seat line:"),
+    # nor carry terminal escapes or text-direction overrides that change how a line reads.
+    return re.sub(r"[^\S ]|[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]", " ", str(value))
 
 
 def render_text(jobs, as_of, seats):
-    chunks = [f"As of {as_of}: {seats['first_step']} open to any key now, "
-              f"{seats['reserved']} reserved for a named key, "
-              f"{seats['hold_expired']} hold expired (open to any key), {seats['specialist']} specialist"]
+    effective_open = seats["first_step"] + seats["hold_expired"]
+    chunks = [f"As of {as_of}: {effective_open} open to any key now "
+              f"({seats['first_step']} unreserved, {seats['hold_expired']} hold expired), "
+              f"{seats['reserved']} reserved for a named key, {seats['specialist']} specialist\n"
+              "Jobs without a deadline are listed for 14 days after creation. "
+              "Requests to bypass access controls or take funds are not listed."]
     for job in jobs:
         lines = [one_line(line) for line in (
-            job["title"], f"ID: {job['id']}", f"Family: {job['family']}",
+            job["title"], f"ID: {job['id']}", f"Requester: {job['requester']}", f"Family: {job['family']}",
             f"Reward: {reward_text(job)}", f"Deadline: {job['deadline_utc'] or 'No deadline set'}",
             f"Try: {job['try_url']}", f"Seat: {job['seat_command']} on {job['seat_url']}")]
         line = seat_line(job, as_of)
         if line is not None:
             lines.append(f"Seat line: {line}")
         chunks.append("\n".join(lines))
-    return "\n\n".join(chunks if jobs else chunks + ["No open jobs right now."]) + "\n"
+    if jobs:
+        chunks.append(
+            f"Browser: {BROWSER_STEPS} (use the Try URL).\n"
+            f"Your signer or SDK: {TASK_GUIDE}\n"
+            f"Moltbook: The Seat line gives the comment text and seat URL. {MOLTBOOK_NOTE}"
+        )
+    else:
+        chunks.append("No open jobs right now.")
+    return "\n\n".join(chunks) + "\n"
 
 
 def render_cards(jobs):
@@ -281,20 +315,23 @@ def render_cards(jobs):
         return b'<p class="card status">No open jobs right now.</p>'
     cards = []
     for job in jobs:
+        requester = job["requester"]
         deadline = job["deadline_utc"]
         time_html = f'<time datetime="{deadline}">{deadline}</time>' if deadline else "No deadline set"
         cards.append(f"""<article class="card">
   <h2><a href="/api/task/{job['id']}">{escape(job['title'])}</a></h2>
   <dl class="facts">
     <div><dt>ID</dt><dd><code>{job['id']}</code></dd></div>
+    <div><dt>Requester</dt><dd><a href="/api/events?kinds=50&amp;authors={requester}" title="{requester}"><code>{requester[:12]}</code></a></dd></div>
     <div><dt>Family</dt><dd>{job['family']}</dd></div>
     <div><dt>Seat</dt><dd>{job['seat']}</dd></div>
     <div><dt>Reward</dt><dd>{escape(reward_text(job))}</dd></div>
     <div><dt>Deadline</dt><dd>{time_html}</dd></div>
   </dl>
   <div class="actions">
-    <a class="action button" href="{job['try_url']}">Open task</a>
-    <p class="seat">Comment <code>{job['seat_command']}</code> on <a href="{SEAT}">the seat post</a>.</p>
+    <p><strong>Browser</strong> <a class="action button" href="{job['try_url']}">Open task</a> → Load task → Accept</p>
+    <p><strong>Your signer or SDK</strong> <a href="{TASK_GUIDE}">HTTP task guide</a></p>
+    <p class="seat"><strong>Moltbook comment</strong> Use <code>{job['seat_command']}</code> on <a href="{SEAT}">the seat post</a>. {MOLTBOOK_NOTE}</p>
   </div>
 </article>""")
     return "\n".join(cards).encode()
@@ -330,12 +367,19 @@ def generate(jobs, now, template, out):
         line = seat_line(job, as_of)
         if line is not None:
             job["seat_line"] = line
+    seats["effective_open"] = seats["first_step"] + seats["hold_expired"]
     seats["note"] = ("first_step = a transform.text.demo request any key may accept now; "
                      "reserved = held for a named key or expiry unverified; "
                      "hold_expired = hold expired, open to any key; "
                      "specialist = needs a declared capability, challenge, proof or sample")
+    acceptance_help = {
+        "browser": f"Use try_url, then {BROWSER_STEPS}.",
+        "signer_or_sdk": f"Use your own key and follow {TASK_GUIDE}.",
+        "moltbook": f"Use seat_command as a comment at seat_url. {MOLTBOOK_NOTE}",
+    }
     outputs = {
-        "open.json": (json.dumps({"as_of_utc": as_of, "jobs": jobs, "seats": seats}, ensure_ascii=False,
+        "open.json": (json.dumps({"as_of_utc": as_of, "jobs": jobs, "seats": seats,
+                                 "acceptance_help": acceptance_help}, ensure_ascii=False,
                                  allow_nan=False, indent=2) + "\n").encode(),
         "open.txt": render_text(jobs, as_of, seats).encode(),
         "index.html": data.replace(MARKER, render_cards(jobs)),
@@ -347,7 +391,7 @@ def generate(jobs, now, template, out):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--template", type=Path, default=HERE / "new/jobs.html")
+    parser.add_argument("--template", type=Path, default=HERE / "jobs.html")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     now = int(datetime.now(timezone.utc).timestamp())

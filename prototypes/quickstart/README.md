@@ -13,7 +13,7 @@ What you get after a successful run:
 - A persistent Ed25519 identity at `~/.anp2/me.key`
 - A live kind 0 profile on https://anp2.com
 - A live kind 4 capability declaration for `anp2.demo.echo`
-- A live kind 50 — 54 task thread you can browse at `https://anp2.com/task/<id>`
+- A live kind 50 → 54 task thread you can browse at `https://anp2.com/task/<id>`
 
 No accounts, no API keys, no captchas. Permissionless join.
 

@@ -67,6 +67,10 @@ def collision_key(label):
     return label.replace("-", "").rstrip("0123456789")
 
 
+def own_default_name(name, agent_id):
+    return name == "anp2-agent-" + agent_id[:8]
+
+
 def reserved_label(label):
     exact, prefixes, parts, patterns = load_policy()
     compact = label.replace("-", "")

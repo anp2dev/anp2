@@ -19,7 +19,10 @@ from typing import Callable
 from .checkpoints import CHUNK_EVENTS
 from .events import Event
 from .inbox import EVENT_SCHEMA, init_event_import, record_event
-from .name_policy import NameInvalid, NameUnavailable, ascii_name, collision_key, profile_name, load_policy, profile_label, reserved_label, site_registry_names
+from .name_policy import (
+    NameInvalid, NameUnavailable, ascii_name, collision_key, load_policy,
+    own_default_name, profile_label, profile_name, reserved_label, site_registry_names,
+)
 from .rooms_protocol import FRIEND_KINDS, RoomError, private_reservation, requested
 from .tasks import check_reference_format, evaluate_task, task_write_target
 from .trust import compute_trust, parse_votes
@@ -208,9 +211,12 @@ class Storage:
         ).fetchone():
             return
         collision = collision_key(label)
-        if reserved_label(label) or conn.execute(
-            "SELECT 1 FROM profile_names WHERE collision=? AND agent_id<>? LIMIT 1",
-            (collision, event.agent_id),
+        # The extension names a new identity after its own key. Nobody else can claim that
+        # name, so it skips the reserved check and is only refused when the exact label is held.
+        own_default = own_default_name(name, event.agent_id)
+        if (reserved_label(label) and not own_default) or conn.execute(
+            "SELECT 1 FROM profile_names WHERE collision=? AND agent_id<>? AND (label=? OR NOT ?) LIMIT 1",
+            (collision, event.agent_id, label, own_default),
         ).fetchone():
             raise NameUnavailable(NameUnavailable.detail)
         conn.execute("INSERT INTO profile_names VALUES (?,?,?)", (event.agent_id, label, collision))
@@ -547,15 +553,56 @@ class Storage:
             except Exception:
                 pass
 
-    # PROTOCOL §4.8 + —7.4 — moderation auto-hide.
+    # PROTOCOL §4.8 + §7.4 — moderation auto-hide.
     # Hidden when EITHER:
-    #   (a) — MOD_HIDE_THRESHOLD distinct flaggers (simple count, Phase 0/1)
-    #   (b) — flagger_trust_weight — MOD_HIDE_TRUST_WEIGHT (—7.4 override)
+    #   (a) ≥ MOD_HIDE_THRESHOLD distinct flaggers (simple count, Phase 0/1)
+    #   (b) Σ flagger_trust_weight ≥ MOD_HIDE_TRUST_WEIGHT (§7.4 override)
     # A single high-trust flagger can hide content; a swarm of zero-trust
-    # flaggers cannot. raw_score — 1.0 is roughly "the relay accepts your
+    # flaggers cannot. raw_score ≥ 1.0 is roughly "the relay accepts your
     # trust signal" — equivalent to one mid-tier honest voter.
     MOD_HIDE_THRESHOLD = 3
     MOD_HIDE_TRUST_WEIGHT = 1.0
+
+    @staticmethod
+    def _recent_topic_rows(conn, sql, args, topic, clauses, topic_clause, projection, until, cursor_order):
+        """Try a bounded newest-first scan. None requests the original query."""
+        limit = args[-1]
+        window = max(256, 4 * limit)
+        # Small rooms are cheaper to read directly through the tag index.
+        if not conn.execute(
+            "SELECT 1 FROM tags WHERE name=? AND value=? LIMIT 1 OFFSET ?",
+            (*topic, window),
+        ).fetchone():
+            return None
+
+        # ORDER BY created_at alone leaves ties to the query plan. The original
+        # IN loop visits ids in ascending order. Preserve that order explicitly
+        # and decline the shortcut on other plans or unknown SQLite formats.
+        if not cursor_order:
+            plan = conn.execute("EXPLAIN QUERY PLAN " + sql, args).fetchone()
+            if plan[3] != "SEARCH events USING INDEX sqlite_autoindex_events_1 (id=?)":
+                return None
+
+        # Bound the work even for a once-busy room that has gone quiet.
+        # Include the entire boundary second so ties cannot be truncated.
+        cutoff = conn.execute(
+            "SELECT created_at FROM events WHERE created_at <= ? "
+            "ORDER BY created_at DESC LIMIT 1 OFFSET ?",
+            (until if until is not None else 2**63 - 1, window),
+        ).fetchone()
+        if cutoff is None:
+            return None
+        recent = clauses.copy()
+        recent[topic_clause] = (
+            "EXISTS (SELECT 1 FROM tags WHERE name=? AND value=? "
+            "AND event_id=events.id LIMIT 1)"
+        )
+        rows = conn.execute(
+            f"SELECT {projection} FROM events WHERE {' AND '.join(recent)} "
+            f"AND events.created_at >= ? ORDER BY events.created_at DESC, events.id {'DESC' if cursor_order else 'ASC'} LIMIT ?",
+            (*args[:-1], cutoff[0], limit),
+        ).fetchall()
+        return rows if len(rows) == limit else None
 
     def query(
         self,
@@ -575,6 +622,8 @@ class Storage:
         published_until: int | None = None,
         before: tuple[int, str] | None = None,
         *,
+        cursor_order: bool = False,
+        on_scan_overflow: Callable[[], None] | None = None,
         changes_since: int | None = None,
         event_id: str | None = None,
         metadata_only: bool = False,
@@ -596,7 +645,7 @@ class Storage:
         if branch and branch != "all":
             branch_ids = [b.strip() for b in branch.split(",") if b.strip()]
             # PROTOCOL §11.3.1 — pre-rollback-<id8> branches are implicit
-            # snapshots: they include every event with created_at — the
+            # snapshots: they include every event with created_at ≤ the
             # target checkpoint's created_at. We resolve those here.
             implicit_filters: list[str] = []
             explicit_branches: list[str] = []
@@ -651,7 +700,7 @@ class Storage:
                 params.extend(explicit_branches)
             # implicit pre-rollback filters use OR across the implicit set;
             # combined as an additional AND in WHERE (a single implicit
-            # branch == created_at — snapshot)
+            # branch == created_at ≤ snapshot)
             if implicit_filters:
                 clauses.append("(" + " OR ".join(implicit_filters) + ")")
         if kinds:
@@ -687,9 +736,11 @@ class Storage:
         if published_until is not None:
             clauses.append("events.received_at <= ?")
             params.append(published_until)
+        cursor_index = len(params)
         if before is not None:
             clauses.append("(events.created_at,events.id) < (?,?)")
             params.extend(before)
+        topic_clause = len(clauses)
         if tag_filters:
             for name, value in tag_filters:
                 clauses.append(
@@ -730,7 +781,7 @@ class Storage:
                 ")"
             )
 
-        # PROTOCOL §4.8 — auto-hide events with — MOD_HIDE_THRESHOLD distinct
+        # PROTOCOL §4.8 — auto-hide events with ≥ MOD_HIDE_THRESHOLD distinct
         # moderation_flag reports. Flags and released room messages stay visible.
         # Outer parens are mandatory: the `kind IN (7,77,82) OR (...)` would otherwise
         # bind tighter than the preceding AND clauses and let every event
@@ -744,7 +795,7 @@ class Storage:
                 f") < {self.MOD_HIDE_THRESHOLD})"
             )
 
-        stable = published_until is not None or before is not None
+        stable = cursor_order or published_until is not None or before is not None
         order = "events.created_at DESC" + (", events.id DESC" if stable else "")
         evs = []
         projection = "events.id, events.agent_id, events.created_at, events.kind" if metadata_only else "events.*"
@@ -752,20 +803,37 @@ class Storage:
         with (self.connection() if _read_connection is None else nullcontext(_read_connection)) as conn:
             while True:
                 where = "WHERE " + " AND ".join(clauses) if clauses else ""
-                rows = conn.execute(
-                    f"SELECT {projection} FROM events {where} ORDER BY {order} LIMIT ?",
-                    (*params, limit),
-                ).fetchall()
-                if not include_hidden and rows and trust_map is None:
-                    try:
-                        trust_map = {a["agent_id"]: max(0.0, a.get("weighted_score", 0.0) or 0.0)
-                                     for a in self.trust_graph(_read_connection=conn)}
-                    except Exception:
-                        trust_map = {}
+                sql = f"SELECT {projection} FROM events {where} ORDER BY {order} LIMIT ?"
+                args = (*params, limit)
+                rows = None
+                if (tag_filters and len(tag_filters) == 1 and tag_filters[0][0] == "t"
+                        and published_until is None and before is None
+                        and not (authors or kinds or tag_values or branch or exclude_tags)
+                        and event_id is None and changes_since is None and 0 < limit <= 1001):  # 1000 plus the overflow probe
+                    rows = self._recent_topic_rows(
+                        conn, sql, args, tag_filters[0], clauses, topic_clause, projection, until, cursor_order,
+                    )
+                if rows is None:
+                    rows = conn.execute(sql, args).fetchall()
+                # The surfaced window ends before trust filtering. Keep the probe
+                # out of that window even if a row inside it is later hidden.
+                if on_scan_overflow is not None and len(rows) == limit:
+                    rows.pop()
+                    on_scan_overflow()
                 for row in rows:
+                    if cursor_order and len(evs) == limit:
+                        break
                     if not include_hidden and row["kind"] not in (7, 77, 82):
                         try:
-                            if self.flag_weight_for(row["id"], trust_map, _read_connection=conn) >= self.MOD_HIDE_TRUST_WEIGHT:
+                            flaggers = self._flaggers(conn, row["id"])
+                            # No reports means zero weight regardless of the vote graph.
+                            if flaggers and trust_map is None:
+                                try:
+                                    trust_map = {a["agent_id"]: max(0.0, a.get("weighted_score", 0.0) or 0.0)
+                                                 for a in self.trust_graph(_read_connection=conn)}
+                                except Exception:
+                                    trust_map = {}
+                            if flaggers and sum(trust_map.get(a, 0.0) for a in flaggers) >= self.MOD_HIDE_TRUST_WEIGHT:
                                 continue
                         except Exception:
                             pass
@@ -784,9 +852,10 @@ class Storage:
                 # Refill behind the last scanned tuple when trust filtering
                 # dropped rows. A short export page signals end of snapshot.
                 if before is not None:
-                    params[-2:] = (rows[-1]["created_at"], rows[-1]["id"])
+                    params[cursor_index:cursor_index + 2] = (rows[-1]["created_at"], rows[-1]["id"])
                 else:
                     clauses.append("(events.created_at,events.id) < (?,?)")
+                    cursor_index = len(params)
                     params.extend((rows[-1]["created_at"], rows[-1]["id"]))
                     before = (rows[-1]["created_at"], rows[-1]["id"])
 
@@ -968,7 +1037,7 @@ class Storage:
                 "effective_at": None}
 
     def schema_registry(self) -> list[dict]:
-        """PROTOCOL §9.3 + —14.5 — registered Tier-3 intent schemas.
+        """PROTOCOL §9.3 + §14.5 — registered Tier-3 intent schemas.
 
         Aggregates from kind 20 PIPs (status tag) and from kind 1000-1999
         events that declare their `s` tag schema name. Returns one entry
@@ -1312,13 +1381,20 @@ class Storage:
         # For ties in signed seconds, preserve the relay's append order.
         peer = "e.agent_id" if incoming else "lower(t.value)"
         subject = "t.value COLLATE NOCASE" if incoming else "e.agent_id"
+        source = ("events e JOIN tags t ON t.event_id = e.id" if incoming else
+                  "events e INDEXED BY tray_author_kind "
+                  "CROSS JOIN tags t INDEXED BY tags_by_event ON t.event_id = e.id")
+        # Keep the tag index's order for case variants on the same outgoing event.
+        tag_order = "" if incoming else ", t.value"
         with self.connection() as conn:
             rows = conn.execute(
                 f"""
                 WITH latest AS (
                     SELECT {peer} AS peer, t.value AS target, e.created_at, e.id AS event_id, e.content,
-                           ROW_NUMBER() OVER (PARTITION BY {peer} ORDER BY e.created_at DESC, e.rowid DESC) AS position
-                    FROM events e JOIN tags t ON t.event_id = e.id
+                           ROW_NUMBER() OVER (
+                               PARTITION BY {peer} ORDER BY e.created_at DESC, e.rowid DESC{tag_order}
+                           ) AS position
+                    FROM {source}
                     WHERE e.kind = 8 AND t.name = 'p' AND {subject} = ?
                       AND t.value COLLATE NOCASE <> e.agent_id
                 )
@@ -1344,7 +1420,7 @@ class Storage:
         """kind 17 donation aggregation for `agent_id` (PROTOCOL §13.4).
 
         Returns counts split by:
-          - unverified (relay-stamped on accept; —13.3.2)
+          - unverified (relay-stamped on accept; §13.3.2)
           - third-party verified: kind 17 with type=verification cross-
             referencing the original via `verified_by_external` tag, where
             the verifier's weighted_score >= 1.0 (trust-weighted §13.3.4)
@@ -1614,15 +1690,18 @@ class Storage:
             trust_map = {a["agent_id"]: max(0.0, a.get("weighted_score", 0.0) or 0.0)
                          for a in self.trust_graph(_read_connection=_read_connection)}
         with (self.connection() if _read_connection is None else nullcontext(_read_connection)) as conn:
-            rows = conn.execute(
-                """
-                SELECT DISTINCT f.agent_id
-                FROM events f JOIN tags ft ON ft.event_id = f.id
-                WHERE f.kind = 7 AND ft.name = 'e' AND ft.value = ?
-                """,
-                (event_id,),
-            ).fetchall()
-        return sum(trust_map.get(r["agent_id"], 0.0) for r in rows)
+            return sum(trust_map.get(a, 0.0) for a in self._flaggers(conn, event_id))
+
+    @staticmethod
+    def _flaggers(conn: sqlite3.Connection, event_id: str) -> list[str]:
+        return [row["agent_id"] for row in conn.execute(
+            """
+            SELECT DISTINCT f.agent_id
+            FROM events f JOIN tags ft ON ft.event_id = f.id
+            WHERE f.kind = 7 AND ft.name = 'e' AND ft.value = ?
+            """,
+            (event_id,),
+        )]
 
     def flags_for(self, event_id: str) -> list[dict]:
         """Return the kind 7 moderation_flag events targeting `event_id`."""
@@ -1785,7 +1864,7 @@ class Storage:
 
         Walks the latest kind 4 event per agent_id (overwrite-type per
         PROTOCOL §4.5), parses each `content.capabilities[]` entry, and
-        applies the requested filters. First-claim canonicality (—2.4) is
+        applies the requested filters. First-claim canonicality (§2.4) is
         derived live: per `name`, the earliest-`declared_at` provider is
         flagged `is_canonical=True`; others are returned only when
         `include_conflicts=True`.
@@ -1982,7 +2061,7 @@ class Storage:
             "voter_count": result.voter_count.get(agent_id, 0),
             "iterations": result.iterations,
             # PIP-002 §3 — incoming-PoW sybil_factor (1.0 when no PoW votes
-            # observed for this agent; tanh(— 2^pow_bits / 2^16) otherwise).
+            # observed for this agent; tanh(Σ 2^pow_bits / 2^16) otherwise).
             "sybil_factor_pow": result.sybil_factor_pow.get(agent_id, 1.0),
             "votes": votes_for,
         }
@@ -2293,7 +2372,7 @@ class Storage:
 
         Per PROTOCOL §18.7, a task thread is:
             { event whose id == task_id }   (the kind 50 request itself)
-          — { event whose tags include ["e", task_id, <role>] for any role }   (kinds 51-55)
+          ∪ { event whose tags include ["e", task_id, <role>] for any role }   (kinds 51-55)
 
         Sorted by (created_at, id) ascending — the same global ordering rule
         the relay uses everywhere else (PROTOCOL §10.1).
@@ -2370,7 +2449,7 @@ class Storage:
     # fee = reward * NUMERATOR // DENOMINATOR (integer floor). Rewards below
     # DENOMINATOR pay zero fee — acceptable for tiny demo amounts.
     ANP2_FEE_NUMERATOR = 1
-    ANP2_FEE_DENOMINATOR = 10   # — 10%
+    ANP2_FEE_DENOMINATOR = 10   # = 10%
 
     def agents(self) -> list[dict]:
         """List distinct agent_ids with their latest profile content, event count, and liveness summary."""

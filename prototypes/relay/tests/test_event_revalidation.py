@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
-from anp2_relay import pulse, server
+from anp2_relay import pulse, server, snapshots
 from anp2_relay.events import Event
 from anp2_relay.storage import Storage
 
@@ -23,11 +23,12 @@ def insert(storage, number, *, kind=1, created_at=NOW, received_at=NOW, tags=())
 @pytest.fixture
 def relay(tmp_path, monkeypatch):
     clock = SimpleNamespace(now=NOW, elapsed=0)
-    monkeypatch.setattr(pulse, "time", SimpleNamespace(time=lambda: clock.now,
-                                                      monotonic=lambda: clock.elapsed))
+    monkeypatch.setattr(pulse, "time", SimpleNamespace(time=lambda: clock.now))
+    monkeypatch.setattr(snapshots, "time", SimpleNamespace(monotonic=lambda: clock.elapsed))
     storage = Storage(tmp_path / "events.db")
-    with TestClient(server.create_app(storage)) as client:
-        yield client, storage, clock
+    client = TestClient(server.create_app(storage))
+    yield client, storage, clock
+    client.close()
 
 
 @pytest.mark.parametrize("path", ["/events", "/pulse/dashboard", "/pulse/dashboard-feed",

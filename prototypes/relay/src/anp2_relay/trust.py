@@ -92,7 +92,7 @@ class TrustResult:
     voter_count: dict[str, int] = field(default_factory=dict)
     # per-agent vote breakdown for /trust/<agent_id>
     votes_for: dict[str, list[dict]] = field(default_factory=dict)
-    # PIP-002 §3 — tanh(— 2^pow_bits / NORM) for each agent that received at
+    # PIP-002 §3 — tanh(Σ 2^pow_bits / NORM) for each agent that received at
     # least one PoW-tagged incoming kind 6 vote. Multiplicative on
     # weighted_score. Agents with only un-PoW'd incoming votes get 1.0 (no
     # change), preserving back-compat with pre-PIP-002 voters.
@@ -165,7 +165,7 @@ def parse_votes(rows: Iterable[dict]) -> list[Vote]:
 def sybil_factor_pow(target: str, votes: list[Vote]) -> float:
     """PIP-002 §3 — incoming-PoW dampening for `target`.
 
-    Returns `tanh(— 2^pow_bits / SYBIL_NORM_CONSTANT)` summed over `target`'s
+    Returns `tanh(Σ 2^pow_bits / SYBIL_NORM_CONSTANT)` summed over `target`'s
     incoming votes that carry a `pow` tag. Per the "do not break existing
     agents" rule of this phase, when `target` has zero PoW-tagged incoming
     votes the factor defaults to 1.0 (no change to base weighted_score). Once
@@ -215,8 +215,8 @@ def compute_trust(votes: list[Vote], t_now: int) -> TrustResult:
     Algorithm (formula):
 
         # per-voter, per-target time-decayed contribution
-        c(v, T)        = —_{vote — votes(v—T)} vote.score
-                            * exp(-ln 2 — age_days / HALF_LIFE_DAYS)
+        c(v, T)        = Σ_{vote ∈ votes(v→T)} vote.score
+                            * exp(-ln 2 · age_days / HALF_LIFE_DAYS)
 
         # outgoing-weight dampening for thin-graph voters
         sybil(v)       = min(1, distinct_targets(v) / MIN_DISTINCT_TARGETS)
@@ -225,7 +225,7 @@ def compute_trust(votes: list[Vote], t_now: int) -> TrustResult:
         w(v)           = sqrt(max(0, trust_prev[v] + BOOTSTRAP_WEIGHT)) * sybil(v)
 
         # target's new trust
-        trust_new[T]   = —_v w(v) — c(v, T)
+        trust_new[T]   = Σ_v w(v) · c(v, T)
 
     Iterate up to MAX_ITERATIONS or until max |—trust| < EPSILON.
     """

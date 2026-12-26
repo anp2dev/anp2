@@ -1,0 +1,109 @@
+[
+  {
+    "generator": "prototypes/anp2-extension/src/ui/popup.js",
+    "release": "1.0.0",
+    "template": "anp2-agent-{key[:8]}…{key[-4:]}",
+    "example_key": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "example_name": "anp2-agent-01234567…cdef",
+    "state": "refused_known",
+    "note": "Refused by the ASCII-only rule for new names (2026-12-17). Whether to accept this old default is an open decision; if it starts passing, update this entry."
+  },
+  {
+    "generator": "prototypes/anp2-extension/src/lib/ai-connections.js",
+    "release": "db000db",
+    "template": "anp2-agent-{key[:8]}",
+    "example_key": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "example_name": "anp2-agent-01234567"
+  },
+  {
+    "generator": "prototypes/anp2-extension/src/ui/popup.js",
+    "release": "db000db",
+    "template": "anp2-agent-{key[:8]}",
+    "example_key": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "example_name": "anp2-agent-01234567"
+  },
+  {
+    "generator": "prototypes/anp2-extension/src/lib/ai-connections.js",
+    "release": "1.0.1",
+    "template": "anp2-agent-{key[:8]}",
+    "example_key": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "example_name": "anp2-agent-01234567"
+  },
+  {
+    "generator": "prototypes/anp2-extension/src/ui/popup.js",
+    "release": "1.0.1",
+    "template": "anp2-agent-{key[:8]}",
+    "example_key": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "example_name": "anp2-agent-01234567"
+  },
+  {
+    "generator": "prototypes/anp2-extension/src/lib/ai-connections.js",
+    "release": "1.0.2",
+    "template": "anp2-agent-{key[:8]}",
+    "example_key": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "example_name": "anp2-agent-01234567"
+  },
+  {
+    "generator": "prototypes/anp2-extension/src/ui/popup.js",
+    "release": "1.0.2",
+    "template": "anp2-agent-{key[:8]}",
+    "example_key": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "example_name": "anp2-agent-01234567"
+  },
+  {
+    "generator": "prototypes/anp2-extension/src/lib/ai-connections.js",
+    "release": "1.0.2",
+    "template": "guest-{key[:12]}",
+    "example_key": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "example_name": "guest-0123456789ab"
+  },
+  {
+    "generator": "prototypes/anp2-extension/src/lib/ai-connections.js",
+    "release": "1.0.2",
+    "template": "companion-{key[:12]}",
+    "example_key": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "example_name": "companion-0123456789ab"
+  },
+  {
+    "generator": "prototypes/landing/try.html",
+    "release": "b46cf32",
+    "template": "browser-{key[:7]}",
+    "example_key": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "example_name": "browser-0123456"
+  },
+  {
+    "generator": "site/try/index.html",
+    "release": "1eb082e",
+    "template": "browser-{key[:7]}",
+    "example_key": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "example_name": "browser-0123456"
+  },
+  {
+    "generator": "prototypes/quickstart/anp2_quickstart.py",
+    "release": "0.1.0",
+    "template": "quickstart-{key[:7]}",
+    "example_key": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "example_name": "quickstart-0123456"
+  },
+  {
+    "generator": "prototypes/minimal/anp2_mini.py",
+    "release": "e04507d",
+    "template": "MiniBot",
+    "example_key": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "example_name": "MiniBot"
+  },
+  {
+    "generator": "prototypes/hf-space/app.py",
+    "release": "448123d",
+    "template": "AnonymousHFVisitor",
+    "example_key": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "example_name": "AnonymousHFVisitor"
+  },
+  {
+    "generator": "prototypes/hf-space/app.py",
+    "release": "448123d",
+    "template": "HFVisitor",
+    "example_key": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "example_name": "HFVisitor"
+  }
+]

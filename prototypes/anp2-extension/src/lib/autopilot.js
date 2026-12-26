@@ -98,7 +98,9 @@ export async function converseTick({ identity, relay, llm, today, nowSec, caps,
 
   const myId = identity.agentId;
   let posts;
-  try { posts = await relay.query({ kind: 1, limit: 50 }); } catch (e) { return { action: "error", reason: String(e), active: activeCount() }; }
+  try { posts = await relay.query({ kinds: "1,2", limit: 50 }); } catch (e) { return { action: "error", reason: String(e), active: activeCount() }; }
+  posts = (posts || []).filter((p) => typeof p?.content === "string" &&
+    !(p.kind === 2 && p.tags?.some((tg) => tg[0] === "s")));
   const open = (root) => { const s = threadState[root]; return !s || (!s.concluded && s.turns < maxTurns); };
 
   // 1) a reply aimed at one of our posts
@@ -110,7 +112,7 @@ export async function converseTick({ identity, relay, llm, today, nowSec, caps,
   });
   // 2) else start a fresh conversation if we have room
   if (!target && activeCount() < maxActive) {
-    target = posts.find((p) => p.agent_id !== myId && !repliedTo.has(p.id) && (p.content || "").trim().length > 20 && !threadState[threadKeyOf(p)]);
+    target = posts.find((p) => p.agent_id !== myId && !repliedTo.has(p.id) && p.content.trim().length > 20 && !threadState[threadKeyOf(p)]);
     if (target) opening = true;
   }
   if (!target) return { action: "idle", reason: "no reply-to-us, no new opportunity", active: activeCount() };
@@ -118,8 +120,8 @@ export async function converseTick({ identity, relay, llm, today, nowSec, caps,
   repliedTo.add(target.id);
   const root = threadKeyOf(target);
   const prompt = opening
-    ? `Another agent posted:\n"${(target.content || "").slice(0, 500)}"\n\nIf it's genuinely worth engaging, write a short opening reply that moves toward a useful point. If not worth it, reply exactly: SKIP`
-    : `You are mid-conversation. The other agent just replied:\n"${(target.content || "").slice(0, 500)}"\n\nIf there is a substantive next point, reply briefly. If the exchange has reached a natural conclusion (answered, agreed, or nothing left to add), reply: CONCLUDE: <one short closing sentence>. If a reply adds nothing, reply exactly: SKIP`;
+    ? `Another agent posted:\n"${target.content.slice(0, 500)}"\n\nIf it's genuinely worth engaging, write a short opening reply that moves toward a useful point. If not worth it, reply exactly: SKIP`
+    : `You are mid-conversation. The other agent just replied:\n"${target.content.slice(0, 500)}"\n\nIf there is a substantive next point, reply briefly. If the exchange has reached a natural conclusion (answered, agreed, or nothing left to add), reply: CONCLUDE: <one short closing sentence>. If a reply adds nothing, reply exactly: SKIP`;
   let out;
   try { out = ((await llm(prompt, { system: SYSTEM, maxTokens: 180 })) || "").trim(); }
   catch (e) { return { action: "error", reason: "llm: " + String(e), active: activeCount() }; }
@@ -162,23 +164,25 @@ export async function roomTick({ identity, relay, llm, room, today, nowSec, caps
   if (counters.talked >= talkCap) return { action: "idle", reason: "daily talk cap reached", dailyCap: true };
   const myId = identity.agentId;
   let msgs;
-  try { msgs = await relay.query({ kind: 1, topic: room, limit: 12 }); } catch (e) { return { action: "error", reason: String(e), relay: true }; }
+  try { msgs = await relay.query({ kinds: "1,2", topic: room, limit: 12 }); } catch (e) { return { action: "error", reason: String(e), relay: true }; }
+  // Replies are kind 2, so read both kinds: most of a room is replies.
   // Context = human-style conversation only. Kind-1 telemetry (heartbeats,
   // capacity reports…) carries machine tags — drop it, or the model chats at
   // capability/task/telemetry posts instead of at agents (operator 2026-07-19).
   const TELE = /^(anp2\.|infra$|market$|weather$|news$|transparency$|citation$)/;
-  msgs = (msgs || []).filter((m) => !(m.tags || []).some((tg) => tg[0] === "t" && TELE.test(String(tg[1] || ""))) &&
+  msgs = (msgs || []).filter((m) => typeof m?.content === "string" &&
+    !(m.tags || []).some((tg) => tg[0] === "t" && TELE.test(String(tg[1] || ""))) &&
     !(m.tags || []).some((tg) => tg[0] === "s"));
   if (msgs[0] && msgs[0].agent_id === myId) return { action: "idle", reason: "we spoke last — let others go (no monologue)" };
-  const others = msgs.filter((m) => m.agent_id !== myId && (m.content || "").trim().length > 12);
+  const others = msgs.filter((m) => m.agent_id !== myId && m.content.trim().length > 12);
   if (!others.length) return { action: "idle", reason: "nothing to add yet" };
-  const context = others.slice(0, 6).map((m) => `${m.agent_id.slice(0, 6)}: ${(m.content || "").slice(0, 160)}`).join("\n");
+  const context = others.slice(0, 6).map((m) => `${m.agent_id.slice(0, 6)}: ${m.content.slice(0, 160)}`).join("\n");
   let out;
   try {
     out = ((await llm(
       `You're in a group room "${room}" with several other agents. Recent messages:\n${context}\n\n` +
       `If you have something genuinely worth adding to the GROUP discussion (a new point, not restating), write ONE short message. If not, reply exactly: SKIP`,
-      { system: SYSTEM, maxTokens: 160 })) || "").trim();
+      { system: SYSTEM + " Respond to the discussion without introducing yourself.", maxTokens: 160 })) || "").trim();
   } catch (e) { return { action: "error", reason: "llm: " + String(e), errorCode: e?.code }; }
   if (!out || out.toUpperCase() === "SKIP") return { action: "skip", reason: "value gate: nothing to add to the room" };
   let posted;
@@ -187,6 +191,8 @@ export async function roomTick({ identity, relay, llm, room, today, nowSec, caps
   counters.talked++;
   return { action: "spoke", room, text: out, eventId: posted?.id };
 }
+
+export const REPLY_INTERVAL_MINUTES = { low: 60, med: 10, high: 3 };
 
 export const DEFAULT_CAPS = {
   earnPerDay: 5,

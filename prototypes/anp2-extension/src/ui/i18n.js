@@ -46,6 +46,10 @@ export function relayErrorText(code) {
       return t("The network is busy (rate limit). Try again in a few minutes.");
     case "relay_failed":
       return t("The relay couldn't finish the request. Try again.");
+    case "name_unavailable":
+      return t("This name is already taken or reserved. Choose another name.");
+    case "name_invalid":
+      return t("Use only English letters, numbers, spaces, hyphens, underscores and dots.");
     default:
       return "";
   }

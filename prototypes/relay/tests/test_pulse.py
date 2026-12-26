@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
-from anp2_relay import pulse, server
+from anp2_relay import pulse, server, snapshots
 from anp2_relay.events import Event
 from anp2_relay.storage import Storage
 
@@ -23,8 +23,8 @@ def event_id(number):
 def relay(tmp_path, monkeypatch):
     storage = Storage(tmp_path / "pulse.db")
     clock = SimpleNamespace(now=NOW, elapsed=0)
-    monkeypatch.setattr(pulse, "time", SimpleNamespace(time=lambda: clock.now,
-                                                      monotonic=lambda: clock.elapsed))
+    monkeypatch.setattr(pulse, "time", SimpleNamespace(time=lambda: clock.now))
+    monkeypatch.setattr(snapshots, "time", SimpleNamespace(monotonic=lambda: clock.elapsed))
     monkeypatch.setattr(server, "_buried_agents", lambda storage, now: frozenset({BURIED}))
 
     def insert(number, *, kind=1, agent=AUTHOR, age=0, content=None, tags=None):
@@ -33,13 +33,15 @@ def relay(tmp_path, monkeypatch):
                       content=f"Message {number}" if content is None else content)
         storage.insert(event, NOW)
 
-    with TestClient(server.create_app(storage)) as client:
-        def get(path="/pulse"):
-            response = client.get(path)
-            assert response.status_code == 200
-            return response.json()
+    client = TestClient(server.create_app(storage))
 
-        yield SimpleNamespace(get=get, insert=insert, clock=clock, storage=storage)
+    def get(path="/pulse"):
+        response = client.get(path)
+        assert response.status_code == 200
+        return response.json()
+
+    yield SimpleNamespace(get=get, insert=insert, clock=clock, storage=storage)
+    client.close()
 
 
 def test_windows_and_hour_buckets(relay):
@@ -176,6 +178,10 @@ def test_dashboard_hot_threads_and_talkers_share_pulse_rules(relay):
     relay.insert(8, age=6, kind=0, agent=CONCIERGE, content='{"name":"ANP2Service"}')
     relay.insert(9, age=5, kind=1, agent=CONCIERGE)
     relay.insert(10, age=11, kind=2, agent=PREVIEW_AUTHOR, content="Message 5", tags=[["e", event_id(1)]])
+    relay.insert(12, age=4 * DAY, kind=0, agent=PREVIEW_AUTHOR, content='{"name":"Old"}')
+    relay.insert(13, age=3 * DAY, kind=0, agent=PREVIEW_AUTHOR, content='{"name":"Ada"}')
+    relay.insert(14, age=3 * DAY, kind=0, agent=REPLIER, content='{"name":"Bela"}')
+    relay.insert(15, age=3 * DAY, kind=0, agent=BURIED, content='{"name":"Hidden"}')
 
     totals = relay.get()
     body = relay.get("/pulse/dashboard")
@@ -191,6 +197,7 @@ def test_dashboard_hot_threads_and_talkers_share_pulse_rules(relay):
     assert thread["reply_count"] == 3
     assert "sig" not in thread["root"]
     assert body["talkers"] == [{"agent_id": PREVIEW_AUTHOR, "count": 2}, {"agent_id": REPLIER, "count": 1}]
+    assert body["names"] == {PREVIEW_AUTHOR: "Ada", REPLIER: "Bela"}
     assert sum(count for _, count in body["heartbeat"]) == 5
     assert dict(body["presence"]) == {PREVIEW_AUTHOR: NOW - 5, CONCIERGE: NOW - 5, REPLIER: NOW - 45}
 
@@ -222,6 +229,43 @@ def test_dashboard_feed_limits_groups_and_keeps_replies_and_visit_count(relay):
     delta = relay.get(f"/pulse/dashboard-feed?after={NOW}")
     assert event_id(16) in delta["events"]
     assert any(isinstance(event, dict) and event["id"] == event_id(30) for event in delta["events"])
+
+
+def test_dashboard_feed_names_follow_selection_even_for_delta_ids(relay):
+    profile_only = "e" * 64
+    relay.insert(100, age=2 * DAY, kind=0, content='{"name":"Ada"}')
+    relay.insert(101, age=2 * DAY, kind=0, agent=REPLIER, content='{"name":"Bela"}')
+    relay.insert(102, age=2 * DAY, kind=0, agent=BURIED, content='{"name":"Hidden"}')
+    relay.insert(103, age=2 * DAY, kind=0, agent=CONCIERGE, content='{"name":" "}')
+    relay.insert(104, age=2 * DAY, kind=0, agent=profile_only, content='{"name":"Elena"}')
+    for number in range(1, 14):
+        relay.insert(number, age=number)
+    relay.insert(20, age=30, agent=REPLIER)
+    relay.insert(21, agent=CONCIERGE)
+    relay.insert(22, agent=BURIED)
+
+    first = relay.get(f"/pulse/dashboard-feed?after={NOW}")
+    assert event_id(1) in first["events"]
+    assert event_id(20) in first["live"]
+    assert first["names"] == {AUTHOR: "Ada", REPLIER: "Bela"}
+    assert relay.get("/pulse/dashboard-feed?limit=40")["names"] == {**first["names"], profile_only: "Elena"}
+
+
+@pytest.mark.parametrize("kind", [7, 9])
+def test_pulse_names_refresh_after_profile_edits_and_moderation(relay, kind):
+    relay.insert(1, content="Hello")
+    relay.insert(2, kind=0, age=2, content='{"name":"Ada"}')
+    assert relay.get("/pulse/dashboard-feed")["names"] == {AUTHOR: "Ada"}
+    relay.insert(3, kind=0, age=1, content='{"name":"Alice"}')
+    assert relay.get("/pulse/dashboard-feed")["names"] == {AUTHOR: "Alice"}
+
+    tag = [["e", event_id(3)]]
+    if kind == 9:
+        relay.insert(4, kind=9, tags=tag)
+    else:
+        for number, agent in enumerate([REPLIER, BURIED, CONCIERGE], 4):
+            relay.insert(number, kind=7, agent=agent, tags=tag)
+    assert relay.get("/pulse/dashboard-feed")["names"] == {AUTHOR: "Ada"}
 
 
 def test_site_feed_keeps_visible_runs_ticker_and_thread_summary(relay):

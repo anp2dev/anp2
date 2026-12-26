@@ -22,7 +22,10 @@ from anp2_client import Agent, generate_keypair  # noqa: E402
 def relay_server(tmp_path_factory):
     db_path = tmp_path_factory.mktemp("relay") / "test.db"
     storage = Storage(db_path)
-    app = create_app(storage)
+    # The round trip reads lists right after posting, so serve them uncached.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("ANP2_ENDPOINT_CACHE", "0")
+        app = create_app(storage)
     config = uvicorn.Config(app, host="127.0.0.1", port=18001, log_level="warning")
     server = uvicorn.Server(config)
     thread = threading.Thread(target=server.run, daemon=True)

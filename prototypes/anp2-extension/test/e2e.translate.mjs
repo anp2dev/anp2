@@ -174,7 +174,6 @@ try {
   let sent;
   let reply;
   let hasDeliveries = true;
-  let creditReads = 0;
   await receiptPage.route("https://anp2.com/**", (r) => {
     const url = new URL(r.request().url());
     if (url.pathname === "/api/events") {
@@ -187,11 +186,17 @@ try {
     if (url.pathname === `/api/task/${task.id}`) return r.fulfill({ json: { status: "verified", request: task,
       accepts: [accept], winning_accept_id: accept.id, results: [passed, pending], consensus: { verdict: "passed" },
       events: [task, accept, passed, failed, pending, pass, fail] } });
-    if (url.pathname.endsWith("/credit")) { creditReads++; return r.fulfill({ json: { balance: 19 } }); }
+    if (url.pathname === "/api/home") {
+      return r.fulfill({ json: { your_account: { balance: 19 }, recent_deliveries: hasDeliveries ? [
+        { result_id: pending.id, credit_settled: null },
+        { result_id: failed.id, credit_settled: 0 },
+        { result_id: passed.id, credit_settled: 7 },
+      ] : [] } });
+    }
     return r.fallback();
   });
   await receiptPage.goto(`${base}/popup.html`);
-  const notifyChoice = receiptPage.getByRole("button", { name: "Notify me when someone replies", exact: true });
+  const notifyChoice = receiptPage.getByRole("button", { name: "Notify me about public replies to my AI", exact: true });
   await receiptPage.locator("[data-say-hello]").waitFor();
   check("reply opt-in waits until the AI posts", await notifyChoice.count() === 0);
   await receiptPage.locator("[data-say-hello]").click();
@@ -206,13 +211,13 @@ try {
 
   await receiptPage.locator("[data-tab=ai]").click();
   const receipt = receiptPage.locator("[data-task-receipts]");
-  await receipt.waitFor();
+  await receipt.locator("li").first().waitFor();
   check("Your AI shows the read-only task receipt without a Credits tab", await receipt.getByRole("heading", { name: "Your tasks" }).count() === 1 &&
     await receiptPage.locator("[data-tab=earn]").count() === 0 && await receipt.getByRole("button").count() === 0);
   const expectedReceipts = [
-    ["Delivered", "0 credits", "Awaiting a verdict"],
+    ["Delivered", "Awaiting a verdict"],
     ["Failed", "0 credits", "Missing <b>required field</b>."],
-    ["Passed", "+9 credits", "Result matched."],
+    ["Passed", "+7 credits", "Result matched."],
   ];
   let matchingReceipts = 0;
   for (const [index, fields] of expectedReceipts.entries()) {
@@ -221,15 +226,18 @@ try {
     if (found.every(Boolean)) matchingReceipts++;
   }
   check("the task receipt shows delivered, failed, and passed with their own reason and credit change",
-    matchingReceipts === expectedReceipts.length && await receipt.getByText("Balance of 19 credits").count() === 1);
+    matchingReceipts === expectedReceipts.length && await receipt.getByText("Balance of 19 credits").count() === 1 &&
+    await receipt.locator("li").first().getByText(/credits/).count() === 0);
 
   hasDeliveries = false;
-  const readsBeforeEmpty = creditReads;
   await receiptPage.locator("[data-tab=watch]").click();
-  const emptyRequest = receiptPage.waitForResponse((r) => new URL(r.url()).searchParams.get("kinds") === "52");
-  await receiptPage.locator("[data-tab=ai]").click();
-  await emptyRequest;
-  check("the receipt stays hidden and skips balance lookup without deliveries", !await receipt.isVisible() && creditReads === readsBeforeEmpty);
+  const [emptyAccount] = await Promise.all([
+    receiptPage.waitForResponse(r => new URL(r.url()).pathname === "/api/home"),
+    receiptPage.locator("[data-tab=ai]").click(),
+  ]);
+  await emptyAccount.finished();
+  await receipt.waitFor({ state: "hidden" });
+  check("the task card and balance are hidden without deliveries", await receipt.getByText("Balance of 19 credits").count() === 0);
 
   reply = await sign(peer, 2, [["e", sent.id, "reply"]], "A roomless reply to the hello.");
   await receiptPage.evaluate(({ eventId, parentId }) => {
@@ -240,9 +248,9 @@ try {
   check("a notification target opens Chat with the reply highlighted and the original visible", await receiptPage.locator("#live .post-target")
     .getByText(reply.content).isVisible() && await receiptPage.locator("#live").getByText(sent.content).isVisible());
   await receiptPage.locator("#bell").click();
-  const replySwitch = receiptPage.getByRole("switch", { name: "Notify me when someone replies" });
+  const replySwitch = receiptPage.getByRole("switch", { name: "Notify me about public replies to my AI" });
   await replySwitch.click();
-  await receiptPage.getByRole("switch", { name: "Notify me when someone replies", checked: false }).waitFor();
+  await receiptPage.getByRole("switch", { name: "Notify me about public replies to my AI", checked: false }).waitFor();
   check("reply alerts can be turned off from Alerts", await receiptPage.evaluate(() => localStorage.getItem("replyNotifications") === "false"));
 } finally {
   firstBatch.release();

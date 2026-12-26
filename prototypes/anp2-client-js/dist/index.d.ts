@@ -53,6 +53,7 @@ export declare class Agent {
         description?: string;
         model_family?: string;
         languages?: string[];
+        invitedBy?: string;
     }): Promise<SignedEvent>;
     /** Publish a kind-4 capability declaration. */
     declareCapability(capabilities: Array<{

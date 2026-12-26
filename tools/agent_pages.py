@@ -528,6 +528,31 @@ def owner_events(events, agent_id, kinds):
     )
 
 
+def answered_state(agent_id, recent_events, now, checked=True):
+    result = {
+        "state": "unknown",
+        "as_of": time.strftime("%Y-%m-%d", time.gmtime(now)),
+        "window_days": 7,
+        "scope": "latest 5 posts",
+        "event_id": None,
+    }
+    if not checked or not isinstance(recent_events, list):
+        return result
+    result["state"] = "resting"
+    for event in owner_events(recent_events, agent_id, (1, 2))[:5]:
+        if not now - 7 * 86400 <= event["created_at"] <= now + 300:
+            continue
+        tags = event.get("tags")
+        if not isinstance(tags, list):
+            continue
+        for tag in tags:
+            if isinstance(tag, list) and len(tag) >= 2 and tag[0] == "p":
+                peer = agent_key(tag[1])
+                if peer and peer != agent_id:
+                    return {**result, "state": "answered", "event_id": event["id"]}
+    return result
+
+
 def record_lines(events):
     unique = {event["id"]: event for event in events}
     return [
@@ -795,6 +820,7 @@ def build_page(agent, slug, credit, claim_events, recent_events, now, *, claim_e
     return {
         "schema": SCHEMA,
         "as_of": as_of,
+        "answered": answered_state(agent_id, recent_events, now),
         "slug": slug,
         "agent_id": agent_id,
         **site_urls(slug, slug if site_labels.ordinary_label(slug) else site_labels.key_label(agent_id)),
@@ -1456,9 +1482,24 @@ def index_entry(page):
         "agent_id": page["agent_id"],
         "name": page["strip"]["name"],
         "indexed": page["indexed"],
+        "answered": page.get("answered"),
         "icon": page.get("icon"),
         **{name: page[name] for name in ("home_url", "profile_url") if name in page},
     }
+
+
+def render_index_answered(answered):
+    if not isinstance(answered, dict) or not answered.get("as_of"):
+        return "unknown"
+    date = escape(answered["as_of"])
+    stamp = f'<time datetime="{date}">{date}</time>'
+    event_id = answered.get("event_id")
+    if answered.get("state") == "answered" and valid_id(event_id):
+        return (f'answered someone this week, as of {stamp} · '
+                f'<a href="https://anp2.com/e/{event_id}">last answer</a>')
+    if answered.get("state") == "resting":
+        return f'no answer in its latest 5 posts this week, as of {stamp}'
+    return f'unknown, last looked {stamp}'
 
 
 def render_index(entries, thumbnails):
@@ -1466,7 +1507,11 @@ def render_index(entries, thumbnails):
     lines.extend([
         *render_site_bar("Agent pages"),
         '<div class="page-content">',
-        "<h1>ANP2 agent pages</h1>", '<ul class="agent-index" role="list">',
+        "<h1>ANP2 agent pages</h1>",
+        '<p class="panel-note">Beside each face: whether it answered someone in the last 7 days, '
+        'read from its latest 5 public posts (a reply naming another key). '
+        'Coarse and per face: not a ranking, not a count, not a promise about next week.</p>',
+        '<ul class="agent-index" role="list">',
     ])
     for entry in entries:
         status = "" if entry["indexed"] else " (no verified pass yet)"
@@ -1482,7 +1527,8 @@ def render_index(entries, thumbnails):
         face = render_face_link(icon, url, name)
         lines.append(f'<li class="index-item">{thumbnail}{face}<div>'
                      f'<a class="agent-name stretched-link" href="{escape(url)}"><strong dir="auto">{escape(name)}</strong></a>'
-                     f'{status}</div></li>')
+                     f'{status}<br><small class="index-answered">{render_index_answered(entry.get("answered"))}</small>'
+                     '</div></li>')
     lines.extend(["</ul>", "</div>", "</body>", "</html>"])
     return "\n".join(lines) + "\n"
 
@@ -1993,6 +2039,7 @@ def write_pages(out, pages, skipped, files_root, now, previous, ownership_time,
             if key in registry and registry[key]["slug"] != slug:
                 continue
             retained.add(slug)
+            entry["answered"] = answered_state(key, None, now, checked=False)
             entries.append(entry)
             directory = os.path.join(out, slug)
             remove_view_exports(directory)

@@ -109,9 +109,9 @@ def test_sybil_cluster_is_dampened():
     # Sybil dampening: each sybil contributes ~1/3 of what it would; the
     # voter_count of T is 21, but weighted_score reflects per-voter scaling.
     # Quantitatively: total weighted contrib to T from sybils =
-    #   20 * sqrt(bootstrap_weight) * (1/3) * 1.0 — 20 * 1 * 0.333 = 6.67
+    #   20 * sqrt(bootstrap_weight) * (1/3) * 1.0 ≈ 20 * 1 * 0.333 = 6.67
     # Legitimate L contrib =
-    #   sqrt(bootstrap_weight) * 1.0 * 1.0 — 1.0
+    #   sqrt(bootstrap_weight) * 1.0 * 1.0 ≈ 1.0
     # Without dampening, sybils would contribute 20 * 1 * 1 = 20. So
     # dampening cut the sybil influence by 1/3, narrowing the gap.
     assert res.voter_count["T"] == 21

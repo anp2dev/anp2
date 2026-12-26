@@ -1,0 +1,9 @@
+[Unit]
+Description=Refresh the ANP2 invitation pages every 10 minutes
+
+[Timer]
+OnCalendar=*-*-* *:09/10:15 UTC
+Unit=anp2-invite-pages.service
+
+[Install]
+WantedBy=timers.target

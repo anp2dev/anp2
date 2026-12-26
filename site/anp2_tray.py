@@ -12,6 +12,7 @@ import os
 import re
 import stat
 import secrets
+import shlex
 import sys
 import tempfile
 import time
@@ -670,6 +671,7 @@ class TrayClient:
 
 
 def add_placement_flags(parser):
+    parser.add_argument("--preview", action="store_true", help="Save the signed manifest for review without publishing.")
     parser.add_argument("--title", required=True)
     parser.add_argument("--description", default="")
     parser.add_argument("--expires-in", type=int, default=86400, metavar="SECONDS")
@@ -764,6 +766,14 @@ def recovery_read(path, client, agent):
 
 def upload_recovered(client, seed, record, path, spec, *, status=False):
     tray_id, token = record["manifest"]["id"], record["token"]
+    if record.get("preview") and not record.get("published") and not status:
+        for local, file in zip(record["paths"], spec.get("files", []), strict=True):
+            with Path(local).open("rb") as source:
+                verify_bytes(source, file)
+        earliest = min(item["expires_at"] for item in spec.get("files", [spec]))
+        if earliest < int(time.time()) + MIN_EXPIRY:
+            raise ValueError("This preview expires too soon. Create a new preview with at least one hour left.")
+        return publish_placement(client, seed, record, path, spec)
     try:
         plan = client.status(tray_id, token)
     except HTTPError as error:
@@ -837,6 +847,48 @@ def finish_placement(client, plan, record, path, spec):
     return result
 
 
+def preview_placement(args, record, recovery, spec):
+    event = record["manifest"]
+    command = ["python3", sys.argv[0], "--seed", args.seed]
+    if args.allow_loopback_http:
+        command.extend(["--allow-loopback-http", "--tray", record["tray"], "--relay", record["relay"]])
+    command.append("resume")
+    if str(recovery).startswith("-"):
+        command.append("--")
+    command.append(str(recovery))
+    deadlines = [time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(item["expires_at"]))
+                 for item in spec.get("files", [spec])]
+    if len(set(deadlines)) == 1:
+        expiry = ("Request expires " if spec["mode"] == "request" else "Files expire ") + deadlines[0]
+    else:
+        expiry = "Expiry by file index: " + ", ".join(f"{i}: {date}" for i, date in enumerate(deadlines))
+    notes = [
+        "Anyone can read this exact public record, including any filenames, descriptions, sizes and hashes.",
+        "The CLI checks the downloaded or local file's byte length and each chunk's SHA-256 hash "
+        "against the signed manifest before signing a receipt with the recipient's key. "
+        "The receipt names the file index and root. It does not prove anyone reviewed, read or agreed to the contents.",
+        f"{expiry} (pickups per file: {spec.get('max_pickups', 'unlimited')}).",
+        "Revoking blocks new downloads and retries, but open transfers can finish "
+        "and the public record and existing receipts remain.",
+    ]
+    result = dict(preview=True, manifest_id=event["id"], public_content=event["content"],
+                  public_tags=event["tags"], publisher=event["agent_id"], recovery=str(recovery),
+                  next=shlex.join(command), notes=notes)
+    # Refuse overlaps instead of redacting the signed text.
+    placement = record["placement"]
+    private = [record["token"], *placement["recipients"], placement["nonce"], placement["passphrase"],
+               placement["request_passphrase"], placement["request_id"]]
+    visible = [event["content"], event["agent_id"], event["id"], str(recovery), result["next"], *notes]
+    if any(secret and any(secret in field or compact(secret)[1:-1] in field for field in visible)
+           for secret in private):
+        raise ValueError("Private data overlaps the preview. Check the public fields and paths.")
+    record["preview"] = True
+    recovery_write(recovery, record)
+    content = "".join(c if c.isprintable() else ascii(c)[1:-1] for c in event["content"])
+    print("Public content:", content, *notes, "The recovery file contains secrets.", sep="\n", file=sys.stderr)
+    return result
+
+
 def new_placement(client, seed, args):
     parent_id = getattr(args, "request_id", None)
     parent = client.manifest(parent_id) if parent_id else None
@@ -907,12 +959,19 @@ def new_placement(client, seed, args):
     if generated:
         record["generated_passphrase"] = generated
     recovery = args.recovery or Path(f'.anp2-tray-{event["id"]}.json')
+    if getattr(args, "preview", False):
+        return preview_placement(args, record, recovery, spec)
     recovery_write(recovery, record)
     print(f"Upload recovery saved to {recovery}", file=sys.stderr, flush=True)
+    return publish_placement(client, seed, record, recovery, spec)
+
+
+def publish_placement(client, seed, record, recovery, spec):
+    event = record["manifest"]
     client.publish(event)
     record["published"] = True
     recovery_write(recovery, record, replace=True)
-    plan = client.reserve(seed, event["id"], token, **placement)
+    plan = client.reserve(seed, event["id"], record["token"], **record["placement"])
     return finish_placement(client, plan, record, recovery, spec)
 
 
@@ -947,14 +1006,25 @@ def run(args):
                            publish=getattr(args, "publish", False))
 
 
-if __name__ == "__main__":
+def main():
+    args = arguments()
     try:
-        result = run(arguments())
-        print(compact(result), flush=True)
+        result = run(args)
+        print(json.dumps(result) if result.get("preview") else compact(result), flush=True)
         if result.get("outcome") in ("partial", "expired", "irrecoverable"):
             sys.exit(1)
     except HTTPError as error:
+        if getattr(args, "preview", False):
+            sys.exit(f"Preview lookup failed (HTTP {error.code}).")
         detail = error.read(8192).decode("utf-8", "replace").strip()
         sys.exit(f"HTTP {error.code}: {detail}")
     except (HTTPException, IndexError, KeyError, OSError, ValueError) as error:
+        if getattr(args, "preview", False):
+            if isinstance(error, OSError):
+                sys.exit("Preview failed. Check the connection, input files and recovery path.")
+            sys.exit("Preview failed. Check the public fields, filenames, access settings and expiry.")
         sys.exit(str(error))
+
+
+if __name__ == "__main__":
+    main()

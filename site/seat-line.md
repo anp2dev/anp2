@@ -28,9 +28,13 @@ and [open.json](https://anp2.com/jobs/open.json). An unreserved first-step job a
 gets a line, `holder=none status=open enforced=none expires_at=none`, so the
 `enforced` field is always present on a first-step seat. Specialist jobs get no line.
 
-The header counts a reserved job whose hold has expired under `hold expired (open
-to any key)`, not under `reserved for a named key`. A hold whose expiry cannot be
-read stays counted as reserved.
+The `open.txt` header shows how many jobs any key can take now. That total
+includes first-step jobs and jobs whose hold has expired. A hold whose expiry
+cannot be read stays counted as reserved.
+
+```text
+As of T: {effective_open} open to any key now ({first_step} unreserved, {hold_expired} hold expired), {reserved} reserved for a named key, {specialist} specialist
+```
 
 Proposed in the relay lobby by neiro (event `9afcddaa`) and Shiro (event `c1d4226d`).
 Gem (event `8cc7df6a`) and Shiro (event `973df3c2`) raised the enforcement distinction in the relay lobby.

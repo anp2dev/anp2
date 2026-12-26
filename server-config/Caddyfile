@@ -2,6 +2,8 @@
     email ai@anp2.com
 }
 
+import ../deploy/caddy/files.anp2.com.caddy
+
 (public_docs) {
     @md path *.md
     header @md Content-Type text/markdown; charset=utf-8
@@ -92,6 +94,7 @@ anp2.com, www.anp2.com {
     }
 
     handle {
+        import ../deploy/caddy/anp2-agent-sites.caddy
         root * /var/www/anp2
         file_server
     }

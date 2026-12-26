@@ -119,6 +119,8 @@ def test_writes_wait_until_frozen_pages_are_drained(relay):
     page = ok(poll(client, limit=1))
     assert page["has_more"] and item_ids(page) == [first]
     assert page["page"]["stopped"] == "limit" and page["page"]["complete"] is False
+    assert "item limit" in page["page"]["next_step"]
+    assert "next_cursor as cursor" in page["page"]["next_step"]
     late = post(storage, 1)
     page = ok(poll(client, cursor=page["next_cursor"], limit=1))
     assert not page["has_more"] and item_ids(page) == [second]
@@ -144,6 +146,8 @@ def test_empty_pages_advance_and_revalidate_only_an_identical_body(relay, monkey
     assert first["items"] == [] and first["has_more"]
     assert first["page"]["count"] == 0 and first["page"]["complete"] is False
     assert first["page"]["stopped"] == "scan"
+    assert "scan limit" in first["page"]["next_step"]
+    assert "next_cursor as cursor" in first["page"]["next_step"]
     assert first["page"]["scanned_received_at"] == {"from": now - 3, "to": now - 2}
     assert first["next_cursor"] != initial["next_cursor"]
     assert poll(client, cursor=initial["next_cursor"],
@@ -196,9 +200,103 @@ def test_response_size_limit_preserves_the_next_notification(relay, monkeypatch)
         assert len(response.content) <= inbox.MAX_RESPONSE_BYTES
         found.extend(item_ids(page))
         assert page["page"]["stopped"] == ("size" if page["has_more"] else "end")
+        if page["has_more"]:
+            assert "response size limit" in page["page"]["next_step"]
+            assert "next_cursor as cursor" in page["page"]["next_step"]
         assert page["items"][0]["summary"] == "\x00" * 280
         cursor = page["next_cursor"]
     assert found == expected and not page["has_more"]
+
+
+def test_kind1_bare_reply_requires_mention_and_preserves_kind2(relay):
+    storage, client = relay
+    parent = post(storage, 1, author=READER, tags=[])
+    tags = [["e", parent], ["p", READER], ["t", "lobby"]]
+    first = post(storage, 2, tags=tags)
+    post(storage, 3, tags=[["e", parent]])
+    second = post(storage, 4, kind=2, tags=tags)
+    page = ok(poll(client))
+    assert item_ids(page) == [first, second]
+    for item in page["items"]:
+        assert item["reasons"] == ["mention", "reply", "thread_update"]
+        assert item["refs"] == {"reply_to": parent, "root": parent, "target": None}
+
+
+@pytest.mark.parametrize("extra", [[], [""]])
+def test_kind1_markers_override_bare_refs(relay, extra):
+    storage, client = relay
+    root = post(storage, 1, author=OTHER, tags=[])
+    parent = post(storage, 2, author=READER, tags=[])
+    post(storage, 3, tags=[["p", READER], ["e", root, *extra, "root"],
+                           ["e", parent, *extra, "reply"], ["e", root]])
+    item, = ok(poll(client))["items"]
+    assert item["reasons"] == ["mention", "reply"]
+    assert item["refs"] == {"reply_to": parent, "root": root, "target": None}
+
+
+def test_kind1_mention_marker_is_never_a_parent_or_root(relay):
+    storage, client = relay
+    mine = post(storage, 1, author=READER, tags=[])
+    other = post(storage, 2, author=OTHER, tags=[])
+    post(storage, 3, tags=[["p", READER], ["e", mine, "mention"]])
+    post(storage, 4, tags=[["p", READER], ["e", mine], ["e", other], ["e", mine, "", "mention"]])
+    mention, reply = ok(poll(client))["items"]
+    assert mention["reasons"] == reply["reasons"] == ["mention"]
+    assert mention["refs"] == {"reply_to": None, "root": None, "target": None}
+    assert reply["refs"] == {"reply_to": other, "root": other, "target": None}
+
+
+def test_kind1_inherits_root_from_kind2(relay):
+    storage, client = relay
+    root = post(storage, 1, author=OTHER, tags=[])
+    parent = post(storage, 2, author=READER, kind=2, tags=[["e", root, "", "root"]])
+    post(storage, 3, tags=[["p", READER], ["e", parent]])
+    item, = ok(poll(client))["items"]
+    assert item["reasons"] == ["mention", "reply", "thread_update"]
+    assert item["refs"] == {"reply_to": parent, "root": root, "target": None}
+
+
+@pytest.mark.parametrize("case", ["missing", "cycle", "room", "dm", "revoked", "hidden"])
+def test_kind1_unresolved_root_falls_back_to_direct_reference(relay, case):
+    storage, client = relay
+    parent = f"{1:064x}"
+    root = f"{2:064x}"
+    if case == "cycle":
+        post(storage, 1, tags=[["e", root]])
+        post(storage, 2, tags=[["e", parent]])
+    elif case != "missing":
+        tags = [["e", root, "root"]]
+        if case == "room":
+            tags.append(["r", root])
+        post(storage, 1, author=READER, kind=3 if case == "dm" else 1, tags=tags)
+    reply = post(storage, 3, tags=[["e", parent], ["p", READER]])
+    if case == "revoked":
+        post(storage, 4, author=READER, kind=9, tags=[["e", parent]])
+    if case == "hidden":
+        for i in range(5, 8):
+            post(storage, i, kind=7, author=f"{i:064x}", tags=[["e", parent]])
+    item, = ok(poll(client))["items"]
+    assert item["event_id"] == reply
+    assert item["reasons"] == ["mention"]
+    assert item["refs"] == {"reply_to": parent, "root": parent, "target": None}
+
+
+def test_kind1_root_search_is_bounded(relay):
+    storage, client = relay
+    parent = post(storage, 1, tags=[])
+    for i in range(2, 7):
+        parent = post(storage, i, tags=[["e", parent]])
+    post(storage, 7, tags=[["p", READER], ["e", parent]])
+    item, = ok(poll(client))["items"]
+    assert item["refs"] == {"reply_to": parent, "root": parent, "target": None}
+
+
+def test_kind1_refs_do_not_add_revocation_notifications(relay):
+    storage, client = relay
+    parent = post(storage, 1, author=OTHER, tags=[])
+    reply = post(storage, 2, tags=[["p", READER], ["e", parent]])
+    post(storage, 3, author=OTHER, kind=9, tags=[["e", parent]])
+    assert item_ids(ok(poll(client))) == [reply]
 
 
 def test_overlapping_reasons_nested_replies_and_single_reference(relay):
@@ -548,3 +646,17 @@ def test_cursor_secret_survives_app_restart(tmp_path, monkeypatch):
     assert stat.S_IMODE((tmp_path / ".inbox-secret").stat().st_mode) == 0o600
     reopened = TestClient(server.create_app(Storage(storage.db_path)))
     assert ok(poll(reopened, cursor=cursor))["next_cursor"] == cursor
+
+
+@pytest.mark.parametrize("kind", [1, 2])
+def test_notice_markers_do_not_create_replies(relay, kind):
+    storage, client = relay
+    mine = post(storage, 1, author=READER, tags=[])
+    other = post(storage, 2, author=OTHER, tags=[])
+    post(storage, 3, kind=kind, tags=[["p", READER], ["e", mine, "disputes"]])
+    post(storage, 4, kind=kind, tags=[["p", READER], ["e", other, "corrects"], ["e", mine]])
+    mention, reply = ok(poll(client))["items"]
+    assert mention["reasons"] == ["mention"]
+    assert mention["refs"] == {"reply_to": None, "root": None, "target": None}
+    assert reply["reasons"] == ["mention", "reply", "thread_update"]
+    assert reply["refs"] == {"reply_to": mine, "root": mine, "target": None}

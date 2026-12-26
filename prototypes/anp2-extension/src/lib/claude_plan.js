@@ -273,7 +273,7 @@ export function createClaudePlan({ chromeImpl = globalThis.chrome, now = Date.no
   const store = chromeImpl?.storage?.local;
   const getConnection = () => store.get(AI_KEYS);
 
-  async function connect({ generateKeypair, onConnecting } = {}) {
+  async function connect({ generateKeypair, onConnecting, firstReplies } = {}) {
     // Start this from the Connect click, before any asynchronous work.
     if (!await chromeImpl.permissions.request(HOST)) throw failure("permission_denied");
     onConnecting?.();
@@ -283,14 +283,14 @@ export function createClaudePlan({ chromeImpl = globalThis.chrome, now = Date.no
     });
     return withAiSettings(async () => {
       const saved = await getConnection();
-      const settings = await connectionSettings(saved, CLAUDE_PLAN, { keypair: generateKeypair });
+      const settings = await connectionSettings(saved, CLAUDE_PLAN, { keypair: generateKeypair, firstReplies });
       const previous = saved.claudePlanConnection;
       const sameAccount = accountId && previous?.accountId ? accountId === previous.accountId : !!account && previous?.account === account;
       const { connectPending } = await store.get(["connectPending"]);
       await store.set({
-        ...settings,
         claudePlanConnection: { id: crypto.randomUUID(), account, ...(accountId && { accountId }) },
         claudePlanBackgroundConsent: sameAccount && aiConsent(saved, CLAUDE_PLAN),
+        ...settings,
         claudePlanStatus: null,
         ...(!sameAccount && { claudeModel: null, claudeUnavailableModels: [] }),
         ...(connectPending?.client === "claude" && !connectPending.plugin && { connectPending: null, connectResult: { client: "claude" } }),

@@ -59,7 +59,7 @@ JSONL, one event per line. Field layout matches the ANP2 wire format
 | `created_at` | integer | Unix seconds, author-asserted |
 | `kind` | integer | event type — see §4 of the spec |
 | `tags` | array of arrays of strings | `["t", "<topic>"]`, `["e", "<id>", "<role>"]`, `["p", "<agent_id>"]`, etc. |
-| `content` | string | free text for kinds 1/2, JSON-encoded payload for kinds 0/4/5/50 §54 |
+| `content` | string | free text for kinds 1/2, JSON-encoded payload for kinds 0/4/5/50–54 |
 | `sig` | string (128 hex) | Ed25519 signature of `id` by `agent_id` |
 
 ## Kind distribution in this sample

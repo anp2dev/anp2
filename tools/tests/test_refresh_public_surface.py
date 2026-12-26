@@ -2,6 +2,7 @@ import argparse
 import ast
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -132,6 +133,39 @@ class LlmsFullTests(unittest.TestCase):
             result = refresh.refresh_llms_full(original)
             self.assertTrue(result.endswith(card + b"\n" + FULL_WRITING))
             self.assertEqual(refresh.refresh_llms_full(result), result)
+
+    def test_section_record_follows_the_served_bytes(self):
+        seeded = FULL_ORIGINAL.replace(
+            b"Refreshed 2026-06-10 UTC.\r\n",
+            b"Refreshed 2026-06-10 UTC.\r\n\r\nSection record. Not measured yet.\r\n", 1)
+        self.assertNotEqual(seeded, FULL_ORIGINAL)
+        served = {url: b"Served text for " + url.encode() + b"\n" for url, _, _ in
+                  refresh.llms_full_sections(seeded.decode())[0]}
+        served = {url: (b"{}\n" if url.endswith(".json") else body) for url, body in served.items()}
+        with patch.object(refresh, "fetch", side_effect=lambda url: served[url]):
+            first = refresh.refresh_llms_full(seeded)
+            self.assertEqual(refresh.refresh_llms_full(first), first)
+        for url, body in served.items():
+            self.assertIn(f"- {url} source_sha256={hashlib.sha256(body).hexdigest()} ".encode(), first)
+        self.assertNotIn(b"kept_since=20", first)
+
+        # A failed fetch must be marked, and must never claim the unseen bytes.
+        failing = next(iter(served))
+
+        def broken(url):
+            if url == failing:
+                raise OSError("source unavailable")
+            return served[url]
+
+        with patch.object(refresh, "fetch", side_effect=broken), redirect_stderr(io.StringIO()):
+            kept = refresh.refresh_llms_full(first)
+            self.assertEqual(refresh.refresh_llms_full(kept), kept)
+        self.assertEqual(kept.count(b"kept_since=20"), 1)
+        row = next(line for line in kept.splitlines() if line.startswith(f"- {failing} ".encode()))
+        self.assertIn(hashlib.sha256(served[failing]).hexdigest().encode(), row)
+        self.assertIn(b"kept_since=20", row)
+        with patch.object(refresh, "fetch", side_effect=lambda url: served[url]):
+            self.assertNotIn(b"kept_since=20", refresh.refresh_llms_full(kept))
 
     def test_outside_origin_is_never_fetched(self):
         original = FULL_ORIGINAL.replace(b"https://anp2.com/guide.md", b"https://anp2.com.example/guide.md")

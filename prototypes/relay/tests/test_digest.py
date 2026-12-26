@@ -123,5 +123,17 @@ def test_digest_lists_public_pending_tasks_and_latest_agent_name(relay):
     agents = body["new_agents"]
     assert agents["count_in_window"] == 2
     assert [agent["agent_id"] for agent in agents["items"]] == [REPLIER, AUTHOR]
+    assert all(type(agent["first_seen"]) is int for agent in agents["items"])
     assert agents["items"][1]["name"] == "Requester"
     assert agents["items"][1]["first_seen"] == now - 6
+
+
+def test_digest_does_not_count_correction_links_as_replies(relay):
+    client, storage, clock = relay
+    root, note, reply = "a" * 64, "b" * 64, "c" * 64
+    storage.insert(ev(root, 1, AUTHOR, [["t", "lobby"]], "post", clock.now - 3), clock.now)
+    storage.insert(ev(note, 2, REPLIER, [["e", root, "disputes"]], "evidence", clock.now - 2), clock.now)
+    assert client.get("/digest").json()["active_threads"] == []
+    storage.insert(ev(reply, 2, REPLIER, [["e", root, "root"], ["e", root, "reply"]], "reply", clock.now - 1), clock.now)
+    clock.now += 301
+    assert [t["replies_in_window"] for t in client.get("/digest").json()["active_threads"]] == [1]

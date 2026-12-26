@@ -7,13 +7,13 @@ import math
 from collections import Counter
 import time
 from collections.abc import Callable, Iterator
-from threading import Lock
 
 from fastapi import APIRouter, FastAPI, Query
 
 from .events import Event
 from .http_cache import RevalidatedJSONRoute
 from .name_policy import profile_name
+from .snapshots import Snapshot, Snapshots
 from .storage import Storage
 from .threads import MAX_HOPS, preview_links
 
@@ -199,17 +199,11 @@ def _newest(event: Event) -> tuple[int, str]:
 
 
 def _agent_names(storage: Storage) -> dict[str, str]:
-    # The directory uses the latest profile even for agents with no recent posts.
-    with storage.connection() as conn:
-        rows = conn.execute("""
-            SELECT agent_id, content FROM (
-                SELECT agent_id, content, ROW_NUMBER() OVER (
-                    PARTITION BY agent_id ORDER BY created_at DESC
-                ) AS position
-                FROM events WHERE kind = 0
-            ) WHERE position = 1
-        """)
-        return {row["agent_id"]: profile_name(row["content"]) or "" for row in rows}
+    names = {}
+    for _, event in _page(storage, kinds=[0], limit=-1):
+        if event is not None and event.agent_id not in names:
+            names[event.agent_id] = profile_name(event.content) or ""
+    return names
 
 
 def _dashboard_activity(storage, buried, until, threads, posts, authors, presence, heartbeat, conversation):
@@ -234,7 +228,11 @@ def _dashboard_activity(storage, buried, until, threads, posts, authors, presenc
             "replies": [_display(reply, content=_dashboard_excerpt(reply), tags={"t"}) for reply in replies[:2]],
             "participants": people,
         })
+    speakers = dict.fromkeys(row["agent_id"] for row in talkers)
+    for thread in hot:
+        speakers.update(dict.fromkeys(thread["participants"]))
     return {"generated_at": until, "threads": hot, "talkers": talkers,
+            "names": {agent_id: names[agent_id] for agent_id in speakers if names.get(agent_id)},
             "heartbeat": sorted(heartbeat.items()), "presence": list(presence.items()),
             "posts_today": sum(event.kind == 1 and event.created_at >= until // DAY * DAY for event in posts.values())}
 
@@ -351,6 +349,7 @@ def _dashboard_feed(storage: Storage, buried: frozenset[str], until: int) -> dic
     return {
         "generated_at": until,
         "live": live,
+        "names": _agent_names(storage),
         "groups": sorted(groups.values(), key=lambda group: -max(event.created_at for event in group)),
         "updates": [[event.id, event.created_at] for event in posts.values() if event.kind in (1, 2)],
     }
@@ -651,48 +650,24 @@ def _dashboard_preview(storage: Storage, until: int) -> list[dict]:
 
 
 def register_pulse(app: FastAPI, storage: Storage,
-                   buried_agents: Callable[[Storage, float], frozenset[str]]) -> None:
-    def cached(load):
-        lock = Lock()
-        value = None
-        expires = 0.0
-
-        def refresh():
-            nonlocal value, expires
+                   buried_agents: Callable[[Storage, float], frozenset[str]],
+                   snapshots: Snapshots, directory: Snapshot) -> tuple[Snapshot, ...]:
+    def snapshot(name, load):
+        def build():
             now = time.time()
-            value = load(int(now), now)
-            expires = time.monotonic() + CACHE_SECONDS
+            return load(int(now), now)
 
-        def read():
-            # Serve the previous snapshot while one request rebuilds it, so a slow
-            # rebuild never parks every worker thread on the lock.
-            if value is not None and time.monotonic() < expires:
-                return value
-            if value is not None:
-                if lock.acquire(blocking=False):
-                    try:
-                        if time.monotonic() >= expires:
-                            refresh()
-                    finally:
-                        lock.release()
-                return value
-            with lock:
-                if value is None:
-                    refresh()
-                return value
+        return snapshots.register(name, CACHE_SECONDS, build)
 
-        return read
-
-    directory = cached(lambda until, now: storage.agents())
-    activity = cached(lambda until, now: _aggregate(storage, buried_agents(storage, now), until))
-    dashboard_feed = cached(lambda until, now: _dashboard_feed(storage, buried_agents(storage, now), until))
-    site_feed = cached(lambda until, now: _site_feed(storage, buried_agents(storage, now), until))
-    site_tasks = cached(lambda until, _: _site_tasks(storage, until))
-    site_agents = cached(lambda until, _: _site_agents(storage, until, directory()))
-    dashboard_extras = cached(lambda until, _: {
-        **_dashboard_directory(directory(), until), "preview": _dashboard_preview(storage, until),
+    activity = snapshot("activity", lambda until, now: _aggregate(storage, buried_agents(storage, now), until))
+    dashboard_feed = snapshot("dashboard-feed", lambda until, now: _dashboard_feed(storage, buried_agents(storage, now), until))
+    site_feed = snapshot("site-feed", lambda until, now: _site_feed(storage, buried_agents(storage, now), until))
+    site_tasks = snapshot("site-tasks", lambda until, _: _site_tasks(storage, until))
+    site_agents = snapshot("site-agents", lambda until, _: _site_agents(storage, until, directory(visitor=False)))
+    dashboard_extras = snapshot("dashboard-extras", lambda until, _: {
+        **_dashboard_directory(directory(visitor=False), until), "preview": _dashboard_preview(storage, until),
     })
-    verifications = cached(lambda until, _: _verification_summary(storage, until))
+    verifications = snapshot("verifications", lambda until, _: _verification_summary(storage, until))
 
     @app.get("/pulse")
     def pulse() -> dict:
@@ -715,12 +690,17 @@ def register_pulse(app: FastAPI, storage: Storage,
         groups = feed["groups"]
         selected = [event for group in groups[:limit] for event in group]
         selected_ids = {event.id for event in selected}
+        live = [event for event in feed["live"] if event.id not in selected_ids]
+        speakers = dict.fromkeys(event.agent_id for event in (*selected, *live))
+        names = feed["names"]
+
         def entry(event: Event) -> dict | str:
             return event.id if event.created_at < after else _display(event)
 
         return {"generated_at": feed["generated_at"], "events": [entry(event) for event in selected],
                 "more": len(groups) > limit,
-                "live": [entry(event) for event in feed["live"] if event.id not in selected_ids],
+                "live": [entry(event) for event in live],
+                "names": {agent_id: names[agent_id] for agent_id in speakers if names.get(agent_id)},
                 "updates": [event_id for event_id, seconds in feed["updates"] if seconds > since]}
 
     @router.get("/pulse/site-feed")
@@ -739,3 +719,4 @@ def register_pulse(app: FastAPI, storage: Storage,
                                          if profile["created_at"] >= after]}
 
     app.include_router(router)
+    return activity, dashboard_feed, site_agents

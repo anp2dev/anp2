@@ -13,6 +13,7 @@
     "earn": "node test/earn.demo.mjs"
   },
   "dependencies": {
+    "@noble/ciphers": "2.4.0",
     "@noble/ed25519": "^2.3.0",
     "@noble/hashes": "^1.8.0",
     "canonicalize": "^3.0.0",

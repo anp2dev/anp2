@@ -261,7 +261,7 @@ export function createChatGPTPlan({
     };
   }
 
-  async function openAuthorization({ hostId, clientId, idTokenHint, subject, reconsent, retried = false }) {
+  async function openAuthorization({ hostId, clientId, idTokenHint, subject, reconsent, retried = false, firstReplies }) {
     const verifier = randomValue();
     const state = randomValue();
     const nonce = randomValue();
@@ -273,7 +273,7 @@ export function createChatGPTPlan({
     try {
       await session().set({ [ATTEMPT_KEY]: {
         tabId, state, nonce, verifier, hostId, clientId: clientId ?? null, subject: subject ?? null, expiresAt,
-        reconsent: !!reconsent, retried,
+        reconsent: !!reconsent, retried, firstReplies: firstReplies === true,
       } });
       await local().set({ planSignIn: { pending: true, expiresAt } });
       await chromeImpl.tabs.update(tabId, { url: authorization });
@@ -285,7 +285,7 @@ export function createChatGPTPlan({
     }
   }
 
-  function signIn() {
+  function signIn({ firstReplies } = {}) {
     return serialized(async () => {
       const { [ATTEMPT_KEY]: attempt } = await session().get(ATTEMPT_KEY);
       if (attempt?.expiresAt > now()) {
@@ -298,7 +298,7 @@ export function createChatGPTPlan({
       if (!savedHost) await local().set({ [HOST_KEY]: hostId });
       await openAuthorization({
         hostId, clientId: chatgptPlan?.client_id, idTokenHint: chatgptPlan?.id_token,
-        subject: chatgptPlan?.subject, reconsent: chatgptPlan?.scopes && !chatgptPlan.scopes.includes(DIRECT_SCOPE),
+        subject: chatgptPlan?.subject, reconsent: chatgptPlan?.scopes && !chatgptPlan.scopes.includes(DIRECT_SCOPE), firstReplies,
       });
     });
   }
@@ -321,7 +321,7 @@ export function createChatGPTPlan({
           if (error.apiCode !== "invalid_grant" || attempt.retried) throw error;
           const { chatgptPlan } = await local().get("chatgptPlan");
           await openAuthorization({ hostId: attempt.hostId, clientId, subject: attempt.subject,
-            idTokenHint: chatgptPlan?.id_token, reconsent: attempt.reconsent, retried: true });
+            idTokenHint: chatgptPlan?.id_token, reconsent: attempt.reconsent, retried: true, firstReplies: attempt.firstReplies });
           return;
         }
         const identity = await verifyIdentity(tokens?.id_token, { clientId, nonce: attempt.nonce, subject: attempt.subject });
@@ -329,11 +329,11 @@ export function createChatGPTPlan({
         const enabled = planEnabled(record);
         await withAiSettings(async () => {
           const saved = await local().get([...AI_KEYS, "connectPending"]);
-          const settings = enabled ? await connectionSettings(saved, CHATGPT_PLAN) : {};
+          const settings = enabled ? await connectionSettings(saved, CHATGPT_PLAN, { firstReplies: attempt.firstReplies }) : {};
           await local().set({
-            ...settings,
             chatgptPlan: { ...record, connectionId: cryptoImpl.randomUUID() },
             planBackgroundConsent: aiConsent(saved, CHATGPT_PLAN),
+            ...settings,
             planStatus: enabled ? null : { code: "plan_disabled" },
             planSignIn: enabled ? null : { code: "plan_disabled" },
             ...(enabled && saved.connectPending?.client === "chatgpt" && !saved.connectPending?.plugin && {
